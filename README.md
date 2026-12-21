@@ -175,9 +175,15 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **1060 ms** | 2281 ms |
-| incremental (one module edited) | 165 ms | **106 ms** | 1157 ms |
-| no-op (nothing changed at all) | 168 ms | 55 ms | **15 ms** |
+| full (build cache cleared) | 1507 ms | **178 ms** | 1565 ms |
+| incremental (one module edited) | 165 ms | **38 ms** | 1190 ms |
+| no-op (nothing changed at all) | 168 ms | 32 ms | **16 ms** |
+
+A full JavaScript build is 8.5x faster than elm's, an incremental one 4.3x and a
+no-op 5.3x. Modules are compiled in parallel, each as soon as the ones it
+imports are done, on up to eight threads (`ALM_JOBS=n` to choose). That is not
+the whole of it: on a single thread (`ALM_JOBS=1`) the same full build takes
+480 ms, still 3.1x faster than elm's.
 
 The incremental figure tracks the size of what you edit and how much depends on
 it, so smaller projects go further:
@@ -187,11 +193,17 @@ it, so smaller projects go further:
 | terezka/elm-charts | 90 ms | **13 ms** | 6.9x |
 | ianmackenzie/elm-geometry | 102 ms | **20 ms** | 5.1x |
 | data-viz-lab/elm-chart-builder | 103 ms | **19 ms** | 5.4x |
-| exosphere (59k lines) | 170 ms | **103 ms** | 1.7x |
+| exosphere (59k lines) | 170 ms | **38 ms** | 4.5x |
 
 elm's no-op costs about what its incremental build does — 166 ms against 170 ms
 on exosphere — so with the official compiler a save that changed nothing pays
 nearly the full price.
+
+Most of the single-thread gain is in the type checker. A type with no
+variables in it — which is nearly every type a module imports — is kept once per
+build and compared by identity, where it used to be copied into each module
+that mentioned it and compared field by field. A cached interface is stored the
+same way, as a table of its distinct types.
 
 Bundle sizes for exosphere, pre-minification: alm 3591 KB, elm dev 3312 KB, elm
 `--optimize` 3093 KB — 8% larger than elm's development build here. On a smaller
