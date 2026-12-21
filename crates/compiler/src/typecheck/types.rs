@@ -5,7 +5,10 @@
 //! `number` / `comparable` / `appendable` pseudo-typeclasses.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
+use crate::ast::canonical as can;
+use crate::data::fxhash::{FxHashMap, FxHashSet};
 use crate::data::Name;
 use crate::reporting::type_error::{ErrorType, Extension, Super as ErrorSuper};
 
@@ -37,9 +40,211 @@ pub enum Content {
     RigidVar(Name),
     RigidSuper(Super, Name),
     Structure(FlatType),
+    /// A type with no variables in it, not yet spelled out: see
+    /// `ClosedTypes`. `Pool::content` never returns this — it spells the type
+    /// out one level first — so only code that reads a descriptor in place
+    /// ever meets it.
+    Closed(ClosedId),
     /// Absorbs everything after an error has been reported, preventing
     /// error cascades.
     Error,
+}
+
+/// Names one variable-free type in a `ClosedTypes` table.
+pub type ClosedId = u32;
+
+/// The variable-free types a module mentions, each stored once.
+///
+/// Most of what a checker is asked about has no variables in it: `Int`,
+/// `String`, and above all the application's own records, which an annotation
+/// names by alias and which arrive here already expanded. Instantiating
+/// `update : Msg -> Model -> ( Model, Cmd Msg )` used to copy every field of
+/// `Model`, recursively, into fresh variables — once per use — and unifying two
+/// such copies walked both, field by field, to learn that `Model` is `Model`.
+/// On a real application that was most of type checking.
+///
+/// So a variable-free type becomes one variable holding `Content::Closed(id)`.
+/// Two of those unify by comparing ids, because a type with no variables
+/// unifies with another exactly when they are the same type, and each type has
+/// one id. Meeting anything else — a record access, a pattern — spells it out
+/// one level (`Pool::spell_out`), its children closed in turn, after which it
+/// is an ordinary structure. Every use still gets a variable of its own, which
+/// matters: a variable marked `Error` after a mismatch must absorb later
+/// problems with *that* expression, not with every `Int` in the module.
+#[derive(Default)]
+pub struct ClosedTypes {
+    nodes: Vec<ClosedNode>,
+    /// Each node as a type, exactly as `variable_to_type` would rebuild it
+    /// from the spelled-out structure (record fields in name order).
+    types: Vec<can::Type>,
+    index: FxHashMap<ClosedNode, ClosedId>,
+    /// What a type node came to, by its address. Schemes are instantiated
+    /// over and over and share subtrees through `Rc`, so this is what makes
+    /// the second visit to a type constant work. An address means nothing
+    /// once its allocation is gone, so only nodes inside a pinned allocation
+    /// are recorded.
+    seen: FxHashMap<usize, Option<ClosedId>>,
+    pinned: FxHashSet<usize>,
+    pins: Vec<Pin>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ClosedNode {
+    App(Name, Name, Box<[ClosedId]>),
+    Fun(ClosedId, ClosedId),
+    /// In field-name order, one entry per name.
+    Record(Box<[(Name, ClosedId)]>),
+    Unit,
+    Tuple(ClosedId, ClosedId, Option<ClosedId>),
+}
+
+/// Keeps an allocation alive so the addresses inside it stay meaningful.
+#[allow(dead_code)]
+enum Pin {
+    One(Rc<can::Type>),
+    Args(Rc<Vec<can::Type>>),
+    Fields(Rc<Vec<(Name, can::Type)>>),
+}
+
+impl ClosedTypes {
+    /// The id of `tipe` if it has no variables in it. `tipe` itself may live
+    /// anywhere; everything below it is reached through an `Rc`, which is
+    /// pinned.
+    pub fn id_of(&mut self, tipe: &can::Type) -> Option<ClosedId> {
+        let node = match tipe {
+            can::Type::Var(_) => return None,
+            can::Type::Unit => ClosedNode::Unit,
+            can::Type::Lambda(arg, result) => {
+                let arg = self.id_of_shared(arg);
+                let result = self.id_of_shared(result);
+                ClosedNode::Fun(arg?, result?)
+            }
+            can::Type::Type(home, name, args) => {
+                if args.is_empty() {
+                    ClosedNode::App(home.clone(), name.clone(), Box::new([]))
+                } else {
+                    self.pin(Rc::as_ptr(args) as usize, || Pin::Args(args.clone()));
+                    let mut ids = Vec::with_capacity(args.len());
+                    let mut closed = true;
+                    for arg in args.iter() {
+                        match self.id_of_pinned(arg) {
+                            Some(id) => ids.push(id),
+                            None => closed = false,
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    ClosedNode::App(home.clone(), name.clone(), ids.into_boxed_slice())
+                }
+            }
+            can::Type::Record(fields, extension) => {
+                self.pin(Rc::as_ptr(fields) as usize, || Pin::Fields(fields.clone()));
+                let mut ids = Vec::with_capacity(fields.len());
+                let mut closed = extension.is_none();
+                for (name, field) in fields.iter() {
+                    match self.id_of_pinned(field) {
+                        Some(id) => ids.push((name.clone(), id)),
+                        None => closed = false,
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                // The order a row keeps its fields in, and — should a name
+                // somehow repeat — the later one winning, as inserting them
+                // into a row one by one has it.
+                if !ids.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    ids.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut kept: Vec<(Name, ClosedId)> = Vec::with_capacity(ids.len());
+                    for field in ids {
+                        match kept.last_mut() {
+                            Some(last) if last.0 == field.0 => *last = field,
+                            _ => kept.push(field),
+                        }
+                    }
+                    ids = kept;
+                }
+                ClosedNode::Record(ids.into_boxed_slice())
+            }
+            can::Type::Tuple(a, b, c) => {
+                let a = self.id_of_shared(a);
+                let b = self.id_of_shared(b);
+                let c = match c {
+                    Some(c) => Some(self.id_of_shared(c)?),
+                    None => None,
+                };
+                ClosedNode::Tuple(a?, b?, c)
+            }
+        };
+        Some(self.intern(node))
+    }
+
+    /// As `id_of`, for a type behind its own `Rc`.
+    fn id_of_shared(&mut self, tipe: &Rc<can::Type>) -> Option<ClosedId> {
+        self.pin(Rc::as_ptr(tipe) as usize, || Pin::One(tipe.clone()));
+        self.id_of_pinned(tipe)
+    }
+
+    /// As `id_of`, for a node inside an allocation that is already pinned,
+    /// whose answer can therefore be kept by address.
+    pub fn id_of_pinned(&mut self, tipe: &can::Type) -> Option<ClosedId> {
+        let address = tipe as *const can::Type as usize;
+        if let Some(known) = self.seen.get(&address) {
+            return *known;
+        }
+        let id = self.id_of(tipe);
+        self.seen.insert(address, id);
+        id
+    }
+
+    fn pin(&mut self, address: usize, pin: impl FnOnce() -> Pin) {
+        if self.pinned.insert(address) {
+            self.pins.push(pin());
+        }
+    }
+
+    fn intern(&mut self, node: ClosedNode) -> ClosedId {
+        if let Some(id) = self.index.get(&node) {
+            return *id;
+        }
+        let at = |id: &ClosedId| self.types[*id as usize].clone();
+        let tipe = match &node {
+            ClosedNode::App(home, name, args) => {
+                can::Type::Type(home.clone(), name.clone(), Rc::new(args.iter().map(at).collect()))
+            }
+            ClosedNode::Fun(arg, result) => can::Type::Lambda(Rc::new(at(arg)), Rc::new(at(result))),
+            ClosedNode::Record(fields) => can::Type::Record(
+                Rc::new(fields.iter().map(|(name, id)| (name.clone(), at(id))).collect()),
+                None,
+            ),
+            ClosedNode::Unit => can::Type::Unit,
+            ClosedNode::Tuple(a, b, c) => {
+                can::Type::Tuple(Rc::new(at(a)), Rc::new(at(b)), c.as_ref().map(|c| Rc::new(at(c))))
+            }
+        };
+        let id = self.nodes.len() as ClosedId;
+        self.types.push(tipe);
+        self.nodes.push(ClosedNode::clone_of(&node));
+        self.index.insert(node, id);
+        id
+    }
+
+    pub fn type_of(&self, id: ClosedId) -> can::Type {
+        self.types[id as usize].clone()
+    }
+}
+
+impl ClosedNode {
+    fn clone_of(node: &ClosedNode) -> ClosedNode {
+        match node {
+            ClosedNode::App(home, name, args) => ClosedNode::App(home.clone(), name.clone(), args.clone()),
+            ClosedNode::Fun(arg, result) => ClosedNode::Fun(*arg, *result),
+            ClosedNode::Record(fields) => ClosedNode::Record(fields.clone()),
+            ClosedNode::Unit => ClosedNode::Unit,
+            ClosedNode::Tuple(a, b, c) => ClosedNode::Tuple(*a, *b, *c),
+        }
+    }
 }
 
 /// A record's fields. Shared, so passing a row around is a refcount bump
@@ -68,6 +273,7 @@ struct Descriptor {
 
 pub struct Pool {
     descriptors: Vec<Descriptor>,
+    pub closed: ClosedTypes,
     /// Scratch for `occurs`, reused across calls. It runs on every binding of
     /// a variable to a structure, and allocating a worklist and a visited set
     /// each time cost more than the walk.
@@ -88,6 +294,7 @@ impl Pool {
     pub fn new() -> Pool {
         Pool {
             descriptors: Vec::new(),
+            closed: ClosedTypes::default(),
             occurs_stack: Vec::new(),
             occurs_seen: Default::default(),
         }
@@ -119,9 +326,62 @@ impl Pool {
         root
     }
 
+    /// What a variable stands for. A closed type is spelled out one level
+    /// first, so the caller sees a structure like any other.
     pub fn content(&mut self, var: Variable) -> Content {
         let root = self.find(var);
+        self.spell_out(root);
         self.descriptors[root].content.clone()
+    }
+
+    /// The closed type a variable stands for, if it is one that has not been
+    /// spelled out: the cheap question to ask before `content`.
+    pub fn closed_id(&mut self, var: Variable) -> Option<ClosedId> {
+        let root = self.find(var);
+        match self.descriptors[root].content {
+            Content::Closed(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Turn a closed type into the structure it abbreviates, one level deep:
+    /// its children are new variables, closed in turn. This is exactly what
+    /// instantiating the type eagerly would have built here, minus everything
+    /// below that nobody has looked at yet.
+    fn spell_out(&mut self, root: Variable) {
+        let Content::Closed(id) = self.descriptors[root].content else {
+            return;
+        };
+        let descriptors = &mut self.descriptors;
+        let mut child = |content: Content| {
+            descriptors.push(Descriptor { parent: None, content });
+            descriptors.len() - 1
+        };
+        let flat = match &self.closed.nodes[id as usize] {
+            ClosedNode::App(home, name, args) => FlatType::App(
+                home.clone(),
+                name.clone(),
+                args.iter().map(|arg| child(Content::Closed(*arg))).collect(),
+            ),
+            ClosedNode::Fun(arg, result) => {
+                let arg = child(Content::Closed(*arg));
+                FlatType::Fun(arg, child(Content::Closed(*result)))
+            }
+            ClosedNode::Record(fields) => {
+                let row: BTreeMap<Name, Variable> = fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), child(Content::Closed(*field))))
+                    .collect();
+                FlatType::Record(Row::new(row), child(Content::Structure(FlatType::EmptyRecord)))
+            }
+            ClosedNode::Unit => FlatType::Unit,
+            ClosedNode::Tuple(a, b, c) => {
+                let a = child(Content::Closed(*a));
+                let b = child(Content::Closed(*b));
+                FlatType::Tuple(a, b, c.map(|c| child(Content::Closed(c))))
+            }
+        };
+        self.descriptors[root].content = Content::Structure(flat);
     }
 
     pub fn set_content(&mut self, var: Variable, content: Content) {
@@ -201,6 +461,22 @@ impl Pool {
             }
         }
 
+        // Two closed types are the same type exactly when they are the same
+        // entry, and unifying a type with itself changes nothing. Any other
+        // pairing involving one is settled on the structures: spelled out,
+        // two different closed types fail wherever they first differ, as two
+        // eager copies of them would have.
+        if let (Closed(a_id), Closed(b_id)) =
+            (&self.descriptors[a_root].content, &self.descriptors[b_root].content)
+        {
+            if a_id == b_id {
+                self.absorb(a_root, b_root);
+                return Ok(());
+            }
+        }
+        self.spell_out(a_root);
+        self.spell_out(b_root);
+
         // Two structures. Records go through their gathered rows and never
         // look at the structures at all, so nothing is copied for them; the
         // rest need the flats by value, because unifying the children borrows
@@ -273,6 +549,7 @@ impl Pool {
             (Structure(a_flat), Structure(b_flat)) => {
                 self.unify_structures(a_root, a_flat.clone(), b_root, b_flat.clone())
             }
+            (Closed(_), _) | (_, Closed(_)) => unreachable!("both sides were spelled out above"),
         }
     }
 
@@ -349,6 +626,7 @@ impl Pool {
     /// returning them with the final (non-record) extension variable.
     pub(crate) fn gather_fields(&mut self, var: Variable) -> (Row, Variable) {
         let root = self.find(var);
+        self.spell_out(root);
         let Content::Structure(FlatType::Record(row, ext)) = &self.descriptors[root].content
         else {
             return (Row::default(), var);
@@ -359,6 +637,7 @@ impl Pool {
         // in hand *is* the answer — sharing it costs a refcount bump where
         // rebuilding it costs a whole `BTreeMap`.
         let ext_root = self.find(ext);
+        self.spell_out(ext_root);
         if !matches!(
             self.descriptors[ext_root].content,
             Content::Structure(FlatType::Record(..))
@@ -371,6 +650,7 @@ impl Pool {
         let mut current = ext;
         loop {
             let root = self.find(current);
+            self.spell_out(root);
             let Content::Structure(FlatType::Record(more, next)) =
                 &self.descriptors[root].content
             else {
@@ -606,6 +886,7 @@ impl Pool {
             Content::FlexVar(None) => names.name_for(root),
             Content::FlexSuper(super_, _) => super_.name().to_string(),
             Content::Error => "?".to_string(),
+            Content::Closed(_) => unreachable!("content() spells closed types out"),
             Content::Structure(flat) => match flat {
                 FlatType::App(_, name, args) => {
                     if args.is_empty() {
@@ -822,6 +1103,7 @@ impl Pool {
             Content::RigidVar(name) => ErrorType::RigidVar(name.to_string()),
             Content::RigidSuper(s, name) => ErrorType::RigidSuper(error_super(s), name.to_string()),
             Content::Error => ErrorType::Error,
+            Content::Closed(_) => unreachable!("content() spells closed types out"),
             Content::Structure(flat) => match flat {
                 FlatType::App(home, name, args) => ErrorType::Type(
                     home.to_string(),

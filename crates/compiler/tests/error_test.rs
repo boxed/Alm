@@ -141,6 +141,47 @@ fn a_polymorphic_result_can_be_applied_further() {
     assert!(alm_compiler::compile(source).is_ok());
 }
 
+/// A type with no variables in it is checked without being copied out, but
+/// every use is still a value of its own: one that turned out wrong absorbs
+/// what follows from *it*, not from every other `Int` or `Point` in the module.
+#[test]
+fn a_mismatch_on_one_use_of_a_type_does_not_hide_the_next() {
+    let errors = errors_of(
+        "type alias Point =\n    { x : Int, y : Int }\n\n\
+         a : Point -> String\na p =\n    p\n\n\
+         b : Point -> String\nb p =\n    p\n\n\
+         c : Int -> String\nc n =\n    n\n\n\
+         d : Int -> String\nd n =\n    n\n",
+    );
+    assert_eq!(errors.matches("TYPE MISMATCH: ").count(), 4, "{errors}");
+}
+
+/// Two variable-free types are the same type whatever order their fields were
+/// written in, and different types however alike they look.
+#[test]
+fn types_without_variables_compare_by_what_they_are() {
+    let source = "module Test exposing (..)\n\n\
+                  type alias P =\n    { y : Int, x : Int }\n\n\
+                  type alias Q =\n    { x : Int, y : Int }\n\n\
+                  f : P -> Q\nf p =\n    p\n\n\
+                  g : P -> Int\ng p =\n    p.x + p.y\n\n\
+                  h : Q -> P\nh q =\n    { q | x = g q }\n\n\
+                  i : List P -> List Q -> List (List Q)\ni ps qs =\n    [ ps, qs, List.map f ps ]\n";
+    if let Err(reports) = alm_compiler::compile(source) {
+        panic!("{}", reports.iter().map(|r| r.render("src/Test.elm", source)).collect::<String>());
+    }
+    expect(
+        "type alias P =\n    { x : Int }\n\n\
+         f : P -> { x : String }\nf p =\n    p\n",
+        "TYPE MISMATCH",
+    );
+    expect(
+        "type alias P =\n    { x : Int }\n\n\
+         f : List P -> List { x : Int, y : Int }\nf ps =\n    ps\n",
+        "TYPE MISMATCH",
+    );
+}
+
 #[test]
 fn unknown_operator() {
     expect("x = 1 <=> 2\n", "I do not recognize the `<=>` operator");

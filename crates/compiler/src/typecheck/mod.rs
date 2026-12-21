@@ -754,6 +754,36 @@ impl Checker<'_> {
         substitutions: &mut HashMap<Name, Variable>,
         rigid: bool,
     ) -> Variable {
+        // A type with no variables in it is not copied at all: see
+        // `types::ClosedTypes`.
+        if let Some(id) = self.pool.closed.id_of(tipe) {
+            return self.pool.fresh(Content::Closed(id));
+        }
+        self.open_type_to_variable(tipe, substitutions, rigid)
+    }
+
+    /// `type_to_variable` for a node reached through its parent, which
+    /// `ClosedTypes::id_of` has therefore already looked at.
+    fn child_type_to_variable(
+        &mut self,
+        tipe: &can::Type,
+        substitutions: &mut HashMap<Name, Variable>,
+        rigid: bool,
+    ) -> Variable {
+        if let Some(id) = self.pool.closed.id_of_pinned(tipe) {
+            return self.pool.fresh(Content::Closed(id));
+        }
+        self.open_type_to_variable(tipe, substitutions, rigid)
+    }
+
+    /// Build the structure of a type that does mention a variable. Whatever
+    /// below it does not is handed back to the closed table.
+    fn open_type_to_variable(
+        &mut self,
+        tipe: &can::Type,
+        substitutions: &mut HashMap<Name, Variable>,
+        rigid: bool,
+    ) -> Variable {
         match tipe {
             can::Type::Var(name) => {
                 if let Some(var) = substitutions.get(name) {
@@ -779,14 +809,14 @@ impl Checker<'_> {
                 var
             }
             can::Type::Lambda(arg, result) => {
-                let arg = self.type_to_variable(arg, substitutions, rigid);
-                let result = self.type_to_variable(result, substitutions, rigid);
+                let arg = self.child_type_to_variable(arg, substitutions, rigid);
+                let result = self.child_type_to_variable(result, substitutions, rigid);
                 self.pool.fresh(Content::Structure(FlatType::Fun(arg, result)))
             }
             can::Type::Type(home, name, args) => {
                 let args = args
                     .iter()
-                    .map(|a| self.type_to_variable(a, substitutions, rigid))
+                    .map(|a| self.child_type_to_variable(a, substitutions, rigid))
                     .collect();
                 self.pool.fresh(Content::Structure(FlatType::App(
                     home.clone(),
@@ -799,7 +829,7 @@ impl Checker<'_> {
                     fields
                         .iter()
                         .map(|(name, t)| {
-                            (name.clone(), self.type_to_variable(t, substitutions, rigid))
+                            (name.clone(), self.child_type_to_variable(t, substitutions, rigid))
                         })
                         .collect(),
                 );
@@ -825,11 +855,11 @@ impl Checker<'_> {
             }
             can::Type::Unit => self.pool.fresh(Content::Structure(FlatType::Unit)),
             can::Type::Tuple(a, b, c) => {
-                let a = self.type_to_variable(a, substitutions, rigid);
-                let b = self.type_to_variable(b, substitutions, rigid);
+                let a = self.child_type_to_variable(a, substitutions, rigid);
+                let b = self.child_type_to_variable(b, substitutions, rigid);
                 let c = c
                     .as_ref()
-                    .map(|c| self.type_to_variable(c, substitutions, rigid));
+                    .map(|c| self.child_type_to_variable(c, substitutions, rigid));
                 self.pool
                     .fresh(Content::Structure(FlatType::Tuple(a, b, c)))
             }
@@ -894,6 +924,10 @@ impl Checker<'_> {
             return true;
         }
         if !seen.insert(root) {
+            return false;
+        }
+        // Nothing is inside a closed type, so there is nothing to spell out.
+        if self.pool.closed_id(root).is_some() {
             return false;
         }
         if let Content::Structure(flat) = self.pool.content(root) {
@@ -1091,6 +1125,11 @@ impl Checker<'_> {
         // return above on re-visit.
         if let Some(t) = state.memo.get(&root) {
             return t.clone();
+        }
+        // A closed type that nobody spelled out is already a type, and the
+        // one this would rebuild node by node.
+        if let Some(id) = self.pool.closed_id(root) {
+            return self.pool.closed.type_of(id);
         }
         let content = self.pool.content(root);
         let structural = matches!(content, Content::Structure(_));
