@@ -239,7 +239,12 @@ struct LoadedModule {
 
 struct Parsed {
     source: String,
-    module: src::Module,
+    /// Absent when the file was read ahead on another thread (`read_ahead`):
+    /// an AST cannot cross threads, and the build that reads ahead parses each
+    /// module again on the thread that compiles it.
+    module: Option<src::Module>,
+    /// The name in its `module` line, if it has one.
+    name: Option<Located<Name>>,
 }
 
 impl LoadedModule {
@@ -835,8 +840,16 @@ pub fn compile_project_cached(
     let entries = cache::entries_dir(&dir, "js");
     let started = std::time::Instant::now();
     let graph = timing::cache(|| cache::load_graph(&dir, cache::fingerprint(&[])));
+    // With no graph every file is about to be read: do that on every core.
+    // (With one, the loader reads only what changed.)
+    let threads = job_threads(usize::MAX);
+    if graph.is_none() && threads > 1 {
+        read_ahead(entry, &scopes, threads);
+    }
     let Loaded { modules, order, unique_names, entry_key: _ } =
         load_and_order_with(entry, &scopes, graph.as_ref())?;
+    // Whatever was read ahead and never asked for goes now, not at the end.
+    scopes.ahead.borrow_mut().clear();
     let loaded_at = started.elapsed();
 
     // Every module is its own unit of work — look it up in the cache, or
@@ -917,14 +930,18 @@ pub fn compile_project_cached(
         )]);
     }
     timing::cache(|| record_graph(&dir, &modules, &order, graph.as_ref()));
+    let recorded_at = started.elapsed();
 
+    let javascript = timing::generate(|| for_release(generate::assemble(&chunks, dce), optimize));
     if timing::enabled() {
         eprintln!("── alm cache ── {reused}/{} modules reused", order.len());
+        eprintln!(
+            "── alm finish ── graph {:.1} ms, bundle {:.1} ms",
+            (recorded_at - compiled_at).as_secs_f64() * 1e3,
+            (started.elapsed() - recorded_at).as_secs_f64() * 1e3,
+        );
     }
-    Ok((
-        timing::generate(|| for_release(generate::assemble(&chunks, dce), optimize)),
-        warnings,
-    ))
+    Ok((javascript, warnings))
 }
 
 // ------------------------------------------------------------ parallel build
@@ -1068,14 +1085,20 @@ fn plan_jobs(
     jobs
 }
 
-/// How many threads to build on: every core by default, `ALM_JOBS` to say
+/// How many threads to build on: up to eight by default, `ALM_JOBS` to say
 /// otherwise (`ALM_JOBS=1` builds on the calling thread alone).
+///
+/// Eight, not every core. A build can go no faster than its longest chain of
+/// imports, and a 360-module application reaches that at about six threads;
+/// from there to fourteen the time stayed where it was while the kernel's
+/// share of it tripled, the threads having nothing left to do but contend for
+/// memory. The cores left alone are also somebody's editor.
 fn job_threads(jobs: usize) -> usize {
     let wanted = std::env::var("ALM_JOBS")
         .ok()
         .and_then(|text| text.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8));
     wanted.min(jobs).max(1)
 }
 
@@ -1428,7 +1451,8 @@ fn parse_for_job(
                 e.message,
             ),
         })?;
-    Ok(LoadedModule { parsed: Some(Parsed { source, module }), ..known })
+    let name = module.name.clone();
+    Ok(LoadedModule { parsed: Some(Parsed { source, module: Some(module), name }), ..known })
 }
 
 /// Canonicalize, type check and exhaustiveness check one module, returning
@@ -1886,6 +1910,9 @@ struct Scopes {
     /// 360-module project cost as much as parsing all of it.
     files: std::cell::RefCell<HashMap<PathBuf, bool>>,
     canonical: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
+    /// Files `read_ahead` has already read and parsed, by the path the loader
+    /// will ask for them under. Empty unless a build chose to read ahead.
+    ahead: std::cell::RefCell<HashMap<PathBuf, ReadAhead>>,
 }
 
 impl Scopes {
@@ -1996,6 +2023,7 @@ fn single_dir_scope(source: PathBuf) -> Scopes {
         is_package: false,
         files: Default::default(),
         canonical: Default::default(),
+        ahead: Default::default(),
     }
 }
 
@@ -2115,6 +2143,7 @@ fn build_scopes(project_dir: &Path, elm_json: &str) -> Scopes {
         is_package: is_package_project(elm_json),
         files: Default::default(),
         canonical: Default::default(),
+        ahead: Default::default(),
     }
 }
 
@@ -2357,7 +2386,11 @@ fn load_bundled_module(
             declared_name,
             imports: Vec::new(),
             matched_dir: PathBuf::new(),
-            parsed: Some(Parsed { source: source.to_string(), module }),
+            parsed: Some(Parsed {
+                source: source.to_string(),
+                name: module.name.clone(),
+                module: Some(module),
+            }),
         },
     );
     // A bundled module's non-builtin imports resolve against the app's search
@@ -2444,42 +2477,38 @@ fn load_module_file(
         return Ok(key);
     }
 
-    let read = timing::read(|| std::fs::read_to_string(path));
-    // A file the cached graph pointed at that is no longer there means the graph
-    // has moved on — the module was renamed, deleted, or now lives in another
-    // source directory — not that the project is broken. Abandon the cache and
-    // reload, which either resolves the import somewhere else or reports it
-    // missing, exactly as a full build would. Checking every recorded edge up
-    // front would cost a stat per import, which is the cost this exists to
-    // avoid; noticing on the read costs nothing until it actually happens.
-    if read.is_err() && graph.is_some() {
-        return Err(LoadError::StaleGraph);
-    }
-    let source = read.map_err(|err| {
-        BuildError::new(
-            path.to_path_buf(),
-            String::new(),
-            "FILE PROBLEM",
-            Region::ZERO,
-            format!("I could not read {}: {}", path.display(), err),
-        )
-    })?;
-
-    let module = timing::parse(|| parse::parse_module_typed(&source, scopes.is_package)).map_err(|e| match e.syntax {
-        Some(se) => {
-            BuildError::from_reports(path.to_path_buf(), source.clone(), vec![se.to_report()])
-        }
-        None => BuildError::new(
-            path.to_path_buf(),
-            source.clone(),
-            "SYNTAX PROBLEM",
-            e.region,
-            e.message,
+    let ahead = scopes.ahead.borrow_mut().remove(path);
+    let (source, module, name, declared_name, import_names) = match ahead {
+        Some(ReadAhead { header: Err(error), .. }) => return Err(error.into()),
+        Some(ReadAhead { source, header: Ok(header) }) => (
+            source,
+            None,
+            header.name.map(|(region, name)| Located::new(region, Name::from(name.as_str()))),
+            Name::from(header.declared.as_str()),
+            header.imports.iter().map(|import| Name::from(import.as_str())).collect::<Vec<Name>>(),
         ),
-    })?;
-
-    let declared_name = module.get_name();
-    let import_names = user_imports(&module);
+        None => {
+            let read = timing::read(|| std::fs::read_to_string(path));
+            // A file the cached graph pointed at that is no longer there means
+            // the graph has moved on — the module was renamed, deleted, or now
+            // lives in another source directory — not that the project is
+            // broken. Abandon the cache and reload, which either resolves the
+            // import somewhere else or reports it missing, exactly as a full
+            // build would. Checking every recorded edge up front would cost a
+            // stat per import, which is the cost this exists to avoid;
+            // noticing on the read costs nothing until it actually happens.
+            if read.is_err() && graph.is_some() {
+                return Err(LoadError::StaleGraph);
+            }
+            let source = read.map_err(|err| could_not_read(path, &err))?;
+            let module = timing::parse(|| parse::parse_module_typed(&source, scopes.is_package))
+                .map_err(|e| syntax_problem(path, &source, e))?;
+            let declared_name = module.get_name();
+            let import_names = user_imports(&module);
+            let name = module.name.clone();
+            (source, Some(module), name, declared_name, import_names)
+        }
+    };
 
     // Insert a placeholder before recursing so an import cycle terminates
     // (a module already present is not reloaded).
@@ -2491,7 +2520,7 @@ fn load_module_file(
             declared_name: declared_name.clone(),
             imports: Vec::new(),
             matched_dir,
-            parsed: Some(Parsed { source: source.clone(), module }),
+            parsed: Some(Parsed { source: source.clone(), module, name }),
         },
     );
 
@@ -2547,6 +2576,183 @@ fn load_module_file(
     Ok(key)
 }
 
+fn could_not_read(path: &Path, err: &std::io::Error) -> BuildError {
+    BuildError::new(
+        path.to_path_buf(),
+        String::new(),
+        "FILE PROBLEM",
+        Region::ZERO,
+        format!("I could not read {}: {}", path.display(), err),
+    )
+}
+
+fn syntax_problem(path: &Path, source: &str, e: parse::ParseError) -> BuildError {
+    match e.syntax {
+        Some(se) => {
+            BuildError::from_reports(path.to_path_buf(), source.to_string(), vec![se.to_report()])
+        }
+        None => BuildError::new(
+            path.to_path_buf(),
+            source.to_string(),
+            "SYNTAX PROBLEM",
+            e.region,
+            e.message,
+        ),
+    }
+}
+
+/// A file read and parsed before the loader asked for it: its text, and what
+/// the loader wants from its AST — or the report for why it has none.
+struct ReadAhead {
+    source: String,
+    header: Result<Header, BuildError>,
+}
+
+struct Header {
+    /// The name in the `module` line, and where it is written.
+    name: Option<(Region, String)>,
+    /// That name, or the `Main` a headerless module gets.
+    declared: String,
+    /// `user_imports`.
+    imports: Vec<String>,
+}
+
+/// Read and parse everything `entry` reaches, on every core, ahead of the
+/// loader.
+///
+/// The loader walks the import graph one file at a time, because it cannot
+/// know what a file imports until it has parsed it — and on a cold build that
+/// walk, alone on one thread, was a fifth of the whole build. All the walk
+/// needs from a file, though, is its name and its imports. So this goes first:
+/// each thread parses a file, queues the files it imports, and keeps only
+/// that. The loader then makes its walk exactly as before, order and errors
+/// included, finding the reading already done.
+///
+/// Anything this misses (it does not chase a bundled module's imports) or
+/// gets to needlessly (past the error the loader will stop at) costs time and
+/// nothing else: a file not found here is read by the loader as it always was.
+fn read_ahead(entry: &Path, scopes: &Scopes, threads: usize) {
+    use std::sync::{Condvar, Mutex};
+
+    struct Shared<'a> {
+        /// A file to read, and the directories its imports are looked for in.
+        queue: Vec<(PathBuf, &'a [PathBuf])>,
+        /// Every path ever queued.
+        claimed: HashSet<PathBuf>,
+        /// `Path::is_file`, remembered.
+        files: HashMap<PathBuf, bool>,
+        /// Threads in the middle of a file, which may yet queue more.
+        busy: usize,
+        done: HashMap<PathBuf, ReadAhead>,
+    }
+
+    /// Says a thread is no longer in the middle of a file — on the way out of
+    /// the block, or of a panic, where the others would otherwise wait for
+    /// work it is never going to queue.
+    struct Idle<'a, 'b>(&'a Mutex<Shared<'b>>, &'a Condvar);
+    impl Drop for Idle<'_, '_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).busy -= 1;
+            self.1.notify_all();
+        }
+    }
+
+    let (app_search, dir_search, is_package) =
+        (&scopes.app_search, &scopes.dir_search, scopes.is_package);
+    let shared = Mutex::new(Shared {
+        queue: vec![(entry.to_path_buf(), app_search.as_slice())],
+        claimed: HashSet::from([entry.to_path_buf()]),
+        files: HashMap::new(),
+        busy: 0,
+        done: HashMap::new(),
+    });
+    let wake = Condvar::new();
+
+    let work = || loop {
+        let (path, search) = {
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(next) = shared.queue.pop() {
+                    shared.busy += 1;
+                    break next;
+                }
+                if shared.busy == 0 {
+                    return;
+                }
+                shared = wake.wait(shared).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let _idle = Idle(&shared, &wake);
+
+        // A file that cannot be read is the loader's to report.
+        let Ok(source) = timing::read(|| std::fs::read_to_string(&path)) else {
+            continue;
+        };
+        let parsed = timing::parse(|| parse::parse_module_typed(&source, is_package));
+        let header = match parsed {
+            Err(e) => Err(syntax_problem(&path, &source, e)),
+            Ok(module) => Ok(Header {
+                name: module.name.as_ref().map(|name| (name.region, name.value.to_string())),
+                declared: module.get_name().to_string(),
+                imports: user_imports(&module).iter().map(|import| import.to_string()).collect(),
+            }),
+        };
+
+        // Find each import the way `find_module_file` will, and queue the
+        // ones nobody has claimed.
+        let mut found: Vec<(PathBuf, &[PathBuf])> = Vec::new();
+        for import in header.as_ref().map_or(&[][..], |header| header.imports.as_slice()) {
+            if bundled_source(import).is_some() {
+                continue;
+            }
+            let relative = module_file_name(&Name::from(import.as_str()));
+            for dir in search {
+                let candidate = dir.join(&relative);
+                let known = shared.lock().unwrap_or_else(|e| e.into_inner()).files.get(&candidate).copied();
+                let is_file = known.unwrap_or_else(|| {
+                    let is_file = candidate.is_file();
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .files
+                        .insert(candidate.clone(), is_file);
+                    is_file
+                });
+                if is_file {
+                    let child_search = dir_search.get(dir).unwrap_or(app_search).as_slice();
+                    found.push((candidate, child_search));
+                    break;
+                }
+            }
+        }
+
+        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+        for (child, child_search) in found {
+            if shared.claimed.insert(child.clone()) {
+                shared.queue.push((child, child_search));
+            }
+        }
+        shared.done.insert(path, ReadAhead { source, header });
+        drop(shared);
+        wake.notify_all();
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // The parser recurses as deep as the code nests: see `run_jobs`.
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(scope, &work)
+                .expect("spawn a reading thread");
+        }
+        work();
+    });
+
+    let shared = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    *scopes.ahead.borrow_mut() = shared.done;
+    scopes.files.borrow_mut().extend(shared.files);
+}
+
 fn module_file_name(name: &Name) -> String {
     format!("{}.elm", name.as_str().replace('.', "/"))
 }
@@ -2558,7 +2764,7 @@ fn module_file_name(name: &Name) -> String {
 /// path cleanly relativizes against a source directory; otherwise the check is
 /// skipped (so an unusual path form never produces a false positive).
 fn entry_name_mismatch(m: &LoadedModule, search_dirs: &[PathBuf]) -> Option<BuildError> {
-    let name = m.parsed.as_ref()?.module.name.as_ref()?;
+    let name = m.parsed.as_ref()?.name.as_ref()?;
     let expected = search_dirs.iter().find_map(|d| {
         let rel = m.path.strip_prefix(d).ok()?;
         rel.to_str()?.strip_suffix(".elm").map(|s| s.replace(['/', '\\'], "."))
@@ -2651,7 +2857,8 @@ fn rewrite_module(loaded: &LoadedModule, unique_names: &HashMap<PathBuf, Name>) 
         .as_ref()
         .expect("rewrite_module on a module that was never parsed")
         .module
-        .clone();
+        .clone()
+        .expect("rewrite_module on a module whose AST was not kept");
     let my_name = unique_names[&loaded.path].clone();
 
     match &mut module.name {

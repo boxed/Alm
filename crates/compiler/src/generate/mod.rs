@@ -484,7 +484,7 @@ fn tree_shake(bundle: &str) -> (String, Vec<Option<u32>>) {
     // The names each unit defines, and a name -> owning-unit map. A single-def
     // unit binds one name; a `try` block binds every function-scoped `var NAME`
     // inside it (found at any indentation).
-    let mut name_to_unit: HashMap<&str, usize> = HashMap::new();
+    let mut name_to_unit: crate::data::fxhash::FxHashMap<&str, usize> = Default::default();
     for k in 0..starts.len() {
         let (s, e) = span(k);
         if let Some(n) = def_name(lines[s]) {
@@ -502,26 +502,33 @@ fn tree_shake(bundle: &str) -> (String, Vec<Option<u32>>) {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); starts.len()];
     for k in 0..starts.len() {
         let (s, e) = span(k);
-        let mut token = String::new();
-        let flush = |token: &mut String, adj: &mut Vec<usize>| {
-            if !token.is_empty() {
-                if let Some(&t) = name_to_unit.get(token.as_str()) {
-                    if t != k {
-                        adj.push(t);
+        // Every identifier-shaped run of the unit's text, looked up as it
+        // stands in the line: this loop reads the whole bundle on every
+        // build, incremental ones included, so it copies nothing. An
+        // identifier is ASCII, so its ends are always character boundaries.
+        let mut last = usize::MAX;
+        for line in &lines[s..e] {
+            let bytes = line.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() {
+                let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+                if !is_name(bytes[at]) {
+                    at += 1;
+                    continue;
+                }
+                let start = at;
+                while at < bytes.len() && is_name(bytes[at]) {
+                    at += 1;
+                }
+                if let Some(&t) = name_to_unit.get(&line[start..at]) {
+                    // The same name twice running is the common repeat, and
+                    // not worth a second edge.
+                    if t != k && t != last {
+                        adj[k].push(t);
+                        last = t;
                     }
                 }
-                token.clear();
             }
-        };
-        for line in &lines[s..e] {
-            for c in line.chars() {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-                    token.push(c);
-                } else {
-                    flush(&mut token, &mut adj[k]);
-                }
-            }
-            flush(&mut token, &mut adj[k]);
         }
     }
 
