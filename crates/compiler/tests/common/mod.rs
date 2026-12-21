@@ -28,7 +28,15 @@ pub fn test_dir(tag: &str, name: &str) -> TestDir {
         std::process::id(),
         std::thread::current().id()
     ));
-    std::fs::create_dir_all(&path).expect("create test dir");
+    // The tag directory is shared, and a test finishing on another thread
+    // removes it once it empties (see `Drop`) — which can land between this
+    // call making the tag directory and making its own inside it. Losing that
+    // race is not a failure of the test; go again.
+    let mut attempts = 0;
+    while let Err(error) = std::fs::create_dir_all(&path) {
+        attempts += 1;
+        assert!(attempts < 32, "create test dir {}: {error}", path.display());
+    }
     TestDir { path }
 }
 
@@ -51,8 +59,10 @@ impl Drop for TestDir {
             return;
         }
         let _ = std::fs::remove_dir_all(&self.path);
-        // Tidy the shared tag directory too once it empties; `remove_dir`
-        // refuses non-empty directories, so concurrent tests are unaffected.
+        // Tidy the shared tag directory too once it empties. `remove_dir`
+        // refuses a non-empty directory, so a running test keeps its files;
+        // one that is just starting may have to recreate the tag directory,
+        // which `test_dir` allows for.
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::remove_dir(parent);
         }
