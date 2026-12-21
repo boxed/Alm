@@ -269,6 +269,15 @@ pub enum FlatType {
 struct Descriptor {
     parent: Option<Variable>,
     content: Content,
+    /// The closed type this is known to be, once that is no longer written in
+    /// `content`: it was spelled out, or it was unified with one. A variable
+    /// that has been a closed type is that type for good — unifying can only
+    /// succeed against the same type — until an error overwrites it.
+    ///
+    /// Knowing is worth a lot. Nothing under such a variable is a type
+    /// variable, so nobody looking for one has to look inside; and it unifies
+    /// with a closed type that has not been spelled out by comparing ids.
+    closed: Option<ClosedId>,
 }
 
 pub struct Pool {
@@ -304,6 +313,7 @@ impl Pool {
         self.descriptors.push(Descriptor {
             parent: None,
             content,
+            closed: None,
         });
         self.descriptors.len() - 1
     }
@@ -334,13 +344,17 @@ impl Pool {
         self.descriptors[root].content.clone()
     }
 
-    /// The closed type a variable stands for, if it is one that has not been
-    /// spelled out: the cheap question to ask before `content`.
+    /// The closed type a variable is known to stand for, spelled out or not:
+    /// the cheap question to ask before `content`.
     pub fn closed_id(&mut self, var: Variable) -> Option<ClosedId> {
         let root = self.find(var);
+        self.closed_at(root)
+    }
+
+    fn closed_at(&self, root: Variable) -> Option<ClosedId> {
         match self.descriptors[root].content {
             Content::Closed(id) => Some(id),
-            _ => None,
+            _ => self.descriptors[root].closed,
         }
     }
 
@@ -354,7 +368,7 @@ impl Pool {
         };
         let descriptors = &mut self.descriptors;
         let mut child = |content: Content| {
-            descriptors.push(Descriptor { parent: None, content });
+            descriptors.push(Descriptor { parent: None, content, closed: None });
             descriptors.len() - 1
         };
         let flat = match &self.closed.nodes[id as usize] {
@@ -382,11 +396,38 @@ impl Pool {
             }
         };
         self.descriptors[root].content = Content::Structure(flat);
+        self.descriptors[root].closed = Some(id);
     }
 
     pub fn set_content(&mut self, var: Variable, content: Content) {
         let root = self.find(var);
+        if matches!(content, Content::Error) {
+            self.descriptors[root].closed = None;
+        }
         self.descriptors[root].content = content;
+    }
+
+    /// The name a type variable carries, if it is one and has one — read in
+    /// place, without copying or spelling anything out.
+    pub fn variable_name(&mut self, var: Variable) -> Option<Name> {
+        let root = self.find(var);
+        match &self.descriptors[root].content {
+            Content::RigidVar(name)
+            | Content::FlexVar(Some(name))
+            | Content::RigidSuper(_, name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// The fields of a record whose shape is already known, with the variable
+    /// each one has. `None` for anything that is not (yet) a record.
+    pub fn known_row(&mut self, var: Variable) -> Option<Row> {
+        let root = self.find(var);
+        self.spell_out(root);
+        match &self.descriptors[root].content {
+            Content::Structure(FlatType::Record(..)) => Some(self.gather_fields(root).0),
+            _ => None,
+        }
     }
 
     /// Append `var`'s immediate children to `out` without copying anything.
@@ -396,6 +437,11 @@ impl Pool {
     /// when walking a type.
     pub(crate) fn push_children_of(&mut self, var: Variable, out: &mut Vec<Variable>) {
         let root = self.find(var);
+        // No type variable is under a closed type, and type variables are all
+        // anyone walking a type's children is after.
+        if self.descriptors[root].closed.is_some() {
+            return;
+        }
         if let Content::Structure(flat) = &self.descriptors[root].content {
             push_children(flat, out);
         }
@@ -412,6 +458,15 @@ impl Pool {
         let absorbed_root = self.find(absorbed);
         if keep_root != absorbed_root {
             self.descriptors[absorbed_root].parent = Some(keep_root);
+            self.learn_closed(keep_root, absorbed_root);
+        }
+    }
+
+    /// Two variables just became one: if either was known to be a closed
+    /// type, the survivor is.
+    fn learn_closed(&mut self, keep_root: Variable, absorbed_root: Variable) {
+        if self.descriptors[keep_root].closed.is_none() {
+            self.descriptors[keep_root].closed = self.closed_at(absorbed_root);
         }
     }
 
@@ -420,6 +475,10 @@ impl Pool {
         let b_root = self.find(b);
         if a_root != b_root {
             self.descriptors[b_root].parent = Some(a_root);
+            self.learn_closed(a_root, b_root);
+        }
+        if matches!(content, Content::Error) {
+            self.descriptors[a_root].closed = None;
         }
         self.descriptors[a_root].content = content;
     }
@@ -466,12 +525,21 @@ impl Pool {
         // pairing involving one is settled on the structures: spelled out,
         // two different closed types fail wherever they first differ, as two
         // eager copies of them would have.
-        if let (Closed(a_id), Closed(b_id)) =
-            (&self.descriptors[a_root].content, &self.descriptors[b_root].content)
-        {
+        //
+        // The same goes when only one side is still unspelled and the other
+        // is known to be that type: the unspelled side has no children anyone
+        // could be holding, so it simply joins the other. (Two spelled-out
+        // sides go the long way, so that their children are joined too.)
+        if let (Some(a_id), Some(b_id)) = (self.closed_at(a_root), self.closed_at(b_root)) {
             if a_id == b_id {
-                self.absorb(a_root, b_root);
-                return Ok(());
+                if matches!(self.descriptors[b_root].content, Closed(_)) {
+                    self.absorb(a_root, b_root);
+                    return Ok(());
+                }
+                if matches!(self.descriptors[a_root].content, Closed(_)) {
+                    self.absorb(b_root, a_root);
+                    return Ok(());
+                }
             }
         }
         self.spell_out(a_root);
@@ -851,6 +919,10 @@ impl Pool {
                 break;
             }
             if !seen.insert(root) {
+                continue;
+            }
+            // A variable cannot be inside a type that has none.
+            if self.descriptors[root].closed.is_some() {
                 continue;
             }
             if let Content::Structure(flat) = &self.descriptors[root].content {

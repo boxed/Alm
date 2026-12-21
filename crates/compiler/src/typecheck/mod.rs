@@ -357,6 +357,11 @@ impl Checker<'_> {
         let mut stack = vec![var];
         while let Some(next) = stack.pop() {
             let root = self.pool.find(next);
+            // A closed type has no variable in it to keep from being
+            // quantified, and nothing about it is still to be decided.
+            if self.pool.closed_id(root).is_some() {
+                continue;
+            }
             if !free.insert(root) {
                 continue;
             }
@@ -970,13 +975,7 @@ impl Checker<'_> {
         let mut seeds: Vec<Variable> = env_free.iter().copied().collect();
         seeds.sort_unstable();
         for root in seeds {
-            let name = match self.pool.content(root) {
-                Content::RigidVar(name)
-                | Content::FlexVar(Some(name))
-                | Content::RigidSuper(_, name) => Some(name),
-                _ => None,
-            };
-            if let Some(mut name) = name {
+            if let Some(mut name) = self.pool.variable_name(root) {
                 let orig = name.clone();
                 while state.free.contains_key(&name) {
                     name = Name::from(format!("{}_", name));
@@ -2042,6 +2041,15 @@ impl Checker<'_> {
             }
             Access(record, field) => {
                 let record_var = self.infer_expr(record)?;
+                // A record whose fields are already known has the answer in
+                // it. Unifying it with `{ r | field : a }` reaches the same
+                // one, by way of building what is left of the record for `r`
+                // — every other field of the model, for every `model.field`.
+                if let Some(known) =
+                    self.pool.known_row(record_var).and_then(|row| row.get(&field.value).copied())
+                {
+                    return Ok(known);
+                }
                 let field_var = self.pool.fresh_var();
                 let ext = self.pool.fresh_var();
                 let mut fields = std::collections::BTreeMap::new();
@@ -2068,6 +2076,27 @@ impl Checker<'_> {
             }
             Update(record, fields) => {
                 let record_var = self.infer_expr(record)?;
+                // Likewise: when the record is known to have every field being
+                // set, each new value is checked against the field directly.
+                let known: Option<Vec<Variable>> = self.pool.known_row(record_var).and_then(|row| {
+                    fields.iter().map(|(field, _)| row.get(&field.value).copied()).collect()
+                });
+                if let Some(known) = known {
+                    for ((field, value), field_var) in fields.iter().zip(known) {
+                        let value_var = self.infer_expr(value)?;
+                        self.unify_expr(
+                            field_var,
+                            value_var,
+                            value.region,
+                            self.category_of(value),
+                            Expect::Context(
+                                region,
+                                TContext::RecordUpdateValue(field.value.to_string()),
+                            ),
+                        )?;
+                    }
+                    return Ok(record_var);
+                }
                 let mut field_types = std::collections::BTreeMap::new();
                 let mut value_pairs = Vec::new();
                 for (field, value) in fields {

@@ -868,6 +868,16 @@ pub fn compile_project_cached(
             ms(finished.iter().map(|done| done.nanos).sum()),
             ms(chain.iter().copied().max().unwrap_or(0)),
         );
+        // That chain, last module first, with what each link cost.
+        let mut link = (0..jobs.len()).max_by_key(|&i| chain[i]);
+        let mut links: Vec<String> = Vec::new();
+        while let Some(i) = link {
+            if finished[i].nanos >= 1_000_000 {
+                links.push(format!("{} {:.1}", jobs[i].name, ms(finished[i].nanos)));
+            }
+            link = jobs[i].deps.iter().copied().max_by_key(|&dep| chain[dep]);
+        }
+        eprintln!("  chain: {}", links.join(" <- "));
         let mut slowest: Vec<(u64, &str)> =
             jobs.iter().zip(&finished).map(|(job, done)| (done.nanos, job.name.as_str())).collect();
         slowest.sort_unstable_by(|a, b| b.cmp(a));

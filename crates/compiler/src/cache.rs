@@ -167,7 +167,12 @@ pub fn load(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Entry> {
         source_hash: r.u64()?,
         deps: r.vec(|r| Some((r.name()?, r.u64()?)))?,
         interface_hash: r.u64()?,
-        interface: LazyInterface { bytes: r.interface_bytes()? },
+        interface: LazyInterface {
+            bytes: {
+                let len = r.u32()? as usize;
+                r.take(len)?.to_vec()
+            },
+        },
         javascript: r.string()?,
         exports: r.vec(|r| r.name())?,
         uses_debug: r.u8()? != 0,
@@ -214,6 +219,7 @@ pub fn store(dir: &Path, module_path: &Path, fingerprint: u64, entry: &Stored) {
         w.u64(*hash);
     });
     w.u64(entry.interface_hash);
+    w.u32(entry.interface.len() as u32);
     w.bytes.extend_from_slice(entry.interface);
     w.string(entry.javascript);
     w.vec(entry.exports, |w, name| w.name(name));
@@ -315,54 +321,6 @@ impl Writer {
         self.vec(&names, |w, n| w.name(n));
     }
 
-    fn tipe(&mut self, t: &can::Type) {
-        use can::Type::*;
-        match t {
-            Var(n) => {
-                self.u8(0);
-                self.name(n);
-            }
-            Lambda(a, b) => {
-                self.u8(1);
-                self.tipe(a);
-                self.tipe(b);
-            }
-            Type(home, name, args) => {
-                self.u8(2);
-                self.name(home);
-                self.name(name);
-                self.vec(args, |w, a| w.tipe(a));
-            }
-            Record(fields, ext) => {
-                self.u8(3);
-                self.vec(fields, |w, (n, t)| {
-                    w.name(n);
-                    w.tipe(t);
-                });
-                match ext {
-                    Some(n) => {
-                        self.u8(1);
-                        self.name(n);
-                    }
-                    None => self.u8(0),
-                }
-            }
-            Unit => self.u8(4),
-            Tuple(a, b, c) => {
-                self.u8(5);
-                self.tipe(a);
-                self.tipe(b);
-                match c {
-                    Some(c) => {
-                        self.u8(1);
-                        self.tipe(c);
-                    }
-                    None => self.u8(0),
-                }
-            }
-        }
-    }
-
     fn region(&mut self, r: &Region) {
         self.u32(r.start.row);
         self.u32(r.start.col);
@@ -370,27 +328,42 @@ impl Writer {
         self.u32(r.end.col);
     }
 
-    fn union(&mut self, u: &can::Union) {
+    fn union(&mut self, u: &can::Union, types: &mut TypeTable) {
         self.name(&u.name);
         self.vec(&u.vars, |w, v| w.name(v));
         self.vec(&u.ctors, |w, c| {
             w.name(&c.name);
             w.u32(c.index);
-            w.vec(&c.args, |w, a| w.tipe(a));
+            w.vec(&c.args, |w, a| w.u32(types.intern(a)));
             w.region(&c.region);
         });
     }
 
+    /// An interface: the table of every distinct type in it, then the
+    /// interface itself, naming its types by their place in the table.
+    ///
+    /// An application's interfaces say the same few types over and over —
+    /// every function that touches the model spells the whole model out,
+    /// since aliases are expanded by the time a type gets here. Written as
+    /// trees, the interfaces of a 59k-line project were 14 MB, and every
+    /// thread of a build decoded its own copy of them. As a table each
+    /// distinct type is written once and decoded once, and what is decoded
+    /// shares structure the way the checker wants it to.
+    ///
+    /// Everything is visited in sorted order, so the table — and with it the
+    /// bytes, which dependents hash — depends only on what the interface says.
     fn interface(&mut self, i: &Interface) {
-        self.map(&i.values, |w, t| w.tipe(t));
-        self.set(&i.value_names);
-        self.map(&i.unions, |w, u| w.union(u));
-        self.set(&i.open_unions);
-        self.map(&i.aliases, |w, (vars, body)| {
+        let mut types = TypeTable::default();
+        let mut body = Writer::default();
+        body.map(&i.values, |w, t| w.u32(types.intern(t)));
+        body.set(&i.value_names);
+        body.map(&i.unions, |w, u| w.union(u, &mut types));
+        body.set(&i.open_unions);
+        body.map(&i.aliases, |w, (vars, alias)| {
             w.vec(vars, |w, v| w.name(v));
-            w.tipe(body);
+            w.u32(types.intern(alias));
         });
-        self.map(&i.binops, |w, b| {
+        body.map(&i.binops, |w, b| {
             w.u8(match b.associativity {
                 Associativity::Left => 0,
                 Associativity::Non => 1,
@@ -401,11 +374,64 @@ impl Writer {
             match &b.tipe {
                 Some(t) => {
                     w.u8(1);
-                    w.tipe(t);
+                    w.u32(types.intern(t));
                 }
                 None => w.u8(0),
             }
         });
+        self.type_table(&types);
+        self.bytes.extend_from_slice(&body.bytes);
+    }
+
+    /// Every node of a table, in order: a node only refers to earlier ones.
+    fn type_table(&mut self, table: &TypeTable) {
+        self.u32(table.nodes.len() as u32);
+        for node in &table.nodes {
+            match node {
+                TypeNode::Var(n) => {
+                    self.u8(0);
+                    self.name(n);
+                }
+                TypeNode::Lambda(a, b) => {
+                    self.u8(1);
+                    self.u32(*a);
+                    self.u32(*b);
+                }
+                TypeNode::Type(home, name, args) => {
+                    self.u8(2);
+                    self.name(home);
+                    self.name(name);
+                    self.vec(args, |w, a| w.u32(*a));
+                }
+                TypeNode::Record(fields, ext) => {
+                    self.u8(3);
+                    self.vec(fields, |w, (n, i)| {
+                        w.name(n);
+                        w.u32(*i);
+                    });
+                    match ext {
+                        Some(n) => {
+                            self.u8(1);
+                            self.name(n);
+                        }
+                        None => self.u8(0),
+                    }
+                }
+                TypeNode::Unit => self.u8(4),
+                TypeNode::Tuple(a, b, c) => {
+                    self.u8(5);
+                    self.u32(*a);
+                    self.u32(*b);
+                    match c {
+                        Some(c) => {
+                            self.u8(1);
+                            self.u32(*c);
+                        }
+                        None => self.u8(0),
+                    }
+                }
+            }
+        }
     }
 
     fn report(&mut self, r: &Report) {
@@ -473,30 +499,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn tipe(&mut self) -> Option<can::Type> {
-        use can::Type::*;
-        Some(match self.u8()? {
-            0 => Var(self.name()?),
-            1 => Lambda(Rc::new(self.tipe()?), Rc::new(self.tipe()?)),
-            2 => Type(
-                self.name()?,
-                self.name()?,
-                Rc::new(self.vec(|r| r.tipe())?),
-            ),
-            3 => Record(
-                Rc::new(self.vec(|r| Some((r.name()?, r.tipe()?)))?),
-                self.option(|r| r.name())?,
-            ),
-            4 => Unit,
-            5 => Tuple(
-                Rc::new(self.tipe()?),
-                Rc::new(self.tipe()?),
-                self.option(|r| r.tipe())?.map(Rc::new),
-            ),
-            _ => return None,
-        })
-    }
-
     fn region(&mut self) -> Option<Region> {
         Some(Region::new(
             Position::new(self.u32()?, self.u32()?),
@@ -504,7 +506,7 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn union(&mut self) -> Option<can::Union> {
+    fn union(&mut self, types: &Types) -> Option<can::Union> {
         Some(can::Union {
             name: self.name()?,
             vars: self.vec(|r| r.name())?,
@@ -512,7 +514,7 @@ impl<'a> Reader<'a> {
                 Some(can::UnionCtor {
                     name: r.name()?,
                     index: r.u32()?,
-                    args: r.vec(|r| r.tipe())?,
+                    args: r.vec(|r| types.get(r.u32()?))?,
                     region: r.region()?,
                 })
             })?,
@@ -520,12 +522,13 @@ impl<'a> Reader<'a> {
     }
 
     fn interface(&mut self) -> Option<Interface> {
+        let types = self.type_table()?;
         Some(Interface {
-            values: self.map(|r| r.tipe())?,
+            values: self.map(|r| types.get(r.u32()?))?,
             value_names: self.set()?,
-            unions: self.map(|r| r.union())?,
+            unions: self.map(|r| r.union(&types))?,
             open_unions: self.set()?,
-            aliases: self.map(|r| Some((r.vec(|r| r.name())?, r.tipe()?)))?,
+            aliases: self.map(|r| Some((r.vec(|r| r.name())?, types.get(r.u32()?)?)))?,
             binops: self.map(|r| {
                 Some(BinopDef {
                     associativity: match r.u8()? {
@@ -536,105 +539,48 @@ impl<'a> Reader<'a> {
                     },
                     precedence: r.u8()?,
                     function: r.name()?,
-                    tipe: r.option(|r| r.tipe())?,
+                    tipe: r.option(|r| types.get(r.u32()?))?,
                 })
             })?,
         })
     }
 
-    /// The interface's encoded bytes, by decoding it and remembering the span
-    /// it covered. Decoding twice would defeat the point, so this is only for
-    /// the *stored* form — the entry keeps the bytes and decodes on demand.
-    fn interface_bytes(&mut self) -> Option<Vec<u8>> {
-        let start = self.at;
-        self.skip_interface()?;
-        Some(self.bytes[start..self.at].to_vec())
-    }
-
-    /// Walk an interface's encoding without building anything from it.
-    fn skip_interface(&mut self) -> Option<()> {
-        self.skip_map(|r| r.skip_type())?; // values
-        self.skip_vec(|r| r.skip_str())?; // value_names
-        self.skip_map(|r| r.skip_union())?; // unions
-        self.skip_vec(|r| r.skip_str())?; // open_unions
-        self.skip_map(|r| {
-            r.skip_vec(|r| r.skip_str())?;
-            r.skip_type()
-        })?; // aliases
-        self.skip_map(|r| {
-            r.u8()?;
-            r.u8()?;
-            r.skip_str()?;
-            r.skip_option(|r| r.skip_type())
-        })?; // binops
-        Some(())
-    }
-
-    fn skip_str(&mut self) -> Option<()> {
-        let len = self.u32()? as usize;
-        self.take(len)?;
-        Some(())
-    }
-    fn skip_vec(&mut self, mut each: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
-        let len = self.u32()? as usize;
-        if len > self.bytes.len() - self.at {
+    /// A type table, front to back: every node's children are already built.
+    fn type_table(&mut self) -> Option<Types> {
+        let count = self.u32()? as usize;
+        // A corrupt count must not allocate before it fails: a node is at
+        // least a byte.
+        if count > self.bytes.len() - self.at {
             return None;
         }
-        for _ in 0..len {
-            each(self)?;
+        let mut types = Types { built: Vec::with_capacity(count), shared: vec![None; count] };
+        for _ in 0..count {
+            let node = match self.u8()? {
+                0 => can::Type::Var(self.name()?),
+                1 => can::Type::Lambda(types.shared(self.u32()?)?, types.shared(self.u32()?)?),
+                2 => can::Type::Type(
+                    self.name()?,
+                    self.name()?,
+                    Rc::new(self.vec(|r| types.get(r.u32()?))?),
+                ),
+                3 => can::Type::Record(
+                    Rc::new(self.vec(|r| Some((r.name()?, types.get(r.u32()?)?)))?),
+                    self.option(|r| r.name())?,
+                ),
+                4 => can::Type::Unit,
+                5 => can::Type::Tuple(
+                    types.shared(self.u32()?)?,
+                    types.shared(self.u32()?)?,
+                    match self.option(|r| r.u32())? {
+                        Some(i) => Some(types.shared(i)?),
+                        None => None,
+                    },
+                ),
+                _ => return None,
+            };
+            types.built.push(node);
         }
-        Some(())
-    }
-    fn skip_map(&mut self, mut each: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
-        self.skip_vec(|r| {
-            r.skip_str()?;
-            each(r)
-        })
-    }
-    fn skip_option(&mut self, each: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
-        match self.u8()? {
-            0 => Some(()),
-            1 => each(self),
-            _ => None,
-        }
-    }
-    fn skip_type(&mut self) -> Option<()> {
-        match self.u8()? {
-            0 => self.skip_str(),
-            1 => {
-                self.skip_type()?;
-                self.skip_type()
-            }
-            2 => {
-                self.skip_str()?;
-                self.skip_str()?;
-                self.skip_vec(|r| r.skip_type())
-            }
-            3 => {
-                self.skip_vec(|r| {
-                    r.skip_str()?;
-                    r.skip_type()
-                })?;
-                self.skip_option(|r| r.skip_str())
-            }
-            4 => Some(()),
-            5 => {
-                self.skip_type()?;
-                self.skip_type()?;
-                self.skip_option(|r| r.skip_type())
-            }
-            _ => None,
-        }
-    }
-    fn skip_union(&mut self) -> Option<()> {
-        self.skip_str()?;
-        self.skip_vec(|r| r.skip_str())?;
-        self.skip_vec(|r| {
-            r.skip_str()?;
-            r.u32()?;
-            r.skip_vec(|r| r.skip_type())?;
-            r.region().map(|_| ())
-        })
+        Some(types)
     }
 
     fn report(&mut self) -> Option<Report> {
@@ -811,6 +757,26 @@ struct TypeTable {
     lists: HashMap<usize, Vec<u32>>,
 }
 
+/// A decoded type table: each distinct type built once, and shared from there.
+struct Types {
+    built: Vec<can::Type>,
+    /// The same types behind an `Rc`, for the parents that hold a child that
+    /// way, made on first use so two parents of one child share it.
+    shared: Vec<Option<Rc<can::Type>>>,
+}
+
+impl Types {
+    fn get(&self, at: u32) -> Option<can::Type> {
+        self.built.get(at as usize).cloned()
+    }
+
+    fn shared(&mut self, at: u32) -> Option<Rc<can::Type>> {
+        let built = self.built.get(at as usize)?;
+        let slot = self.shared.get_mut(at as usize)?;
+        Some(slot.get_or_insert_with(|| Rc::new(built.clone())).clone())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum TypeNode {
     Var(Name),
@@ -893,57 +859,17 @@ pub fn load_check(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Ch
     let deps = r.vec(|r| Some((r.name()?, r.u64()?)))?;
     let interface_hash = r.u64()?;
 
-    // The table, front to back: every node's children are already built.
-    let mut built: Vec<can::Type> = Vec::new();
-    let count = r.u32()? as usize;
-    if count > r.bytes.len() - r.at {
-        return None;
-    }
-    for _ in 0..count {
-        let at = |i: u32, built: &Vec<can::Type>| built.get(i as usize).cloned();
-        let node = match r.u8()? {
-            0 => can::Type::Var(r.name()?),
-            1 => can::Type::Lambda(
-                Rc::new(at(r.u32()?, &built)?),
-                Rc::new(at(r.u32()?, &built)?),
-            ),
-            2 => can::Type::Type(
-                r.name()?,
-                r.name()?,
-                Rc::new(r.vec(|r| r.u32())?.into_iter().map(|i| at(i, &built)).collect::<Option<Vec<_>>>()?),
-            ),
-            3 => can::Type::Record(
-                Rc::new(
-                    r.vec(|r| Some((r.name()?, r.u32()?)))?
-                        .into_iter()
-                        .map(|(n, i)| Some((n, at(i, &built)?)))
-                        .collect::<Option<Vec<_>>>()?,
-                ),
-                r.option(|r| r.name())?,
-            ),
-            4 => can::Type::Unit,
-            5 => can::Type::Tuple(
-                Rc::new(at(r.u32()?, &built)?),
-                Rc::new(at(r.u32()?, &built)?),
-                match r.option(|r| r.u32())? {
-                    Some(i) => Some(Rc::new(at(i, &built)?)),
-                    None => None,
-                },
-            ),
-            _ => return None,
-        };
-        built.push(node);
-    }
+    let table = r.type_table()?;
 
     let types = r
         .vec(|r| Some((r.name()?, r.u32()?)))?
         .into_iter()
-        .map(|(n, i)| Some((n, built.get(i as usize)?.clone())))
+        .map(|(n, i)| Some((n, table.get(i)?)))
         .collect::<Option<HashMap<_, _>>>()?;
     let node_types = r
         .vec(|r| Some((r.region()?, r.u32()?)))?
         .into_iter()
-        .map(|(region, i)| Some((region, built.get(i as usize)?.clone())))
+        .map(|(region, i)| Some((region, table.get(i)?)))
         .collect::<Option<HashMap<_, _>>>()?;
     let scalar_comparisons = r.vec(|r| r.region())?.into_iter().collect();
 
@@ -979,53 +905,7 @@ pub fn store_check(dir: &Path, module_path: &Path, fingerprint: u64, entry: &Che
     });
     w.u64(entry.interface_hash);
 
-    w.u32(table.nodes.len() as u32);
-    for node in &table.nodes {
-        match node {
-            TypeNode::Var(n) => {
-                w.u8(0);
-                w.name(n);
-            }
-            TypeNode::Lambda(a, b) => {
-                w.u8(1);
-                w.u32(*a);
-                w.u32(*b);
-            }
-            TypeNode::Type(home, name, args) => {
-                w.u8(2);
-                w.name(home);
-                w.name(name);
-                w.vec(args, |w, a| w.u32(*a));
-            }
-            TypeNode::Record(fields, ext) => {
-                w.u8(3);
-                w.vec(fields, |w, (n, i)| {
-                    w.name(n);
-                    w.u32(*i);
-                });
-                match ext {
-                    Some(n) => {
-                        w.u8(1);
-                        w.name(n);
-                    }
-                    None => w.u8(0),
-                }
-            }
-            TypeNode::Unit => w.u8(4),
-            TypeNode::Tuple(a, b, c) => {
-                w.u8(5);
-                w.u32(*a);
-                w.u32(*b);
-                match c {
-                    Some(c) => {
-                        w.u8(1);
-                        w.u32(*c);
-                    }
-                    None => w.u8(0),
-                }
-            }
-        }
-    }
+    w.type_table(&table);
 
     w.vec(&types, |w, (name, at)| {
         w.name(name);

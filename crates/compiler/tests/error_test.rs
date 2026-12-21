@@ -182,6 +182,36 @@ fn types_without_variables_compare_by_what_they_are() {
     );
 }
 
+/// Reading or setting a field of a record whose shape is already known goes
+/// straight to that field. The reports have to be the ones unifying with
+/// `{ r | field : a }` gives.
+#[test]
+fn fields_of_a_known_record() {
+    let alias = "type alias P =\n    { x : Int, y : String }\n\n";
+    let with = |body: &str| format!("{alias}{body}");
+    expect(&with("a : P -> Int\na r =\n    r.z\n"), "This `r` record does not have a `z` field:");
+    expect(&with("b : P -> P\nb r =\n    { r | x = \"s\" }\n"), "I cannot update the `x` field like this:");
+    expect(&with("c : P -> P\nc r =\n    { r | z = 1 }\n"), "The `r` record does not have a `z` field:");
+    expect(&with("d : P -> String\nd r =\n    r.x\n"), "The value at .x is a:");
+    // One wrong use of a field does not spoil the next use of the record.
+    let errors = errors_of(&with(
+        "e : P -> String\ne r =\n    r.x\n\n\nf : P -> String\nf r =\n    r.x\n",
+    ));
+    assert_eq!(errors.matches("TYPE MISMATCH: ").count(), 2, "{errors}");
+
+    let source = format!(
+        "module Test exposing (..)\n\n{alias}\
+         g : P -> P\ng r =\n    {{ r | x = r.x + 1, y = r.y ++ \"!\" }}\n\n\
+         h : {{ a | x : Int }} -> {{ a | x : Int }}\nh r =\n    {{ r | x = r.x + 1 }}\n\n\
+         i =\n    let\n        r =\n            {{ x = 1, y = \"\" }}\n    in\n    (g r).x + (h r).x + (h (g r)).x\n\n\
+         j r =\n    r.x + r.x\n\n\
+         k : P -> Int\nk r =\n    j r + j {{ x = 2 }}\n"
+    );
+    if let Err(reports) = alm_compiler::compile(&source) {
+        panic!("{}", reports.iter().map(|r| r.render("src/Test.elm", &source)).collect::<String>());
+    }
+}
+
 #[test]
 fn unknown_operator() {
     expect("x = 1 <=> 2\n", "I do not recognize the `<=>` operator");
