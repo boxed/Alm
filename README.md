@@ -166,8 +166,8 @@ Dropping a `Time.every` subscription or cancelling a tracked request
 
 ## Benchmarks
 
-Compile speed for the JavaScript target, measured by `compile-bench/run.py` on
-Apple Silicon, median of 5 runs. Every workload is public and pinned:
+Compile speed, measured by `compile-bench/run.py` on Apple Silicon, median of 5
+runs. Every workload is public and pinned:
 [exosphere](https://gitlab.com/exosphere/exosphere) at `be3d7114` is 59k lines
 over 212 modules and 58 packages. The elm column is 0.19.1, the release these
 were measured against; 0.19.2 and 0.19.3 both changed elm's build speed, so it
@@ -175,8 +175,8 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **106 ms** | 1314 ms |
-| incremental (one module edited) | 165 ms | **27 ms** | 1133 ms |
+| full (build cache cleared) | 1507 ms | **106 ms** | 319 ms |
+| incremental (one module edited) | 165 ms | **27 ms** | 257 ms |
 | no-op (nothing changed at all) | 168 ms | **7 ms** | **7 ms** |
 
 A full JavaScript build is 14x faster than elm's, an incremental one 6.1x and a
@@ -208,6 +208,30 @@ expanded once per module and shared by every annotation that names it, rather
 than copied out for each. A cached interface is stored the same way, as a table
 of its distinct types.
 
+A full wasm-gc build of exosphere is 4.7x faster than elm's JavaScript one. Its
+incremental build is the one figure here that elm wins: after the front end
+(which runs on the same threads as for JavaScript, and reuses the cached type
+checker output) there is still the whole program to specialize and emit, and
+that is 220 of the 257 ms. Specializations are named by an id for their type
+rather than by the type spelled out, which is most of how that came down from
+1133 ms.
+
+The native target has no elm counterpart to measure against. Two libraries,
+each with a `main` that pulls in every module:
+
+| native | full | incremental | no-op |
+|---|---|---|---|
+| terezka/elm-charts | 487 ms | 472 ms | 5 ms |
+| terezka/elm-charts `--dev` | 205 ms | 159 ms | 5 ms |
+| ianmackenzie/elm-geometry | 778 ms | 762 ms | 7 ms |
+| ianmackenzie/elm-geometry `--dev` | 260 ms | 198 ms | 7 ms |
+
+Nearly all of a native build is LLVM and the linker. Optimization runs over the
+whole program on one thread; turning the result into machine code is then shared
+between up to four, each writing an object file for its share of the functions
+(`ALM_NATIVE_UNITS=n` to choose, `1` for a single object). Every function
+compiles to the same instructions either way. `--dev` skips the optimizer.
+
 Bundle sizes for exosphere, pre-minification: alm 3591 KB, elm dev 3312 KB, elm
 `--optimize` 3093 KB — 8% larger than elm's development build here. On a smaller
 codebase alm comes out well under elm, since tree-shaking the hand-written
@@ -225,11 +249,13 @@ build left it — is skipped outright rather than redone.
 
 The JavaScript target reuses a module whole: interface, generated code, exports.
 wasm-gc and native cannot, because monomorphization is whole-program and reads
-every module's AST; they cache the type checker's output instead (~76% of a cold
-build) and rebuild the AST from source each time. That is why their incremental
-builds improve but stay well above alm-js — the work left is monomorphization
-and code generation, and neither is per module. Native gains least of all, since
-LLVM dominates its build.
+every module's AST; they cache the type checker's output instead and rebuild the
+AST from source each time, on the same threads a JavaScript build uses. That is
+why their incremental builds stay well above alm-js — the work left is
+monomorphization and code generation, and neither is per module. Native gains
+least of all, since LLVM dominates its build. It also keeps the runtime library
+every program is linked with in `.alm-stuff/native` (23 MB), rather than writing
+it out for each build.
 
 The cache is invalidated by the compiler binary itself, so it cannot survive a
 change to alm. An incremental build is byte-for-byte what a full build produces,

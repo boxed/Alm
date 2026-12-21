@@ -435,6 +435,10 @@ fn emit_objects(
         }
         sizes.push((function.get_name().to_bytes().to_vec(), size));
     }
+    // So does one with a global LLVM gives a meaning of its own
+    // (`llvm.global_ctors`, `llvm.used`): those have a linkage that cannot be
+    // changed, and no single object they belong in. The generator makes none.
+    whole |= module.get_globals().any(|global| global.get_name().to_bytes().starts_with(b"llvm."));
     let total: usize = sizes.iter().map(|(_, size)| size).sum();
     let units = std::env::var("ALM_NATIVE_UNITS")
         .ok()
