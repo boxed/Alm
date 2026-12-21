@@ -234,6 +234,9 @@ fn make(args: &[String]) -> ExitCode {
         });
     }
 
+    // From here on this is one build and then the process is over.
+    alm_compiler::project::exits_after_build();
+
     if let Some(docs_path) = &docs {
         match alm_compiler::project::generate_docs(&input) {
             Ok(json) => {

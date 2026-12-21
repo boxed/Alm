@@ -735,7 +735,7 @@ pub struct CheckEntry {
     /// Every top-level definition's type.
     pub types: HashMap<Name, can::Type>,
     /// Every expression's type, keyed by source region.
-    pub node_types: HashMap<Region, can::Type>,
+    pub node_types: crate::data::fxhash::FxHashMap<Region, can::Type>,
     /// `can::Module::scalar_comparisons`, which the checker also produces.
     pub scalar_comparisons: HashSet<Region>,
 }
@@ -745,7 +745,7 @@ pub struct CheckStored<'a> {
     pub deps: &'a [(Name, u64)],
     pub interface_hash: u64,
     pub types: &'a HashMap<Name, can::Type>,
-    pub node_types: &'a HashMap<Region, can::Type>,
+    pub node_types: &'a crate::data::fxhash::FxHashMap<Region, can::Type>,
     pub scalar_comparisons: &'a HashSet<Region>,
 }
 
@@ -884,7 +884,7 @@ pub fn load_check(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Ch
         .vec(|r| Some((r.region()?, r.u32()?)))?
         .into_iter()
         .map(|(region, i)| Some((region, table.get(i)?)))
-        .collect::<Option<HashMap<_, _>>>()?;
+        .collect::<Option<crate::data::fxhash::FxHashMap<_, _>>>()?;
     let scalar_comparisons = r.vec(|r| r.region())?.into_iter().collect();
 
     (r.at == bytes.len()).then_some(CheckEntry {

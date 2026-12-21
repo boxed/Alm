@@ -9,7 +9,7 @@ use alm_compiler::reporting::Region;
 use std::rc::Rc;
 use alm_compiler::{canonicalize, parse, typecheck};
 
-fn check(src: &str) -> (can::Module, std::collections::HashMap<Region, can::Type>) {
+fn check(src: &str) -> (can::Module, alm_compiler::data::fxhash::FxHashMap<Region, can::Type>) {
     let module = parse::parse_module(src).expect("parse");
     let canonical = canonicalize::canonicalize(&module).expect("canonicalize");
     let interfaces = Interfaces::new();

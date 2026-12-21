@@ -19,7 +19,7 @@
 //! builds a fully typed body for each. Only physical representation is deferred
 //! — that is [`crate::ir::layout`]'s job, consulted later by the backend.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -45,20 +45,20 @@ pub struct ModuleInfo<'a> {
     pub name: Name,
     pub module: &'a can::Module,
     pub types: &'a HashMap<Name, can::Type>,
-    pub node_types: &'a HashMap<Region, can::Type>,
+    pub node_types: &'a FxHashMap<Region, can::Type>,
 }
 
 /// A module's definitions plus the type info needed to specialize them.
 struct ModuleCtx<'a> {
-    defs: HashMap<Name, &'a can::Def>,
+    defs: FxHashMap<Name, &'a can::Def>,
     types: &'a HashMap<Name, can::Type>,
-    node_types: &'a HashMap<Region, can::Type>,
+    node_types: &'a FxHashMap<Region, can::Type>,
     /// True for an `effect module`: its `command`/`subscription` are synthetic
     /// top-level leaf-builders (no source def), resolved as globals.
     is_effect: bool,
     /// The module's `port` declarations. A port has no definition to specialize,
     /// so a use of one keeps its plain name for the back end to recognize.
-    ports: HashSet<Name>,
+    ports: FxHashSet<Name>,
 }
 
 /// A use of a built-in/kernel function (`VarForeign`) at a concrete type.
@@ -85,7 +85,7 @@ pub struct MonoSet {
 pub fn analyze(
     module: &can::Module,
     types: &HashMap<Name, can::Type>,
-    node_types: &HashMap<Region, can::Type>,
+    node_types: &FxHashMap<Region, can::Type>,
 ) -> MonoSet {
     let info = ModuleInfo {
         name: module.name.clone(),
@@ -136,7 +136,7 @@ pub fn analyze_project(modules: &[ModuleInfo], entry: &Name) -> MonoSet {
             .get(&instance.name)
             .cloned()
             .unwrap_or_else(|| instance.tipe.clone());
-        let mut subst = HashMap::new();
+        let mut subst = FxHashMap::default();
         match_type(&scheme, &instance.tipe, &mut subst);
 
         let mut refs = Vec::new();
@@ -205,7 +205,7 @@ pub fn analyze_project(modules: &[ModuleInfo], entry: &Name) -> MonoSet {
     set
 }
 
-fn build_ctxs<'a>(modules: &'a [ModuleInfo<'a>]) -> HashMap<Name, ModuleCtx<'a>> {
+fn build_ctxs<'a>(modules: &'a [ModuleInfo<'a>]) -> FxHashMap<Name, ModuleCtx<'a>> {
     modules
         .iter()
         .map(|m| {
@@ -441,8 +441,8 @@ fn record_foreign(set: &mut MonoSet, use_: ForeignUse) {
 }
 
 /// Build a name -> definition index over top-level declarations.
-fn index_defs(module: &can::Module) -> HashMap<Name, &can::Def> {
-    let mut defs = HashMap::new();
+fn index_defs(module: &can::Module) -> FxHashMap<Name, &can::Def> {
+    let mut defs = FxHashMap::default();
     for group in &module.decls {
         match group {
             can::DeclGroup::Value(def) => {
@@ -517,7 +517,7 @@ fn collect_refs<'a>(expr: &'a can::Expr, out: &mut Vec<&'a can::Expr>) {
 /// is (ideally) ground. Bind each variable to the concrete type facing it.
 /// Structural mismatches are tolerated — an unbound variable simply stays
 /// unbound, which is fine for phantom variables.
-fn match_type(generic: &can::Type, concrete: &can::Type, subst: &mut HashMap<Name, can::Type>) {
+fn match_type(generic: &can::Type, concrete: &can::Type, subst: &mut FxHashMap<Name, can::Type>) {
     use can::Type::*;
     match (generic, concrete) {
         (Var(name), _) => {
@@ -551,7 +551,7 @@ fn match_type(generic: &can::Type, concrete: &can::Type, subst: &mut HashMap<Nam
             // typed backend would lay it out with only the mentioned fields and
             // read subsequent fields at the wrong struct offsets.
             if let Some(ext) = ext1 {
-                let named: std::collections::HashSet<&Name> =
+                let named: FxHashSet<&Name> =
                     f1.iter().map(|(n, _)| n).collect();
                 let extra: Vec<(Name, can::Type)> = f2
                     .iter()
@@ -682,7 +682,7 @@ pub enum TypedLetDecl {
 pub fn specialize_program(
     module: &can::Module,
     types: &HashMap<Name, can::Type>,
-    node_types: &HashMap<Region, can::Type>,
+    node_types: &FxHashMap<Region, can::Type>,
 ) -> MonoProgram {
     let info = ModuleInfo {
         name: module.name.clone(),
@@ -753,7 +753,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
     // `command`/`subscription` are synthesized on demand below.
     let app_msg = app_msg_type(&ctxs, entry);
     let mut managers: Vec<ManagerReg> = Vec::new();
-    let mut mgr_by_home: HashMap<Name, u32> = HashMap::new();
+    let mut mgr_by_home: FxHashMap<Name, u32> = FxHashMap::default();
     for m in modules {
         let Some(manager) = &m.module.manager else {
             continue;
@@ -841,7 +841,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
             .get(&instance.name)
             .cloned()
             .unwrap_or_else(|| instance.tipe.clone());
-        let mut subst = HashMap::new();
+        let mut subst = FxHashMap::default();
         match_type(&scheme, &instance.tipe, &mut subst);
 
         // Peel argument types off the concrete function type.
@@ -930,7 +930,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
 /// The app's concrete message type, from the entry module's
 /// `main : Program flags model msg` (the 3rd type argument). Effect managers
 /// instantiate their runtime entry points at this `msg`. Falls back to Unit.
-fn app_msg_type(ctxs: &HashMap<Name, ModuleCtx>, entry: &Name) -> can::Type {
+fn app_msg_type(ctxs: &FxHashMap<Name, ModuleCtx>, entry: &Name) -> can::Type {
     ctxs.get(entry)
         .and_then(|c| c.types.get(&Name::from("main")))
         .and_then(|t| match t {
@@ -1048,7 +1048,7 @@ fn synth_leaf_fn(instance: &Instance, idx: u32) -> Option<TypedFn> {
 #[derive(Default)]
 struct Reducer {
     /// Zero-parameter, function-typed local bindings, inlined where applied.
-    inlinable: HashMap<Name, TypedExpr>,
+    inlinable: FxHashMap<Name, TypedExpr>,
     fresh: usize,
 }
 
@@ -1314,7 +1314,7 @@ struct Specializer<'a> {
     /// top-level references).
     module: &'a Name,
     ctx: &'a ModuleCtx<'a>,
-    project: &'a HashMap<Name, ModuleCtx<'a>>,
+    project: &'a FxHashMap<Name, ModuleCtx<'a>>,
     /// Every project-level reference this specialization resolves to a concrete
     /// `Global`, recorded as an instance to compile. This drives discovery from
     /// specialization itself, so references that only become concrete after
@@ -1326,7 +1326,7 @@ struct Specializer<'a> {
 
 impl Specializer<'_> {
     /// The concrete type of a node under a substitution.
-    fn node_ty(&self, expr: &can::Expr, subst: &HashMap<Name, can::Type>) -> can::Type {
+    fn node_ty(&self, expr: &can::Expr, subst: &FxHashMap<Name, can::Type>) -> can::Type {
         let captured = match self.ctx.node_types.get(&expr.region) {
             Some(t) => t.clone(),
             None => {
@@ -1346,7 +1346,7 @@ impl Specializer<'_> {
         apply_subst(subst, &captured)
     }
 
-    fn expr(&self, expr: &can::Expr, subst: &HashMap<Name, can::Type>) -> TypedExpr {
+    fn expr(&self, expr: &can::Expr, subst: &FxHashMap<Name, can::Type>) -> TypedExpr {
         use can::Expr_::*;
         let tipe = self.node_ty(expr, subst);
         let kind = match &expr.value {
@@ -1611,7 +1611,7 @@ impl Specializer<'_> {
     fn let_decl(
         &self,
         decl: &can::LetDecl,
-        subst: &HashMap<Name, can::Type>,
+        subst: &FxHashMap<Name, can::Type>,
     ) -> TypedLetDecl {
         match decl {
             can::LetDecl::Def(def) => {
@@ -1657,7 +1657,7 @@ impl Specializer<'_> {
         &self,
         decls: &[can::LetDecl],
         body: &can::Expr,
-        subst: &HashMap<Name, can::Type>,
+        subst: &FxHashMap<Name, can::Type>,
     ) -> TypedKind {
         // Identify the polymorphic-in-context local *functions* in this block:
         // name -> (definition, its generic recorded type, whether recursive).
@@ -1666,8 +1666,8 @@ impl Specializer<'_> {
             generic: can::Type,
             recursive: bool,
         }
-        let mut polys: HashMap<Name, PolyLocal> = HashMap::new();
-        let mut poly_index: HashMap<usize, Vec<Name>> = HashMap::new();
+        let mut polys: FxHashMap<Name, PolyLocal> = FxHashMap::default();
+        let mut poly_index: FxHashMap<usize, Vec<Name>> = FxHashMap::default();
         for (i, decl) in decls.iter().enumerate() {
             // Any local binding whose type is polymorphic in context needs
             // per-use-site specialization -- including a *point-free* one
@@ -1748,10 +1748,10 @@ impl Specializer<'_> {
             );
         }
 
-        let poly_names: std::collections::HashSet<Name> = polys.keys().cloned().collect();
+        let poly_names: FxHashSet<Name> = polys.keys().cloned().collect();
 
         // Produce the non-poly decls (in place, keyed by index) and the body.
-        let mut nonpoly: HashMap<usize, TypedLetDecl> = HashMap::new();
+        let mut nonpoly: FxHashMap<usize, TypedLetDecl> = FxHashMap::default();
         for (i, decl) in decls.iter().enumerate() {
             if poly_index.contains_key(&i) {
                 continue;
@@ -1766,7 +1766,7 @@ impl Specializer<'_> {
         // recursion and poly-to-poly calls are covered.
         let mut queue: Vec<(Name, can::Type)> = Vec::new();
         {
-            let mut masked = std::collections::HashSet::new();
+            let mut masked = FxHashSet::default();
             scan_local_uses(&body_t, &poly_names, &mut masked, &mut queue);
             // In declaration order, NOT `nonpoly.values()`. This seeds the
             // worklist below, whose order decides the order a poly local's
@@ -1783,7 +1783,7 @@ impl Specializer<'_> {
         }
         let mut seen: FxHashSet<String> = FxHashSet::default();
         let mut spec_decls: FxHashMap<String, TypedLetDecl> = FxHashMap::default();
-        let mut per_name: HashMap<Name, Vec<Name>> = HashMap::new();
+        let mut per_name: FxHashMap<Name, Vec<Name>> = FxHashMap::default();
         let mut qi = 0;
         while qi < queue.len() {
             let (name, ty) = queue[qi].clone();
@@ -1804,7 +1804,7 @@ impl Specializer<'_> {
             match_type(&g_sub, &ty, &mut subst_i);
             let (params, spec_body) = self.local_def_params_body(poly.def, &subst_i);
             {
-                let mut masked = std::collections::HashSet::new();
+                let mut masked = FxHashSet::default();
                 scan_local_uses(&spec_body, &poly_names, &mut masked, &mut queue);
             }
             let inner = TypedLetDecl::Def {
@@ -1820,7 +1820,7 @@ impl Specializer<'_> {
         // local expands in place into its specialized copies; a poly local with
         // no discovered use falls back to the ordinary single copy.
         let mut out_decls: Vec<TypedLetDecl> = Vec::new();
-        let mut specialized: std::collections::HashSet<Name> = std::collections::HashSet::new();
+        let mut specialized: FxHashSet<Name> = FxHashSet::default();
         for (i, decl) in decls.iter().enumerate() {
             match poly_index.get(&i) {
                 Some(names) => {
@@ -1873,7 +1873,7 @@ impl Specializer<'_> {
         // does not exist.
         let emitted: FxHashSet<String> = seen;
         {
-            let mut masked = std::collections::HashSet::new();
+            let mut masked = FxHashSet::default();
             rewrite_local_uses(&mut body_t, &specialized, &emitted, &mut masked);
         }
         for d in out_decls.iter_mut() {
@@ -1903,7 +1903,7 @@ impl Specializer<'_> {
     fn local_def_params_body(
         &self,
         def: &can::Def,
-        subst: &HashMap<Name, can::Type>,
+        subst: &FxHashMap<Name, can::Type>,
     ) -> (Vec<(can::Pattern, can::Type)>, TypedExpr) {
         let mut remaining = self
             .ctx
@@ -2079,9 +2079,9 @@ fn decl_bound_names(decls: &[TypedLetDecl], out: &mut Vec<Name>) {
 /// `masked`, restoring the mask afterwards.
 fn with_masked<R>(
     binders: &[Name],
-    poly: &std::collections::HashSet<Name>,
-    masked: &mut std::collections::HashSet<Name>,
-    f: impl FnOnce(&mut std::collections::HashSet<Name>) -> R,
+    poly: &FxHashSet<Name>,
+    masked: &mut FxHashSet<Name>,
+    f: impl FnOnce(&mut FxHashSet<Name>) -> R,
 ) -> R {
     let added: Vec<Name> = binders
         .iter()
@@ -2100,8 +2100,8 @@ fn with_masked<R>(
 /// inner binder that rebinds the name.
 fn scan_local_uses(
     e: &TypedExpr,
-    poly: &std::collections::HashSet<Name>,
-    masked: &mut std::collections::HashSet<Name>,
+    poly: &FxHashSet<Name>,
+    masked: &mut FxHashSet<Name>,
     out: &mut Vec<(Name, can::Type)>,
 ) {
     use TypedKind::*;
@@ -2174,17 +2174,17 @@ fn scan_local_uses(
 /// block's own binders are assumed already masked by the caller).
 fn scan_decl_uses(
     decl: &TypedLetDecl,
-    poly: &std::collections::HashSet<Name>,
+    poly: &FxHashSet<Name>,
     out: &mut Vec<(Name, can::Type)>,
 ) {
-    let mut masked = std::collections::HashSet::new();
+    let mut masked = FxHashSet::default();
     scan_decl_uses_masked(decl, poly, &mut masked, out);
 }
 
 fn scan_decl_uses_masked(
     decl: &TypedLetDecl,
-    poly: &std::collections::HashSet<Name>,
-    masked: &mut std::collections::HashSet<Name>,
+    poly: &FxHashSet<Name>,
+    masked: &mut FxHashSet<Name>,
     out: &mut Vec<(Name, can::Type)>,
 ) {
     match decl {
@@ -2209,9 +2209,9 @@ fn scan_decl_uses_masked(
 /// actually exist; a use whose copy is missing is left untouched.
 fn rewrite_local_uses(
     e: &mut TypedExpr,
-    specialized: &std::collections::HashSet<Name>,
+    specialized: &FxHashSet<Name>,
     emitted: &FxHashSet<String>,
-    masked: &mut std::collections::HashSet<Name>,
+    masked: &mut FxHashSet<Name>,
 ) {
     use TypedKind::*;
     let tipe = e.tipe.clone();
@@ -2312,18 +2312,18 @@ fn rewrite_local_uses(
 /// *not* masked: a self-reference must route to this same specialized copy.
 fn rewrite_decl_uses(
     decl: &mut TypedLetDecl,
-    specialized: &std::collections::HashSet<Name>,
+    specialized: &FxHashSet<Name>,
     emitted: &FxHashSet<String>,
 ) {
-    let mut masked = std::collections::HashSet::new();
+    let mut masked = FxHashSet::default();
     rewrite_decl_uses_masked(decl, specialized, emitted, &mut masked);
 }
 
 fn rewrite_decl_uses_masked(
     decl: &mut TypedLetDecl,
-    specialized: &std::collections::HashSet<Name>,
+    specialized: &FxHashSet<Name>,
     emitted: &FxHashSet<String>,
-    masked: &mut std::collections::HashSet<Name>,
+    masked: &mut FxHashSet<Name>,
 ) {
     match decl {
         TypedLetDecl::Def { params, body, .. } => {
@@ -2540,8 +2540,16 @@ impl TypeIds {
 
     /// As `id_of`, for a type behind its own `Rc`.
     fn id_of_shared(&mut self, tipe: &Rc<can::Type>) -> Option<u32> {
-        self.pin(Rc::as_ptr(tipe) as usize, || TypePin::One(tipe.clone()));
-        self.id_of_pinned(tipe)
+        let address = Rc::as_ptr(tipe) as usize;
+        if let Some(known) = self.seen.get(&address) {
+            return *known;
+        }
+        // Pinned exactly when first looked at, so `seen` is the record of
+        // that as well: no second set to keep in step with it.
+        self.pins.push(TypePin::One(tipe.clone()));
+        let id = self.id_of(tipe);
+        self.seen.insert(address, id);
+        id
     }
 
     /// As `id_of`, for a node inside an allocation that is already pinned,
@@ -2584,7 +2592,7 @@ impl TypeIds {
         if let Some(&known) = self.ground.get(&address) {
             return known;
         }
-        self.pin(address, || TypePin::One(tipe.clone()));
+        self.pins.push(TypePin::One(tipe.clone()));
         let ground = self.is_ground(tipe);
         self.ground.insert(address, ground);
         ground
@@ -2811,7 +2819,7 @@ fn write_mangled(tipe: &can::Type, vars: &mut Vec<Name>, out: &mut String) {
 /// re-materialize a large shared type (elm-athlete's style records) on every
 /// call, re-inflating the very duplication interning removes. `subst_shared`
 /// returns `None` for "unchanged" so callers can reuse the original `Rc`.
-fn apply_subst(subst: &HashMap<Name, can::Type>, tipe: &can::Type) -> can::Type {
+fn apply_subst(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type) -> can::Type {
     subst_shared(subst, tipe).unwrap_or_else(|| tipe.clone())
 }
 
@@ -2824,7 +2832,7 @@ fn apply_subst(subst: &HashMap<Name, can::Type>, tipe: &can::Type) -> can::Type 
 /// mention. Walking each one to find nothing to replace was most of
 /// monomorphization, so whether an allocation holds a variable is remembered
 /// by its address (`TypeIds::ground`) and asked before going in.
-fn subst_shared(subst: &HashMap<Name, can::Type>, tipe: &can::Type) -> Option<can::Type> {
+fn subst_shared(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type) -> Option<can::Type> {
     use can::Type::*;
     if subst.is_empty() {
         return None;
@@ -2843,7 +2851,7 @@ fn subst_shared(subst: &HashMap<Name, can::Type>, tipe: &can::Type) -> Option<ca
     }
     // An unchanged child: reuse the shared `Rc` (O(1)); a changed one: box the
     // new type. `changed` tracks whether any child actually differed.
-    fn child(subst: &HashMap<Name, can::Type>, rc: &Rc<can::Type>, changed: &mut bool) -> Rc<can::Type> {
+    fn child(subst: &FxHashMap<Name, can::Type>, rc: &Rc<can::Type>, changed: &mut bool) -> Rc<can::Type> {
         match subst_shared(subst, rc) {
             Some(t) => {
                 *changed = true;
@@ -2901,7 +2909,7 @@ fn subst_shared(subst: &HashMap<Name, can::Type>, tipe: &can::Type) -> Option<ca
             if let Some(x) = ext {
                 if let Some(Record(extra, extra_ext)) = subst.get(x) {
                     changed = true;
-                    let present: std::collections::HashSet<&Name> =
+                    let present: FxHashSet<&Name> =
                         new_fields.iter().map(|(n, _)| n).collect();
                     let extra: Vec<(Name, can::Type)> = extra
                         .iter()

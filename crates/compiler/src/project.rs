@@ -274,7 +274,7 @@ pub struct CheckedProject {
     /// `_Utils_cmp`. Building it is the most expensive thing the checker does,
     /// but leaving it out makes every compiled program slower, so only callers
     /// that generate no code at all (`generate_docs`) ask to skip it.
-    pub node_types: HashMap<Name, HashMap<Region, can::Type>>,
+    pub node_types: HashMap<Name, crate::data::fxhash::FxHashMap<Region, can::Type>>,
     /// Per-module, the inferred type of every top-level definition.
     pub types: HashMap<Name, HashMap<Name, can::Type>>,
     /// Per-module, its source file path and text — retained for source maps
@@ -675,6 +675,29 @@ fn js_options(optimize: bool) -> String {
 /// Compile a project to a native binary or wasm module at `output` via the
 /// LLVM backend.
 #[cfg(feature = "native")]
+/// Whether the process ends when the build does. See `exits_after_build`.
+static EXITS_AFTER_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says that this process compiles once and then exits, as `alm make` does.
+///
+/// A build leaves a few hundred megabytes of trees behind — every module's
+/// syntax, its types, the specialized program — and taking them apart node by
+/// node was a tenth of a wasm build. A process on its way out has no use for
+/// the memory, so with this set they are simply left where they are.
+///
+/// Not for a process that goes on to build again (`--live`, the reactor, the
+/// test suite): there it is a leak the size of the program, every build.
+pub fn exits_after_build() {
+    EXITS_AFTER_BUILD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Drop `value`, unless the process is about to exit anyway.
+fn discard<T>(value: T) {
+    if EXITS_AFTER_BUILD.load(std::sync::atomic::Ordering::Relaxed) {
+        std::mem::forget(value);
+    }
+}
+
 pub fn compile_project_native(
     entry: &Path,
     output: &Path,
@@ -693,7 +716,10 @@ pub fn compile_project_native(
     let checked = check_project_cached(entry, true, use_cache)?;
     let warnings = timing::lint(|| crate::lint::lint(&checked.modules, &checked.sources));
     let program = timing::mono(|| crate::ir::lower::lower_project(&checked.modules));
-    timing::generate(|| generate::native::build(&program, output, opt))
+    let generated = timing::generate(|| generate::native::build(&program, output, opt));
+    discard(program);
+    discard(checked);
+    generated
         .map(|()| {
             if use_cache {
                 built(entry, output, "native", options);
@@ -739,7 +765,7 @@ pub fn compile_project_wasmgc_with(
     let checked = check_project_cached(entry, true, use_cache)?;
     let warnings = timing::lint(|| crate::lint::lint(&checked.modules, &checked.sources));
     let empty_types = HashMap::new();
-    let empty_nodes = HashMap::new();
+    let empty_nodes = crate::data::fxhash::FxHashMap::default();
     // wasm-gc does NOT shunt any module to a native kernel: it has no
     // `deque_*` kernels, so shunting would only turn every
     // `Deque.*` into an unsupported-kernel error. Compile the module from source
@@ -832,7 +858,7 @@ pub fn compile_project_wasmgc_with(
             })
             .collect()
     });
-    timing::generate(|| {
+    let generated = timing::generate(|| {
         generate::wasmgc::build(
             &program,
             output,
@@ -842,8 +868,11 @@ pub fn compile_project_wasmgc_with(
             &unions,
             sources.as_ref(),
         )
-    })
-    .map(|()| {
+    });
+    discard(infos);
+    discard(program);
+    discard(checked);
+    generated.map(|()| {
         // Only after the output is actually written: a stamp recorded for a
         // build that failed would skip the retry.
         if use_cache && !source_maps {
@@ -1757,7 +1786,7 @@ pub fn check_project_cached(
     let mut interfaces = Interfaces::new();
     let mut closed = typecheck::ClosedTypes::default();
     let mut canonical_modules = Vec::new();
-    let mut all_node_types: HashMap<Name, HashMap<Region, can::Type>> = HashMap::new();
+    let mut all_node_types: HashMap<Name, crate::data::fxhash::FxHashMap<Region, can::Type>> = HashMap::new();
     let mut all_types: HashMap<Name, HashMap<Name, can::Type>> = HashMap::new();
     let mut all_sources: HashMap<Name, (PathBuf, String)> = HashMap::new();
     // Keep going after a module fails: elm reports every module it could

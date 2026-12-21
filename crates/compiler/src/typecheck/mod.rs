@@ -112,7 +112,7 @@ pub struct Checker<'a> {
     /// backends read it, and materializing a type per expression is the
     /// single most expensive thing the checker does.
     want_node_types: bool,
-    node_types: HashMap<Region, can::Type>,
+    node_types: FxHashMap<Region, can::Type>,
     /// Depth of `let` nesting during inference. Inner (local) definitions
     /// compute their schemes but must NOT freeze node types: at that moment
     /// the enclosing body's later unifications have not happened yet, so an
@@ -139,7 +139,7 @@ pub struct Checker<'a> {
 /// region. `node_types` is what monomorphization consumes.
 pub struct Checked {
     pub types: HashMap<Name, can::Type>,
-    pub node_types: HashMap<Region, can::Type>,
+    pub node_types: FxHashMap<Region, can::Type>,
     /// See `can::Module::scalar_comparisons`, which this is for.
     pub scalar_comparisons: HashSet<Region>,
 }
@@ -203,7 +203,7 @@ pub fn check_module_in(
         node_vars: Vec::new(),
         comparisons: Vec::new(),
         want_node_types,
-        node_types: HashMap::new(),
+        node_types: FxHashMap::default(),
     };
 
     for port in &module.ports {
