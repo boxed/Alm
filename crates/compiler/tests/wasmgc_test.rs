@@ -4265,3 +4265,100 @@ main =
 "#,
     );
 }
+
+#[test]
+fn equality_and_calls_on_every_kind_of_value() {
+    // The JavaScript backend writes `==` on numbers, strings and booleans as
+    // `===`, and a saturated call to a known function as a direct call. Both
+    // are decided per expression, so each kind of operand and each shape of
+    // call is here once — along with text that only looks like a call.
+    assert_str_prog(
+        "equality_and_calls",
+        r#"module Test exposing (main)
+
+
+type Color
+    = Red
+    | Mix Int Int
+
+
+same : a -> a -> Bool
+same a b =
+    a == b
+
+
+add : Int -> Int -> Int
+add a b =
+    a + b
+
+
+add3 : Int -> Int -> Int -> Int
+add3 a b c =
+    a + b * 10 + c * 100
+
+
+curried : Int -> Int -> Int
+curried a =
+    \b -> a * b
+
+
+alias : Int -> Int -> Int
+alias =
+    add
+
+
+power : Int -> Int -> Int
+power base n =
+    if n <= 0 then
+        1
+
+    else
+        base * power base (n - 1)
+
+
+show : Bool -> String
+show b =
+    if b then
+        "T"
+
+    else
+        "F"
+
+
+main : String
+main =
+    let
+        nan =
+            0 / 0
+
+        zero =
+            0.0
+
+        text =
+            "A2($Test$add, 1, 2) and A3($Test$add3, 1, 2, 3) // not a call"
+
+        partial =
+            add 5
+    in
+    String.join " "
+        [ show (1 == 1) ++ show (1 == 2) ++ show (1 /= 2) ++ show (1 /= 1)
+        , show (1.5 == 1.5) ++ show (nan == nan) ++ show (nan /= nan) ++ show (zero == negate zero)
+        , show ("a" == "a") ++ show ("a" == "b") ++ show ("a" /= "b") ++ show ("" == "")
+        , show (True == True) ++ show (True == False) ++ show (False /= True)
+        , show ('a' == 'a') ++ show ('a' == 'b') ++ show ('a' /= 'b') ++ show (Char.fromCode 97 == 'a')
+        , show (( 1, "a" ) == ( 1, "a" )) ++ show (( 1, "a" ) /= ( 1, "b" ))
+        , show ([ 1, 2 ] == [ 1, 2 ]) ++ show ([ 1, 2 ] == [ 1 ]) ++ show ([] /= [ 1 ])
+        , show ({ x = 1, y = "a" } == { x = 1, y = "a" }) ++ show ({ x = 1 } /= { x = 2 })
+        , show (Red == Red) ++ show (Mix 1 2 == Mix 1 2) ++ show (Mix 1 2 == Mix 2 1) ++ show (Red /= Mix 0 0)
+        , show (Just 1 == Just 1) ++ show (Nothing == Just 1) ++ show (() == ())
+        , show (same 1 1) ++ show (same "a" "b") ++ show (same [ 1 ] [ 1 ]) ++ show (same 'x' 'x') ++ show (same nan nan)
+        , show (String.length text == 62) ++ show (String.contains "A2($Test$add, 1, 2)" text)
+        , String.fromInt (add 1 2) ++ "," ++ String.fromInt (add3 1 2 3) ++ "," ++ String.fromInt (curried 6 7)
+        , String.fromInt (alias 3 4) ++ "," ++ String.fromInt (partial 6) ++ "," ++ String.fromInt (power 2 10)
+        , String.fromInt (List.foldl add 0 [ 1, 2, 3 ]) ++ "," ++ String.fromInt (List.foldl (add3 1) 0 [ 1, 2 ])
+        , String.fromInt (add (add 1 2) (add3 (add 1 1) 2 3)) ++ "," ++ String.fromInt ((add3 1 2) 3)
+        , text
+        ]
+"#,
+    );
+}

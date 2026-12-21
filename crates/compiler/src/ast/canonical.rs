@@ -131,7 +131,9 @@ pub struct Module {
     pub operator_refs: std::collections::HashMap<crate::reporting::annotation::Region, Name>,
     /// The `<`, `>`, `<=` and `>=` applications, by their own region, whose
     /// operands are `Int`, `Float`, `Char` or `String`: the ones the JavaScript
-    /// backend may compile to the native operator instead of `_Utils_cmp`.
+    /// backend may compile to the native operator instead of `_Utils_cmp`. And
+    /// the `==` and `/=` applications on `Int`, `Float`, `String` or `Bool`,
+    /// which are `===` and `!==` instead of `_Utils_eq`.
     /// Filled in once the module has been type checked, and empty until then
     /// — which is always safe, since the kernel comparison is right for every
     /// type.

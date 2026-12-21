@@ -128,6 +128,7 @@ fn gen_bundle(
     };
 
     write_preamble(&mut gen.out);
+    let preamble_len = gen.out.len();
 
     let mut all_exports: Vec<(Name, Vec<Name>)> = Vec::new();
     for module in modules {
@@ -145,7 +146,7 @@ fn gen_bundle(
     gen.out.push_str("}).call(this);\n");
 
     return if dce {
-        let (js, line_map) = tree_shake(&gen.out);
+        let (js, line_map) = tree_shake(&gen.out, preamble_len, maps_on);
         let map = maps_on.then(|| {
             gen.sm.remap_generated_lines(&line_map);
             gen.sm.to_json()
@@ -369,6 +370,7 @@ fn write_tail(out: &mut String, all_exports: &[(Name, Vec<Name>)]) {
 pub fn assemble(chunks: &[(Name, String, Vec<Name>)], dce: bool) -> String {
     let mut out = String::new();
     write_preamble(&mut out);
+    let preamble_len = out.len();
     out.reserve(chunks.iter().map(|(_, javascript, _)| javascript.len()).sum::<usize>() + 4096);
     for (_, javascript, _) in chunks {
         out.push_str(javascript);
@@ -378,7 +380,7 @@ pub fn assemble(chunks: &[(Name, String, Vec<Name>)], dce: bool) -> String {
     write_tail(&mut out, &exports);
     out.push_str("}).call(this);\n");
     if dce {
-        tree_shake(&out).0
+        tree_shake(&out, preamble_len, false).0
     } else {
         out
     }
@@ -453,10 +455,15 @@ fn repl_print(print: &ReplPrint) -> String {
 /// the whole kernel.
 /// Returns the shaken bundle and an old-line → new-line map (indexed by
 /// pre-shake 0-based line number; `None` for a line in a dropped unit). Live
-/// units are re-emitted verbatim, so columns are unchanged and only line numbers
-/// shift — which lets a source map built against the pre-shake bundle be
+/// units are re-emitted with their columns unchanged and only line numbers
+/// shifted — which lets a source map built against the pre-shake bundle be
 /// remapped onto the shaken one.
-fn tree_shake(bundle: &str) -> (String, Vec<Option<u32>>) {
+///
+/// The units of the generated modules, which start `generated_from` bytes in,
+/// also have their calls to known functions made direct on the way out (see
+/// `push_with_direct_calls`); `keep_columns` says a source map depends on where
+/// things are in a line.
+fn tree_shake(bundle: &str, generated_from: usize, keep_columns: bool) -> (String, Vec<Option<u32>>) {
     // The name bound by a column-0 `var NAME`/`function NAME`, if any.
     fn def_name(line: &str) -> Option<&str> {
         let rest = line
@@ -582,6 +589,22 @@ fn tree_shake(bundle: &str) -> (String, Vec<Option<u32>>) {
         }
     }
 
+    // What each unit's name is bound to, where that is a function of several
+    // arguments: `var NAME = F3(` says a call with three can go straight to it.
+    let direct_calls = std::env::var_os("ALM_NO_DIRECT_CALLS").is_none();
+    let mut arities: crate::data::fxhash::FxHashMap<&str, u32> = Default::default();
+    if direct_calls {
+        for (k, &start) in starts.iter().enumerate() {
+            if let (true, Some((name, arity))) = (live[k], curried_def(lines[start])) {
+                arities.insert(name, arity);
+            }
+        }
+    }
+    let generated_from_line = bundle.as_bytes()[..generated_from.min(bundle.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+
     // Re-emit prologue (before the first unit) + live units, in source order,
     // recording where each surviving old line lands.
     let mut out = String::with_capacity(bundle.len());
@@ -598,14 +621,145 @@ fn tree_shake(bundle: &str) -> (String, Vec<Option<u32>>) {
             continue;
         }
         let (s, e) = span(k);
+        let rewrite = direct_calls && s >= generated_from_line;
+        let own = def_name(lines[s]);
         for i in s..e {
             old_to_new[i] = Some(new_line);
-            out.push_str(lines[i]);
+            if rewrite {
+                push_with_direct_calls(&mut out, lines[i], &arities, own, keep_columns);
+            } else {
+                out.push_str(lines[i]);
+            }
             out.push('\n');
             new_line += 1;
         }
     }
     (out, old_to_new)
+}
+
+/// `var NAME = F<n>(` at the start of a line: the name and the arity.
+fn curried_def(line: &str) -> Option<(&str, u32)> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let rest = line.strip_prefix("var ")?;
+    let end = rest.find(|c| !is_name(c))?;
+    let (name, rest) = rest.split_at(end);
+    let rest = rest.strip_prefix(" = F")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    let arity: u32 = rest[..digits].parse().ok()?;
+    rest[digits..].starts_with('(').then_some((name, arity))
+}
+
+/// Appends `line` to `out`, with each `A<n>(NAME, …)` whose `NAME` is bound to
+/// a function of exactly `n` arguments written as the call it stands for,
+/// `NAME.f(…)`.
+///
+/// `A2(f, a, b)` asks `f` at run time how many arguments it takes and then
+/// calls it — from one place for the whole program, so the engine sees every
+/// function there is go through that one call and can neither predict it nor
+/// inline what is called. Where the answer is known here, the call is made
+/// where it is written, and the engine treats it like any other.
+///
+/// Not a function's calls to itself, though (`own` is the name the unit
+/// defines). Those the engine would then inline, the function into itself, and
+/// a recursion that is not a loop runs slower for it: 16 ms became 18.5 on
+/// `compute-bench`'s textbook `map` and `filter`, by this route or by calling
+/// the function expression by its own name.
+///
+/// This is text, so it reads what it must not touch: nothing inside a string
+/// literal is a call, and at the sight of a comment the rest of the line is
+/// left as it is. Generated modules have neither comments nor regular
+/// expressions, and their strings do not run over a line; the runtime kernel,
+/// which has all three, is not put through this.
+fn push_with_direct_calls(
+    out: &mut String,
+    line: &str,
+    arities: &crate::data::fxhash::FxHashMap<&str, u32>,
+    own: Option<&str>,
+    keep_columns: bool,
+) {
+    // This reads every byte of the bundle on every build, so the common case
+    // — a byte that is none of the four that matter — is one table lookup.
+    const QUOTE: u8 = 1;
+    const SLASH: u8 = 2;
+    const HELPER: u8 = 3;
+    static CLASS: [u8; 256] = {
+        let mut class = [0u8; 256];
+        class[b'\'' as usize] = QUOTE;
+        class[b'"' as usize] = QUOTE;
+        class[b'`' as usize] = QUOTE;
+        class[b'/' as usize] = SLASH;
+        class[b'A' as usize] = HELPER;
+        class
+    };
+    static IS_NAME: [bool; 256] = {
+        let mut is_name = [false; 256];
+        let mut b = 0;
+        while b < 256 {
+            is_name[b] = (b as u8).is_ascii_alphanumeric() || b as u8 == b'_' || b as u8 == b'$';
+            b += 1;
+        }
+        is_name
+    };
+    let bytes = line.as_bytes();
+    let (mut copied, mut at) = (0, 0);
+    while at < bytes.len() {
+        let class = CLASS[bytes[at] as usize];
+        if class == 0 {
+            at += 1;
+            continue;
+        }
+        if class == QUOTE {
+            let quote = bytes[at];
+            at += 1;
+            while at < bytes.len() && bytes[at] != quote {
+                at += if bytes[at] == b'\\' { 2 } else { 1 };
+            }
+            at += 1;
+            continue;
+        }
+        if class == SLASH {
+            if matches!(bytes.get(at + 1), Some(b'/' | b'*')) {
+                break;
+            }
+            at += 1;
+            continue;
+        }
+        // An `A` that starts an identifier; `A<n>(NAME, ` is a call.
+        let start = at;
+        at += 1;
+        if start > 0 && IS_NAME[bytes[start - 1] as usize] {
+            continue;
+        }
+        let mut arity: u32 = 0;
+        while at < bytes.len() && bytes[at].is_ascii_digit() && at - start <= 3 {
+            arity = arity * 10 + (bytes[at] - b'0') as u32;
+            at += 1;
+        }
+        if at == start + 1 || bytes.get(at) != Some(&b'(') {
+            continue;
+        }
+        let name_start = at + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len() && IS_NAME[bytes[name_end] as usize] {
+            name_end += 1;
+        }
+        let name = &line[name_start..name_end];
+        if !bytes[name_end..].starts_with(b", ") || arities.get(name) != Some(&arity) || own == Some(name) {
+            continue;
+        }
+        out.push_str(&line[copied..start]);
+        out.push_str(name);
+        out.push_str(".f(");
+        copied = name_end + 2;
+        at = copied;
+        if keep_columns {
+            // `NAME.f(` is two shorter than `A2(NAME, `.
+            for _ in name.len() + 3..copied - start {
+                out.push(' ');
+            }
+        }
+    }
+    out.push_str(&line[copied..]);
 }
 
 /// The generated expression for `expr` when it is a name already in scope, or a
@@ -1781,6 +1935,11 @@ impl Generator {
             "/" => bin("(", " / ", ")", l, r),
             "//" => bin("((", " / ", ") | 0)", l, r),
             "^" => bin("Math.pow(", ", ", ")", l, r),
+            // `_Utils_eq` on two numbers, strings or booleans answers
+            // `x === y` and nothing more, after a call and a look at what it
+            // was given.
+            "==" if scalar => bin("(", " === ", ")", l, r),
+            "/=" if scalar => bin("(", " !== ", ")", l, r),
             "==" => bin("_Utils_eq(", ", ", ")", l, r),
             "/=" => bin("(!_Utils_eq(", ", ", "))", l, r),
             "<" if scalar => bin("(", " < ", ")", l, r),
@@ -2275,4 +2434,83 @@ fn js_string(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod direct_call_tests {
+    use super::{curried_def, push_with_direct_calls};
+
+    fn rewrite(line: &str, own: Option<&str>, keep_columns: bool) -> String {
+        let mut arities: crate::data::fxhash::FxHashMap<&str, u32> = Default::default();
+        arities.insert("$M$add", 2);
+        arities.insert("$M$three", 3);
+        arities.insert("$M$twelve", 12);
+        let mut out = String::new();
+        push_with_direct_calls(&mut out, line, &arities, own, keep_columns);
+        out
+    }
+
+    #[test]
+    fn a_definition_says_its_arity() {
+        assert_eq!(curried_def("var $M$add = F2(function add (a, b) { return a + b; });"), Some(("$M$add", 2)));
+        assert_eq!(curried_def("var $M$big = F12(function (a) {"), Some(("$M$big", 12)));
+        assert_eq!(curried_def("var $M$one = function one (a) { return a; };"), None);
+        assert_eq!(curried_def("var $M$alias = $M$add;"), None);
+        assert_eq!(curried_def("  var $M$add = F2(function (a, b) {"), None);
+    }
+
+    #[test]
+    fn a_saturated_call_to_a_known_function_is_made_direct() {
+        assert_eq!(rewrite("return A2($M$add, 1, A2($M$add, x, y));", None, false), "return $M$add.f(1, $M$add.f(x, y));");
+        assert_eq!(rewrite("A3($M$three, a, b, c) + A12($M$twelve, a)", None, false), "$M$three.f(a, b, c) + $M$twelve.f(a)");
+    }
+
+    #[test]
+    fn anything_else_is_left_as_written() {
+        for line in [
+            // Too few or too many arguments for the definition.
+            "A3($M$add, 1, 2, 3)",
+            "A2($M$three, 1, 2)",
+            // Not a name this bundle defines, or not a bare name.
+            "A2(f, 1, 2)",
+            "A2($M$other, 1, 2)",
+            "A2($M$add.g, 1, 2)",
+            "A2($M$add(1), 2, 3)",
+            // An identifier that only ends like the helper.
+            "xA2($M$add, 1, 2)",
+            "$A2($M$add, 1, 2)",
+            // Text, not code.
+            "var s = 'A2($M$add, 1, 2)';",
+            "var s = 'it\\'s A2($M$add, 1, 2)';",
+            "var s = \"A2($M$add, 1, 2)\";",
+            "var s = 'a\\\\' + 'A2($M$add, 1, 2)';",
+            "x; // A2($M$add, 1, 2)",
+            "x; /* A2($M$add, 1, 2) */",
+        ] {
+            assert_eq!(rewrite(line, None, false), line);
+        }
+        // Code after a string is code again.
+        assert_eq!(rewrite("f('A2(') + A2($M$add, 1, 2)", None, false), "f('A2(') + $M$add.f(1, 2)");
+        assert_eq!(rewrite("f('\\\\') + A2($M$add, 1, 2)", None, false), "f('\\\\') + $M$add.f(1, 2)");
+    }
+
+    #[test]
+    fn a_function_still_calls_itself_through_the_helper() {
+        let line = "var $M$add = F2(function add (a, b) { return A2($M$add, a, A2($M$three, b)); });";
+        assert_eq!(rewrite(line, Some("$M$add"), false), line);
+        let line = "var $M$add = F2(function add (a, b) { return A2($M$add, a, A3($M$three, a, b, 1)); });";
+        assert_eq!(
+            rewrite(line, Some("$M$add"), false),
+            "var $M$add = F2(function add (a, b) { return A2($M$add, a, $M$three.f(a, b, 1)); });"
+        );
+    }
+
+    #[test]
+    fn a_source_map_keeps_its_columns() {
+        let line = "return A2($M$add, 1, A12($M$twelve, x)) + tail;";
+        let kept = rewrite(line, None, true);
+        assert_eq!(kept, "return $M$add.f(  1, $M$twelve.f(   x)) + tail;");
+        assert_eq!(kept.len(), line.len());
+        assert_eq!(kept.find("tail"), line.find("tail"));
+    }
 }

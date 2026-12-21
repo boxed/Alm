@@ -105,9 +105,10 @@ pub struct Checker<'a> {
     /// the enclosing function's scheme. Monomorphization relies on that
     /// alignment to substitute structurally.
     node_vars: Vec<(Region, Variable)>,
-    /// Each `<`/`>`/`<=`/`>=` application: its region and its left operand's
-    /// type. Resolved into `Checked::scalar_comparisons` at the end.
-    comparisons: Vec<(Region, Variable)>,
+    /// Each `<`/`>`/`<=`/`>=`/`==`/`/=` application: its region, its left
+    /// operand's type, and whether it asks for equality rather than order.
+    /// Resolved into `Checked::scalar_comparisons` at the end.
+    comparisons: Vec<(Region, Variable, bool)>,
     /// Whether to build `node_types` at all — only the monomorphizing
     /// backends read it, and materializing a type per expression is the
     /// single most expensive thing the checker does.
@@ -273,8 +274,8 @@ pub fn check_module_in(
         let comparisons = std::mem::take(&mut checker.comparisons);
         let scalar_comparisons = comparisons
             .into_iter()
-            .filter(|&(_, operand)| checker.is_scalar(operand))
-            .map(|(region, _)| region)
+            .filter(|&(_, operand, equality)| checker.is_scalar(operand, equality))
+            .map(|(region, _, _)| region)
             .collect();
         *closed = std::mem::take(&mut checker.pool.closed);
         Ok(Checked {
@@ -1756,18 +1757,19 @@ impl Checker<'_> {
 
     /// Whether a variable resolved to `Int`, `Float`, `Char` or `String` —
     /// the types JavaScript's own `<` orders the way `_Utils_cmp` does.
-    fn is_scalar(&mut self, var: Variable) -> bool {
+    fn is_scalar(&mut self, var: Variable, equality: bool) -> bool {
         let root = self.pool.find(var);
         match self.pool.content(root) {
             Content::Structure(FlatType::App(home, name, args)) => {
                 args.is_empty()
-                    && matches!(
-                        (home.as_str(), name.as_str()),
-                        ("Basics", "Int")
-                            | ("Basics", "Float")
-                            | ("Char", "Char")
-                            | ("String", "String")
-                    )
+                    && match (home.as_str(), name.as_str()) {
+                        ("Basics", "Int") | ("Basics", "Float") | ("String", "String") => true,
+                        // A Char is a `String` object in the generated code:
+                        // `<` reads through it, `===` compares identities.
+                        ("Char", "Char") => !equality,
+                        ("Basics", "Bool") => equality,
+                        _ => false,
+                    }
             }
             _ => false,
         }
@@ -1884,8 +1886,10 @@ impl Checker<'_> {
                 let (left_param, rest) = self.peel_arrow(func_var);
                 let (right_param, result) = self.peel_arrow(rest);
                 let left_var = self.infer_expr(left)?;
-                if matches!(op.as_str(), "<" | ">" | "<=" | ">=") {
-                    self.comparisons.push((region, left_var));
+                match op.as_str() {
+                    "<" | ">" | "<=" | ">=" => self.comparisons.push((region, left_var, false)),
+                    "==" | "/=" => self.comparisons.push((region, left_var, true)),
+                    _ => {}
                 }
                 self.unify_expr(
                     left_param,
