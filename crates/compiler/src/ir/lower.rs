@@ -1090,7 +1090,11 @@ fn has_self_tail_call(name: &Name, kind: SelfKind, arity: usize, body: &can::Exp
 /// lowered to `CallBuiltin` when it is saturated to exactly this arity.
 ///
 /// This list must stay in sync with the `#[export_name = "rtb$…"]`
-/// attributes in the native runtime.
+/// attributes in the native runtime, and `builtin_arities_match_the_runtime`
+/// below holds it to that. An arity that is too small is not a slow path, it
+/// is a call with an argument missing: `List.filterMap` was listed as taking
+/// one, so `List.filterMap f` on its own — a partial application — called the
+/// runtime with whatever the second argument register held.
 fn direct_builtin(module: &Name, name: &Name) -> Option<usize> {
     Some(match (module.as_str(), name.as_str()) {
         ("Basics", "modBy") | ("Basics", "remainderBy") => 2,
@@ -1099,11 +1103,49 @@ fn direct_builtin(module: &Name, name: &Name) -> Option<usize> {
         | ("List", "repeat") | ("List", "indexedMap") => 2,
         ("List", "foldl") | ("List", "foldr") | ("List", "map2") => 3,
         ("List", "length") | ("List", "reverse") | ("List", "sum") | ("List", "product")
-        | ("List", "head") | ("List", "tail") | ("List", "concat") | ("List", "isEmpty")
-        | ("List", "filterMap") => 1,
-        ("List", "take") | ("List", "drop") => 2,
+        | ("List", "head") | ("List", "tail") | ("List", "concat") | ("List", "isEmpty") => 1,
+        ("List", "take") | ("List", "drop") | ("List", "filterMap") => 2,
         ("String", "fromInt") | ("String", "fromFloat") | ("String", "length") => 1,
         ("String", "join") => 2,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `rtb$Module$name` the runtime exports takes as many arguments as
+    /// `direct_builtin` says a saturated call has.
+    #[test]
+    fn builtin_arities_match_the_runtime() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/generate/native_runtime.rs");
+        let bytes = std::fs::read(path).expect("read the native runtime");
+        let source = String::from_utf8_lossy(&bytes);
+        let marker = "export_name = \"rtb$";
+        let mut seen = 0;
+        for (at, _) in source.match_indices(marker) {
+            let rest = &source[at + marker.len()..];
+            let symbol = &rest[..rest.find('"').expect("closing quote")];
+            let (module, name) = symbol.split_once('$').expect("rtb$Module$name");
+            let after = rest[rest.find(']').expect("closing bracket") + 1..].trim_start();
+            let arity = if after.starts_with("unsafe extern") || after.starts_with("pub unsafe extern") {
+                // `fn name(a: u64, b: u64) -> u64`
+                let params = &after[after.find('(').unwrap() + 1..after.find(')').unwrap()];
+                params.split(',').filter(|param| !param.trim().is_empty()).count()
+            } else {
+                // `list_mapn!(#[export_name = …] name, apN, a, b);` — the
+                // function, and one list for each name after `apN`.
+                let lists = &after[..after.find(')').expect("end of the macro call")];
+                lists.split(',').count() - 2 + 1
+            };
+            assert_eq!(
+                direct_builtin(&Name::from(module), &Name::from(name)),
+                Some(arity),
+                "rtb${module}${name} takes {arity} arguments in the runtime"
+            );
+            seen += 1;
+        }
+        assert!(seen >= 27, "found only {seen} exported builtins: has the runtime's spelling changed?");
+    }
 }

@@ -315,3 +315,33 @@ fn debug_to_string_values() {
          \x20       )\n",
     );
 }
+
+#[test]
+fn partially_applied_builtins() {
+    // Each built-in the native backend calls directly, given fewer arguments
+    // than it takes. `keep` is where this first went wrong: `List.filterMap`
+    // was taken to be saturated by one argument and called without its list.
+    assert_same(
+        "partially_applied_builtins",
+        "module Test exposing (..)\n\
+         \n\
+         isPos : Int -> Maybe Int\n\
+         isPos n =\n\
+         \x20   if n > 0 then Just n else Nothing\n\
+         \n\
+         keep : List Int -> List Int\n\
+         keep =\n\
+         \x20   List.filterMap isPos\n\
+         \n\
+         main =\n\
+         \x20   String.join \" | \"\n\
+         \x20       [ Debug.toString ( keep [ 1, -2, 3 ], List.filterMap isPos [ -1, 5 ], List.map (List.filterMap isPos) [ [ 1, -1 ], [] ] )\n\
+         \x20       , Debug.toString ( List.map (modBy 3) [ 4, 5 ], List.map (remainderBy 3) [ -4, 5 ], List.map (clamp 0 2) [ -1, 1, 5 ] )\n\
+         \x20       , Debug.toString ( List.map (clamp 0) [ 1, 2 ] |> List.map (\\f -> f 5), List.map (List.map negate) [ [ 1 ] ], List.map (List.filter (\\x -> x > 1)) [ [ 1, 2 ] ] )\n\
+         \x20       , Debug.toString ( List.map (List.member 1) [ [ 1 ], [ 2 ] ], List.map (List.range 1) [ 2, 3 ], List.map (List.repeat 2) [ 7 ] )\n\
+         \x20       , Debug.toString ( List.map (List.indexedMap Tuple.pair) [ [ \"a\" ] ], List.map (List.foldl (+) 0) [ [ 1, 2 ] ], List.map (List.foldr (::) []) [ [ 1, 2 ] ] )\n\
+         \x20       , Debug.toString ( List.map (List.map2 (+) [ 1, 2 ]) [ [ 10, 20 ] ], List.map (List.take 1) [ [ 1, 2 ] ], List.map (List.drop 1) [ [ 1, 2 ] ] )\n\
+         \x20       , Debug.toString ( List.map (String.join \",\") [ [ \"a\", \"b\" ] ], List.map (List.foldl (+)) [ 1 ] |> List.map (\\f -> f [ 2 ]), List.map List.length [ [ 1 ] ] )\n\
+         \x20       ]\n",
+    );
+}
