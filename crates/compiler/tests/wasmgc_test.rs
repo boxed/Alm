@@ -3973,3 +3973,173 @@ main =
 "#;
     assert_str_prog("fc_arith_result_mapn", src);
 }
+
+#[test]
+fn list_fold_of_map_sharing_a_parameter_name() {
+    // The fold's lambda and the map's both call their element `x`. The two
+    // bodies were emitted into one scope, so the map's `x` read the fold's:
+    // the value it was in the middle of computing. Summed zeros.
+    assert_str_prog(
+        "fold_of_map_same_name",
+        r#"module Test exposing (main)
+
+type alias Row =
+    { id : Int, score : Int }
+
+
+main : String
+main =
+    let
+        xs =
+            List.range 1 100
+
+        rows =
+            List.map (\i -> { id = i, score = i * 3 }) xs
+    in
+    String.join ","
+        [ String.fromInt (List.foldl (\x acc -> acc + x) 0 (List.map (\x -> x * 2) xs))
+        , String.fromInt (List.foldr (\x acc -> acc - x) 0 (List.map (\x -> x + 1) xs))
+        , String.fromFloat (List.foldl (\x acc -> acc + x) 0 (List.map (\x -> toFloat x / 2) xs))
+        , String.fromInt (List.foldl (\row acc -> acc + row.score) 0 (List.map (\row -> { row | score = row.score * 2 }) rows))
+        , String.fromInt (List.foldl (\( x, acc ) total -> total + x * acc) 0 (List.map (\x -> ( x, x + 1 )) xs))
+        , String.fromInt (xs |> List.map (\acc -> acc * 2) |> List.foldl (\x acc -> acc + x) 0)
+        ]
+"#,
+    );
+}
+
+#[test]
+fn list_kernels_on_long_lists() {
+    // Long enough that a kernel written as recursion runs out of stack, and
+    // built by consing so that the input is several chunks, not one.
+    assert_str_prog(
+        "list_kernels_long",
+        r#"module Test exposing (main)
+
+build : Int -> List Int -> List Int
+build n acc =
+    if n <= 0 then
+        acc
+
+    else
+        build (n - 1) (n :: acc)
+
+
+sum : List Int -> String
+sum xs =
+    String.fromInt (List.length xs) ++ ":" ++ String.fromInt (List.sum xs)
+
+
+firsts : List Int -> String
+firsts xs =
+    String.join "," (List.map String.fromInt (List.take 5 xs))
+
+
+main : String
+main =
+    let
+        xs =
+            build 200000 []
+
+        ( small, large ) =
+            List.partition (\x -> modBy 10 x < 3) xs
+
+        ( none, all ) =
+            List.partition (\x -> x < 0) xs
+
+        ( left, right ) =
+            List.unzip (List.map (\x -> ( x, x * 2 )) xs)
+
+        thirds =
+            List.filterMap
+                (\x ->
+                    if modBy 3 x == 0 then
+                        Just (x // 3)
+
+                    else
+                        Nothing
+                )
+                xs
+
+        byLastDigit =
+            List.sortBy (\x -> modBy 10 x) xs
+    in
+    String.join "|"
+        [ sum small, firsts small, sum large, firsts large
+        , sum none, sum all
+        , sum left, sum right, firsts right
+        , sum thirds, firsts thirds
+        , sum (List.filterMap (\x -> if x == 77 then Just x else Nothing) xs)
+        , sum byLastDigit, firsts byLastDigit, firsts (List.drop 100000 byLastDigit)
+        , sum (List.intersperse 0 xs), firsts (List.intersperse 0 xs)
+        , sum (List.map3 (\a b c -> a + b + c) xs xs (List.take 150000 xs))
+        , sum (List.map4 (\a b c d -> a + b + c + d) xs xs xs (List.take 7 xs))
+        , sum (List.map5 (\a b c d e -> a + b + c + d + e) xs xs xs xs xs)
+        ]
+"#,
+    );
+}
+
+#[test]
+fn list_kernels_on_short_lists() {
+    // The same kernels at the edges: empty, one element, nothing kept,
+    // everything kept, and a sort that has to be stable.
+    assert_str_prog(
+        "list_kernels_short",
+        r#"module Test exposing (main)
+
+show : List Int -> String
+show xs =
+    "[" ++ String.join "," (List.map String.fromInt xs) ++ "]"
+
+
+pairs : ( List Int, List Int ) -> String
+pairs ( a, b ) =
+    show a ++ show b
+
+
+words : List String -> String
+words xs =
+    String.join " " xs
+
+
+main : String
+main =
+    String.join "|"
+        [ pairs (List.partition (\x -> x > 2) [])
+        , pairs (List.partition (\x -> x > 2) [ 1 ])
+        , pairs (List.partition (\x -> x > 2) [ 5, 1, 4, 2, 3 ])
+        , pairs (List.unzip [])
+        , pairs (List.unzip [ ( 1, 2 ) ])
+        , show (List.filterMap (\x -> Just (x + 1)) [])
+        , show (List.filterMap (\x -> Just (x + 1)) [ 1, 2, 3 ])
+        , show (List.filterMap (\_ -> Nothing) [ 1, 2, 3 ])
+        , show (List.filterMap String.toInt [ "1", "x", "3", "", "5" ])
+        , show (List.intersperse 0 [])
+        , show (List.intersperse 0 [ 1 ])
+        , show (List.intersperse 0 [ 1, 2 ])
+        , show (List.intersperse 0 [ 1, 2, 3 ])
+        , show (List.sortBy negate [])
+        , show (List.sortBy negate [ 4 ])
+        , show (List.sortBy (\x -> modBy 3 x) [ 9, 8, 7, 6, 5, 4, 3, 2, 1 ])
+        , words (List.sortBy String.length [ "ccc", "a", "bb", "dd", "e", "fff", "" ])
+        , words (List.sortBy (\( k, _ ) -> k) [ ( 2, "b" ), ( 1, "z" ), ( 2, "a" ), ( 1, "y" ) ] |> List.map Tuple.second)
+        , show (List.map3 (\a b c -> a + b + c) [] [ 1 ] [ 2 ])
+        , show (List.map3 (\a b c -> a * b - c) [ 1, 2, 3 ] [ 4, 5, 6 ] [ 7, 8 ])
+        , show (List.map4 (\a b c d -> a + b + c + d) [ 1, 2 ] [ 10, 20 ] [ 100, 200 ] [ 1000, 2000 ])
+        , show (List.map5 (\a b c d e -> a + b + c + d + e) [ 1, 2 ] [ 10, 20 ] [ 100, 200 ] [ 1000, 2000 ] [ 10000 ])
+        ]
+"#,
+    );
+}
+
+#[test]
+fn lists_keep_their_representation_across_kernels() {
+    // Code compiled from Elm reads a `List Int`, `List Float` or `List Char` in
+    // its unboxed form; the kernels are written against the boxed one. Each
+    // definition in the fixture takes such a list through a kernel — stored,
+    // built inside a tuple or a `Maybe`, decoded, returned by a kernel that was
+    // passed as a function — and then takes it apart with a pattern, which
+    // traps if the list came back in the wrong form. A third of them did.
+    assert_str_prog("list_boundary", include_str!("fixtures/ListBoundary.elm"));
+}

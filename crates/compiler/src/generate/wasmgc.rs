@@ -328,6 +328,9 @@ const N_IMPORTS: u32 = 48;
 /// single chunks of any size, so this only bounds cons-grown chunks so a run of
 /// conses shares one backing (amortized O(1) allocation).
 const CONS_CHUNK_CAP: i32 = 8192;
+/// The most room `++` leaves free in front of a new chunk (see
+/// `emit_list_append_r`).
+const APPEND_SLACK: i32 = 64;
 
 // Globals: 0=jstr,1=jpos,2=jerr (JSON parser); 3=model,4=update,5=view (the
 // running program); 6=handlers array,7=next handler id; 8=mem bump pointer.
@@ -1154,6 +1157,29 @@ fn kernel_logical_arity(module: &str, name: &str) -> Option<usize> {
     }
 }
 
+/// Whether kernel `module.name` walks its argument `k` as a list, as opposed
+/// to keeping it as a value: storing it, handing it to a callback, comparing
+/// it, or returning it.
+///
+/// A kernel body reads the boxed list representation, so a list in an unboxed
+/// one is converted on the way in — but only where the kernel is declared to
+/// take a list. Where it is declared to take any value (`List.repeat n x`,
+/// the starting value of a fold, a `Dict` value, a `Task.succeed` payload, an
+/// `Html.Lazy` argument), the list has to come out the other side as it went
+/// in: typed code reads a `List Int` in its unboxed form and nothing else, and
+/// converting made a new list of the argument on every call besides.
+fn kernel_reads_list(module: &str, name: &str, k: usize) -> bool {
+    match (module, name) {
+        ("List", "singleton") => false,
+        ("List", "repeat") | ("List", "foldl") | ("List", "foldr") => k != 1,
+        ("List", "member") | ("List", "intersperse") | ("List", "cons") => k != 0,
+        ("List", _) => true,
+        ("String", "fromList") | ("Array", "fromList") | ("Set", "fromList") | ("Dict", "fromList") => true,
+        ("Json.Encode", "list") => k == 1,
+        _ => false,
+    }
+}
+
 /// Number of leading `->` arrows in a type — the arity of a function value.
 fn lambda_arity(t: &can::Type) -> usize {
     let mut n = 0;
@@ -1819,6 +1845,75 @@ fn soa_reptag(reps: &[Scalar]) -> i32 {
     reps.iter().enumerate().fold(0, |t, (i, s)| t | (s.code() << (2 * i)))
 }
 
+/// The types one list representation is made of: the boxed one, or the unboxed
+/// one of a `Scalar`. Every one of them is the same three structs — `list {len,
+/// bk, next}`, `back {head, data}` and an array — so a kernel that moves
+/// elements about without looking at them (take, drop, length, append) is
+/// written once against this and emitted for each representation, instead of
+/// existing for the boxed one alone and having every other list converted to
+/// that and back around the call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListLayout {
+    list: u32,
+    back: u32,
+    arr: u32,
+    empty: u32,
+}
+
+impl ListLayout {
+    const BOXED: ListLayout = ListLayout { list: T_LIST, back: T_BACK, arr: T_ARR, empty: G_EMPTY_LIST };
+
+    fn of(scalar: Option<Scalar>) -> ListLayout {
+        match scalar {
+            None => ListLayout::BOXED,
+            Some(s) => ListLayout { list: s.list(), back: s.back(), arr: s.arr(), empty: s.empty() },
+        }
+    }
+    /// Push the chunk's element count (`i32`).
+    fn len(self, f: &mut Function, l: u32) {
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&cast_to(self.list));
+        f.instruction(&Instruction::StructGet { struct_type_index: self.list, field_index: 0 });
+    }
+    /// Push the chunk's backing (`ref null back`).
+    fn bk(self, f: &mut Function, l: u32) {
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&cast_to(self.list));
+        f.instruction(&Instruction::StructGet { struct_type_index: self.list, field_index: 1 });
+    }
+    /// Push the next chunk (`ref null list`): another chunk, or the empty
+    /// list. Null only on the empty list itself.
+    fn next(self, f: &mut Function, l: u32) {
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&cast_to(self.list));
+        f.instruction(&Instruction::StructGet { struct_type_index: self.list, field_index: 2 });
+    }
+    /// Push the chunk's backing array. Traps on the empty list.
+    fn data(self, f: &mut Function, l: u32) {
+        self.bk(f, l);
+        f.instruction(&cast_to(self.back));
+        f.instruction(&Instruction::StructGet { struct_type_index: self.back, field_index: 1 });
+    }
+    /// Push the index of the chunk's first element in its backing.
+    fn start(self, f: &mut Function, l: u32) {
+        self.data(f, l);
+        f.instruction(&Instruction::ArrayLen);
+        self.len(f, l);
+        f.instruction(&Instruction::I32Sub);
+    }
+}
+
+/// Which structural kernel (see `ListLayout`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Structural {
+    Take,
+    Drop,
+    Length,
+    Append,
+    Head,
+    Tail,
+}
+
 // Scalar-backed accessors, parametric over `Scalar` (I32/I64/F64) — `len` is
 // field 0, `bk` field 1, `next` field 2 in every list struct; only the cast
 // target differs. The `_f` names below are thin `Scalar::F64` wrappers kept so
@@ -1888,6 +1983,50 @@ fn list_wrap(f: &mut Function) {
     f.instruction(&Instruction::StructNew(T_BACK));
     f.instruction(&Instruction::GlobalGet(G_EMPTY_LIST));
     f.instruction(&Instruction::StructNew(T_LIST));
+}
+
+/// A builder that filled a backing of `cap` slots from the top down to `w`
+/// (so the list is `data[w..cap)`) may have kept only a few: when it kept less
+/// than half, move what it kept into a backing of exactly that size, so that a
+/// short result does not hold on to an array as long as its input. `tmp` is
+/// any `ref T_ARR` local that is free. Afterwards `cap`, `w` and `data`
+/// describe the list as before. Short lists are left alone: their slack is
+/// small, and it is what a later cons fills.
+fn trim_slack(f: &mut Function, cap: u32, w: u32, data: u32, tmp: u32) {
+    f.instruction(&Instruction::LocalGet(cap));
+    f.instruction(&Instruction::I32Const(32));
+    f.instruction(&Instruction::I32GtS);
+    f.instruction(&Instruction::LocalGet(cap));
+    f.instruction(&Instruction::LocalGet(w));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::LocalGet(cap));
+    f.instruction(&Instruction::I32LtS);
+    f.instruction(&Instruction::I32And);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(cap));
+    f.instruction(&Instruction::LocalGet(w));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+    f.instruction(&Instruction::LocalSet(tmp));
+    f.instruction(&Instruction::LocalGet(tmp));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalGet(data));
+    f.instruction(&Instruction::LocalGet(w));
+    f.instruction(&Instruction::LocalGet(cap));
+    f.instruction(&Instruction::LocalGet(w));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+    f.instruction(&Instruction::LocalGet(tmp));
+    f.instruction(&Instruction::LocalSet(data));
+    f.instruction(&Instruction::LocalGet(cap));
+    f.instruction(&Instruction::LocalGet(w));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::LocalSet(cap));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(w));
+    f.instruction(&Instruction::End);
 }
 
 /// Wrap the backing array in `data_local` (offset 0, length `len_local`) into a
@@ -2202,6 +2341,10 @@ struct Codegen<'a> {
     /// scalar rep, and the amortized cons — all indexed by `scalar_ix`
     /// (I32=0, I64=1, F64=2).
     scalar_widen_idx: [Option<u32>; 3],
+    /// The structural kernels emitted so far for an unboxed representation.
+    structural: HashMap<(Structural, usize), u32>,
+    /// `pair_narrow` functions, by the conversion of each component.
+    pair_narrows: HashMap<[Option<u32>; 2], u32>,
     scalar_narrow_idx: [Option<u32>; 3],
     scalar_cons_idx: [Option<u32>; 3],
     /// Generic SoA->boxed widen (runtime rep-tag driven), prebuilt once.
@@ -2503,6 +2646,8 @@ impl<'a> Codegen<'a> {
             mgr_collect_idx: 0,
             mgr_enqueue_idx: 0,
             scalar_widen_idx: [None; 3],
+            structural: HashMap::default(),
+            pair_narrows: HashMap::default(),
             scalar_narrow_idx: [None; 3],
             scalar_cons_idx: [None; 3],
             soa_widen_idx: None,
@@ -3249,8 +3394,8 @@ impl<'a> Codegen<'a> {
         let str_to_float = self.emit_str_to_float();
         let list_intersperse = self.emit_list_intersperse();
         let list_map3 = self.emit_list_map3();
-        let list_map4 = self.emit_list_mapn(4, self.list_map4_idx);
-        let list_map5 = self.emit_list_mapn(5, self.list_map5_idx);
+        let list_map4 = self.emit_list_mapn(4);
+        let list_map5 = self.emit_list_mapn(5);
         let list_partition = self.emit_list_partition();
         let list_unzip = self.emit_list_unzip();
         let dict_get = self.emit_dict_get();
@@ -4656,6 +4801,18 @@ impl<'a> Codegen<'a> {
             (1, ref_null_to(t_arr)),
             (2, ValType::I32),
         ]);
+        // The boxed flatten is how a kernel takes hold of a list it is about
+        // to walk, so it is also where a list in another representation is
+        // turned into the boxed one: a kernel is handed those wherever a list
+        // sits inside something else, or reaches it as a plain value.
+        if sc.is_none() {
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::RefTestNonNull(HeapType::Concrete(T_LIST)));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 0, &mut f);
+            f.instruction(&Instruction::End);
+        }
         // Fast path: the empty list, or a single chunk (its `next` is the empty
         // list, len 0) → return l unchanged. Check l.len first so we never deref
         // the empty list's own null `next`.
@@ -4981,15 +5138,143 @@ impl<'a> Codegen<'a> {
 
     /// list_length(xs) : number of elements, boxed as Int.
     fn emit_list_length(&self) -> Function {
-        let mut f = Function::new([]);
-        // Flatten so `list_len` sees the whole list (single-chunk fast path is a
-        // no-op; multi-chunk packs first).
-        self.flatten_local(&mut f, 0, false);
-        list_len(&mut f, 0);
+        self.emit_list_length_r(ListLayout::BOXED)
+    }
+
+    /// Adds up the chunks. Nothing is copied: this flattened the list first,
+    /// so asking a list built by consing for its length copied all of it.
+    fn emit_list_length_r(&self, r: ListLayout) -> Function {
+        // param xs(0). locals: n(1), len(2):i32
+        let mut f = Function::new([(2, ValType::I32)]);
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        r.len(&mut f, 0);
+        f.instruction(&Instruction::LocalTee(2));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(1));
+        r.next(&mut f, 0);
+        f.instruction(&Instruction::LocalSet(0));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I64ExtendI32S);
         f.instruction(&Instruction::Call(self.box_int_idx));
         f.instruction(&Instruction::End);
         f
+    }
+
+    /// Set i32 local `out` to the Int in param `n`, held to `0..=i32::MAX`:
+    /// how many elements a take or a drop is asked for.
+    fn clamp_count(&self, f: &mut Function, n: u32, out: u32) {
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::Call(self.unbox_int_idx));
+        f.instruction(&Instruction::I64Const(i32::MAX as i64));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::Call(self.unbox_int_idx));
+        f.instruction(&Instruction::I64Const(i32::MAX as i64));
+        f.instruction(&Instruction::I64LtS);
+        f.instruction(&Instruction::Select);
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::LocalTee(out));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(out));
+        f.instruction(&Instruction::End);
+    }
+
+    /// The index of a structural kernel for the unboxed representation of
+    /// `scalar`, emitting it the first time it is asked for.
+    fn structural(&mut self, which: Structural, scalar: Scalar) -> u32 {
+        if let Some(&index) = self.structural.get(&(which, scalar.ix())) {
+            return index;
+        }
+        let r = ListLayout::of(Some(scalar));
+        let (arity, function) = match which {
+            Structural::Take => (2, self.emit_list_take_r(r)),
+            Structural::Drop => (2, self.emit_list_drop_r(r)),
+            Structural::Length => (1, self.emit_list_length_r(r)),
+            Structural::Append => (2, self.emit_list_append_r(r)),
+            Structural::Head => (1, self.emit_list_head_s(scalar, false)),
+            Structural::Tail => (1, self.emit_list_head_s(scalar, true)),
+        };
+        self.fn_type(arity);
+        let index = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((arity, function));
+        self.structural.insert((which, scalar.ix()), index);
+        index
+    }
+
+    /// `List.head` / `List.tail` of an unboxed list: the one element boxed, or
+    /// a view of the rest — where converting the whole list to the boxed form
+    /// to look at its front cost the length of the list.
+    fn emit_list_head_s(&self, s: Scalar, tail: bool) -> Function {
+        let mut f = Function::new([]);
+        list_len_s(s, &mut f, 0);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        push_nullary_ctor(&mut f, 1); // Nothing
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::I32Const(0)); // Just
+        if tail {
+            list_tail_s(s, &mut f, 0);
+        } else {
+            list_data_s(s, &mut f, 0);
+            list_start_s(s, &mut f, 0);
+            f.instruction(&Instruction::ArrayGet(s.arr()));
+            self.box_scalar(s, &mut f);
+        }
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
+        f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// A saturated call to a structural kernel on a list in an unboxed
+    /// representation: call the kernel for that representation. `false` when
+    /// this is not such a call, and the boxed kernel (with its conversions)
+    /// is what there is.
+    fn try_structural(
+        &mut self,
+        name: &str,
+        args: &[TypedExpr],
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<bool, String> {
+        let (which, list) = match name {
+            "take" => (Structural::Take, 1),
+            "drop" => (Structural::Drop, 1),
+            "length" => (Structural::Length, 0),
+            "append" => (Structural::Append, 0),
+            "head" => (Structural::Head, 0),
+            "tail" => (Structural::Tail, 0),
+            "isEmpty" => (Structural::Length, 0),
+            _ => return Ok(false),
+        };
+        let Some(scalar) = args.get(list).and_then(|arg| list_scalar(&arg.tipe)) else {
+            return Ok(false);
+        };
+        if name == "isEmpty" {
+            self.emit_expr(&args[0], ctx, f)?;
+            f.instruction(&cast_to(scalar.list()));
+            f.instruction(&Instruction::StructGet { struct_type_index: scalar.list(), field_index: 0 });
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::RefI31);
+            return Ok(true);
+        }
+        for arg in args {
+            self.emit_expr(arg, ctx, f)?;
+        }
+        let index = self.structural(which, scalar);
+        f.instruction(&Instruction::Call(index));
+        Ok(true)
     }
 
     /// A kernel used as a first-class value: synthesize a lifted wrapper that
@@ -5301,7 +5586,11 @@ impl<'a> Codegen<'a> {
         } else {
             Function::new(vec![])
         };
-        self.emit_kernel(module, name, &args, &mut lctx, &mut lf)?;
+        // The same call a saturated use of the kernel makes, results put back
+        // in their representation included: this skipped that, so a kernel
+        // passed as a function (`List.map List.reverse rows`) handed out boxed
+        // lists where its caller reads unboxed ones.
+        self.emit_kernel_call(module, name, &args, cur, &mut lctx, &mut lf)?;
         lf.instruction(&Instruction::End);
         let slot = (lidx - self.lifted_base) as usize;
         self.lifted[slot] = (arity, lf);
@@ -6752,34 +7041,197 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    /// list_append(xs, ys) : `xs ++ ys` — allocate `lenx+leny`, copy both.
+    /// list_append(xs, ys) : `xs ++ ys`.
     fn emit_list_append(&self) -> Function {
-        // params xs(0), ys(1). locals: tot(2),lenx(3),i(4),len(5),ss(6),off(7):i32,
-        //   data(8), sd(9):ref T_ARR
-        let mut f = Function::new([(6, ValType::I32), (2, ref_to(T_ARR))]);
-        // Inner `List Float` (e.g. from `List.concat : List (List Float) -> ..`)
-        // arrives as T_LISTF; widen to the boxed rep the eqref body expects.
-        widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 0, &mut f);
-        widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 1, &mut f);
-        list_len(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(3)); // lenx
-        f.instruction(&Instruction::LocalGet(3));
-        list_len(&mut f, 1);
+        self.emit_list_append_r(ListLayout::BOXED)
+    }
+
+    /// `xs ++ ys` costs the length of `xs`, so building a list out of pieces
+    /// (`piece ++ rest`, over and over) is linear. It copied `ys` as well, and
+    /// that was quadratic.
+    ///
+    /// The elements of `xs` go into the unused front of `ys`'s backing when
+    /// `ys` is the list that owns that front and there is room — the same rule
+    /// by which `::` extends a list in place. Otherwise a boxed list gets a
+    /// new chunk for them that links to `ys`, sharing it as Elm does, and an
+    /// unboxed list (always one chunk) gets a new backing for both with half
+    /// as much again left free in front, so the next piece fits.
+    fn emit_list_append_r(&self, r: ListLayout) -> Function {
+        // params xs(0), ys(1). locals: n(2), len(3), off(4), ylen(5), start(6),
+        //   slack(7):i32; cur(8):eqref; out(9), fresh(10):ref null arr
+        let (n, len, off, ylen, start, slack, cur, out, fresh) = (2, 3, 4, 5, 6, 7, 8, 9, 10);
+        let mut f = Function::new([(6, ValType::I32), (1, eqref()), (2, ref_null_to(r.arr))]);
+        let chunked = r == ListLayout::BOXED;
+        if chunked {
+            // An inner `List Float` (e.g. from `List.concat : List (List Float)
+            // -> ..`) arrives unboxed; widen to the boxed rep this body reads.
+            widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 0, &mut f);
+            widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 1, &mut f);
+        }
+        // `dst[off..] = the elements of xs`, chunk by chunk; leaves off past them.
+        let copy_xs = |f: &mut Function, dst: u32| {
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalSet(cur));
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            r.len(f, cur);
+            f.instruction(&Instruction::LocalTee(len));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(dst));
+            f.instruction(&Instruction::LocalGet(off));
+            r.data(f, cur);
+            r.start(f, cur);
+            f.instruction(&Instruction::LocalGet(len));
+            f.instruction(&Instruction::ArrayCopy { array_type_index_dst: r.arr, array_type_index_src: r.arr });
+            f.instruction(&Instruction::LocalGet(off));
+            f.instruction(&Instruction::LocalGet(len));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(off));
+            r.next(f, cur);
+            f.instruction(&Instruction::LocalSet(cur));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+        };
+        // n = the length of xs, over all its chunks
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalSet(cur));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        r.len(&mut f, cur);
+        f.instruction(&Instruction::LocalTee(len));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::LocalGet(len));
         f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::LocalSet(2)); // tot
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
-        f.instruction(&Instruction::LocalSet(8)); // data
-        // copy xs at offset 0
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(7)); // off
-        copy_into(&mut f, 0, 8, 7, 4, 9, 6, 5);
-        // copy ys at offset lenx
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::LocalSet(7));
-        copy_into(&mut f, 1, 8, 7, 4, 9, 6, 5);
-        // wrap
-        wrap_single_chunk(&mut f, 2, 8);
+        f.instruction(&Instruction::LocalSet(n));
+        r.next(&mut f, cur);
+        f.instruction(&Instruction::LocalSet(cur));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // [] ++ ys = ys, and xs ++ [] = xs: a chunk of no elements is never
+        // linked into a list, so a length of zero is always the end of one.
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        r.len(&mut f, 1);
+        f.instruction(&Instruction::LocalTee(ylen));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // In place: ys starts where its backing's used part starts (nothing
+        // has been put in front of it), and the free part before that holds xs.
+        r.data(&mut f, 1);
+        f.instruction(&Instruction::LocalTee(out));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalGet(ylen));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalTee(start));
+        r.bk(&mut f, 1);
+        f.instruction(&cast_to(r.back));
+        f.instruction(&Instruction::StructGet { struct_type_index: r.back, field_index: 0 });
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::LocalGet(start));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(start));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(off));
+        copy_xs(&mut f, out);
+        r.bk(&mut f, 1);
+        f.instruction(&cast_to(r.back));
+        f.instruction(&Instruction::LocalGet(start));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::StructSet { struct_type_index: r.back, field_index: 0 });
+        f.instruction(&Instruction::LocalGet(ylen));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Add);
+        r.bk(&mut f, 1);
+        r.next(&mut f, 1);
+        f.instruction(&Instruction::StructNew(r.list));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        if chunked {
+            // A new chunk for xs, linking to ys. The free part in front of it
+            // doubles with the chunk it is put before, up to APPEND_SLACK, so
+            // a list built a piece at a time comes out in chunks of that size
+            // and a single append does not carry much it will never use.
+            f.instruction(&Instruction::LocalGet(ylen));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Shl);
+            f.instruction(&Instruction::LocalTee(slack));
+            f.instruction(&Instruction::I32Const(APPEND_SLACK));
+            f.instruction(&Instruction::I32GtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(APPEND_SLACK));
+            f.instruction(&Instruction::LocalSet(slack));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::LocalGet(slack));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::ArrayNewDefault(r.arr));
+            f.instruction(&Instruction::LocalSet(fresh));
+            f.instruction(&Instruction::LocalGet(slack));
+            f.instruction(&Instruction::LocalSet(off));
+            copy_xs(&mut f, fresh);
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::LocalGet(slack));
+            f.instruction(&Instruction::LocalGet(fresh));
+            f.instruction(&Instruction::RefAsNonNull);
+            f.instruction(&Instruction::StructNew(r.back));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&cast_to(r.list));
+            f.instruction(&Instruction::StructNew(r.list));
+        } else {
+            // One new backing for both: slack, then xs, then ys.
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::LocalGet(ylen));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32ShrU);
+            f.instruction(&Instruction::I32Const(4));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(slack));
+            f.instruction(&Instruction::LocalGet(slack));
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalGet(ylen));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::ArrayNewDefault(r.arr));
+            f.instruction(&Instruction::LocalSet(fresh));
+            f.instruction(&Instruction::LocalGet(fresh));
+            f.instruction(&Instruction::LocalGet(slack));
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalGet(out));
+            f.instruction(&Instruction::LocalGet(start));
+            f.instruction(&Instruction::LocalGet(ylen));
+            f.instruction(&Instruction::ArrayCopy { array_type_index_dst: r.arr, array_type_index_src: r.arr });
+            f.instruction(&Instruction::LocalGet(slack));
+            f.instruction(&Instruction::LocalSet(off));
+            copy_xs(&mut f, fresh);
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::LocalGet(ylen));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalGet(slack));
+            f.instruction(&Instruction::LocalGet(fresh));
+            f.instruction(&Instruction::RefAsNonNull);
+            f.instruction(&Instruction::StructNew(r.back));
+            r.next(&mut f, 1);
+            f.instruction(&Instruction::StructNew(r.list));
+        }
         f.instruction(&Instruction::End);
         f
     }
@@ -7072,89 +7524,164 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    /// list_take(n, xs) : the first `n` elements (copied).
+    /// list_take(n, xs) : the first `n` elements.
     fn emit_list_take(&self) -> Function {
-        // params n(0), xs(1). locals: n2(2), len(3), start(4), i(5):i32,
-        //   xdata(6), ndata(7):ref T_ARR
-        let mut f = Function::new([(4, ValType::I32), (2, ref_to(T_ARR))]);
-        self.flatten_local(&mut f, 1, false);
-        list_len(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(3));
-        // n2 = clamp(unbox n, 0, len)
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.unbox_int_idx));
-        f.instruction(&Instruction::I32WrapI64);
-        f.instruction(&Instruction::LocalSet(2));
-        // if n2 < 0 { 0 }
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(2));
-        f.instruction(&Instruction::End);
-        // if n2 > len { len }
-        f.instruction(&Instruction::LocalGet(2));
+        self.emit_list_take_r(ListLayout::BOXED)
+    }
+
+    /// Reads as many elements as it takes and no more — it flattened the list
+    /// first, so a few from the front of a long list built by consing copied
+    /// the whole list. All of a list that is one chunk is that list.
+    fn emit_list_take_r(&self, r: ListLayout) -> Function {
+        // params n(0), xs(1). locals: want(2), count(3), len(4), off(5):i32;
+        //   cur(6):eqref; out(7):ref arr
+        let mut f = Function::new([(4, ValType::I32), (1, eqref()), (1, ref_to(r.arr))]);
+        self.clamp_count(&mut f, 0, 2);
+        // count = min(want, the length of xs)
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
         f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        r.len(&mut f, 6);
+        f.instruction(&Instruction::LocalTee(4));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(3));
+        r.next(&mut f, 6);
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::I32GtS);
         f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalSet(3));
         f.instruction(&Instruction::End);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
-        f.instruction(&Instruction::LocalSet(7));
-        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Eqz);
         f.instruction(&Instruction::If(BlockType::Empty));
-        list_walk_setup(&mut f, 1, 6, 4);
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(5));
-        loop_head(&mut f, 5, 2);
+        f.instruction(&Instruction::GlobalGet(r.empty));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // count == len(xs) and nothing after that chunk: xs itself
+        f.instruction(&Instruction::LocalGet(3));
+        r.len(&mut f, 1);
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        r.next(&mut f, 1);
+        f.instruction(&Instruction::LocalSet(6));
+        r.len(&mut f, 6);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // out[0..count] = the first count elements, chunk by chunk
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::ArrayNewDefault(r.arr));
+        f.instruction(&Instruction::LocalSet(7));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        // len = min(len(cur), count - off)
+        r.len(&mut f, 6);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(7));
         f.instruction(&Instruction::LocalGet(5));
-        list_elem_at(&mut f, 6, 4, 5);
-        f.instruction(&Instruction::ArraySet(T_ARR));
-        loop_tail(&mut f, 5);
+        r.data(&mut f, 6);
+        r.start(&mut f, 6);
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: r.arr, array_type_index_src: r.arr });
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(5));
+        r.next(&mut f, 6);
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::Br(0));
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        wrap_single_chunk(&mut f, 2, 7);
+        // list{ count, back{ 0, out }, [] }
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::StructNew(r.back));
+        f.instruction(&Instruction::GlobalGet(r.empty));
+        f.instruction(&Instruction::StructNew(r.list));
         f.instruction(&Instruction::End);
         f
     }
 
-    /// list_drop(n, xs) : all but the first `n` — a shared view `{len-n2, bk}`.
+    /// list_drop(n, xs) : the list without its first `n` elements.
     fn emit_list_drop(&self) -> Function {
-        // params n(0), xs(1). locals: n2(2), len(3):i32
+        self.emit_list_drop_r(ListLayout::BOXED)
+    }
+
+    /// A view of the chunk the cut falls in, sharing everything after it.
+    /// Walks the chunks it skips and copies nothing.
+    fn emit_list_drop_r(&self, r: ListLayout) -> Function {
+        // params n(0), xs(1). locals: left(2), len(3):i32
         let mut f = Function::new([(2, ValType::I32)]);
-        self.flatten_local(&mut f, 1, false);
-        list_len(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(3));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.unbox_int_idx));
-        f.instruction(&Instruction::I32WrapI64);
-        f.instruction(&Instruction::LocalSet(2));
+        self.clamp_count(&mut f, 0, 2);
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        // the end of the list, or nothing left to skip: this is the answer
+        r.len(&mut f, 1);
+        f.instruction(&Instruction::LocalTee(3));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(1));
         f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(1));
+        // the cut is inside this chunk: { len - left, bk, next }
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::I32LtS);
         f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(2));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::LocalSet(2));
-        f.instruction(&Instruction::End);
-        // {len - n2, xs.bk}
         f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::I32Sub);
-        list_bk(&mut f, 1);
-        f.instruction(&Instruction::GlobalGet(G_EMPTY_LIST));
-        f.instruction(&Instruction::StructNew(T_LIST));
+        r.bk(&mut f, 1);
+        r.next(&mut f, 1);
+        f.instruction(&Instruction::StructNew(r.list));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(2));
+        r.next(&mut f, 1);
+        f.instruction(&Instruction::LocalSet(1));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::End);
         f
     }
@@ -11211,89 +11738,143 @@ impl<'a> Codegen<'a> {
     }
 
     /// list_filterMap(f, xs) : map with `f : a -> Maybe b`, keeping Justs.
+    ///
+    /// One pass, one backing: the same build as `list_filter` — a backing as
+    /// long as the input, filled from the top while walking the input from its
+    /// last element (the order Elm's own foldr-based filterMap applies `f` in),
+    /// so what is kept ends up head-first at the tail of the backing.
     fn emit_list_filter_map(&self) -> Function {
-        // params f(0), xs(1). local r(2):eqref
-        let mut f = Function::new([(1, eqref())]);
-        list_is_empty(&mut f, 1);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::Else);
-        // r = f head
-        f.instruction(&Instruction::LocalGet(0));
-        list_head(&mut f, 1);
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        // params f(0), xs(1). locals: len(2), start(3), i(4), w(5):i32,
+        //   xdata(6), ndata(7):ref T_ARR, r(8):eqref
+        let mut f =
+            Function::new([(4, ValType::I32), (2, ref_to(T_ARR)), (1, eqref())]);
+        self.flatten_local(&mut f, 1, false);
+        list_len(&mut f, 1);
         f.instruction(&Instruction::LocalSet(2));
-        ctor_tag(&mut f, 2);
-        f.instruction(&Instruction::I32Eqz); // Just
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        ctor_arg0(&mut f, 2);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(7));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        list_walk_setup(&mut f, 1, 6, 3);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::BrIf(1));
+        // r = f xdata[start+i]
         f.instruction(&Instruction::LocalGet(0));
-        list_tail(&mut f, 1);
-        f.instruction(&Instruction::Call(self.list_filter_map_idx));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(0));
-        list_tail(&mut f, 1);
-        f.instruction(&Instruction::Call(self.list_filter_map_idx));
+        list_elem_at(&mut f, 6, 3, 4);
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::LocalSet(8));
+        // Just v: ndata[--w] = v
+        ctor_tag(&mut f, 8);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        bump(&mut f, 5, -1);
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::LocalGet(5));
+        ctor_arg0(&mut f, 8);
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::End);
+        bump(&mut f, 4, -1);
+        f.instruction(&Instruction::Br(0));
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        trim_slack(&mut f, 2, 5, 7, 6);
+        // T_LIST{ len - w, T_BACK{ head: w, ndata }, [] }
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(7));
+        list_wrap(&mut f);
         f.instruction(&Instruction::End);
         f
     }
 
-    /// list_sortBy(f, xs) : insertion sort keyed by `f`, stable, ascending.
+    /// list_sortBy(f, xs) : stable, ascending by `f`.
+    ///
+    /// Each element's key is computed once and kept beside it as a `[key,
+    /// element]` pair; the pairs go through the same merge sort a Dict is
+    /// built with (`msort_key`, which compares element 0), and the elements
+    /// are read back out. This was an insertion sort written as recursion:
+    /// quadratic, and out of stack on a list of any length.
     fn emit_list_sortby(&self) -> Function {
-        let mut f = Function::new([]);
-        list_is_empty(&mut f, 1);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::Else);
-        // insert(f, head, sortBy(f, tail))
+        // params f(0), xs(1). locals: n(2), start(3), i(4):i32;
+        //   arr(5), buf(6), data(7):ref T_ARR; elem(8):eqref
+        let mut f = Function::new([(3, ValType::I32), (3, ref_to(T_ARR)), (1, eqref())]);
+        self.flatten_local(&mut f, 1, false);
+        list_len(&mut f, 1);
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        list_walk_setup(&mut f, 1, 7, 3);
+        // arr[i] = [f elem, elem]
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(4));
+        loop_head(&mut f, 4, 2);
+        list_elem_at(&mut f, 7, 3, 4);
+        f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(4));
         f.instruction(&Instruction::LocalGet(0));
-        list_head(&mut f, 1);
-        f.instruction(&Instruction::LocalGet(0));
-        list_tail(&mut f, 1);
-        f.instruction(&Instruction::Call(self.list_sortby_idx));
-        f.instruction(&Instruction::Call(self.list_sortby_insert_idx));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        loop_tail(&mut f, 4);
         f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // msort_key(arr, buf, 0, n)
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.msort_key_idx));
+        // buf[i] = arr[i][1]
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(4));
+        loop_head(&mut f, 4, 2);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        wrap_single_chunk(&mut f, 2, 6);
         f.instruction(&Instruction::End);
         f
     }
 
-    /// list_sortByInsert(f, x, ys) : insert `x` into key-sorted `ys`.
+    /// The slot the insertion sort's helper had. `list_sortBy` is a merge sort
+    /// now and nothing calls this; the index stays so that no other function
+    /// is renumbered.
     fn emit_list_sortby_insert(&self) -> Function {
         let mut f = Function::new([]);
-        list_is_empty(&mut f, 2);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        // [x]
-        f.instruction(&Instruction::LocalGet(1));
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::Else);
-        // compare(f x, f head) <= 0 → cons(x, ys)
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        f.instruction(&Instruction::LocalGet(0));
-        list_head(&mut f, 2);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        f.instruction(&Instruction::Call(self.val_compare_idx));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32LeS);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::Else);
-        // cons(head, insert(f, x, tail))
-        list_head(&mut f, 2);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(1));
-        list_tail(&mut f, 2);
-        f.instruction(&Instruction::Call(self.list_sortby_insert_idx));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Unreachable);
         f.instruction(&Instruction::End);
         f
     }
@@ -11344,167 +11925,235 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    /// list_intersperse(sep, xs) : `sep` between consecutive elements.
+    /// list_intersperse(sep, xs) : `sep` between consecutive elements. One
+    /// backing of `2n - 1`, written in a loop.
     fn emit_list_intersperse(&self) -> Function {
-        // params sep(0), xs(1). locals head(2), tail(3):eqref
-        let mut f = Function::new([(2, eqref())]);
-        list_is_empty(&mut f, 1);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        // params sep(0), xs(1). locals: n(2), start(3), i(4):i32;
+        //   xdata(5), out(6):ref T_ARR
+        let mut f = Function::new([(3, ValType::I32), (2, ref_to(T_ARR))]);
+        self.flatten_local(&mut f, 1, false);
+        list_len(&mut f, 1);
+        f.instruction(&Instruction::LocalTee(2));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
         push_empty_list(&mut f);
-        f.instruction(&Instruction::Else);
-        list_head(&mut f, 1);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(6));
+        list_walk_setup(&mut f, 1, 5, 3);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(4));
+        loop_head(&mut f, 4, 2);
+        // out[2i] = xdata[start+i]
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Shl);
+        list_elem_at(&mut f, 5, 3, 4);
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        // out[2i - 1] = sep, for every element but the first
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::End);
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // n = 2n - 1, the length of what was built
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::LocalSet(2));
-        list_tail(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(3));
-        list_is_empty(&mut f, 3);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        // [head]
-        f.instruction(&Instruction::LocalGet(2));
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::Else);
-        // cons(head, cons(sep, intersperse(sep, tail)))
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::Call(self.list_intersperse_idx));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
+        wrap_single_chunk(&mut f, 2, 6);
         f.instruction(&Instruction::End);
         f
     }
 
     /// list_map3(f, xs, ys, zs) : zip-map of three lists, stopping at shortest.
     fn emit_list_map3(&self) -> Function {
-        let mut f = Function::new([]);
-        list_is_empty(&mut f, 1);
-        list_is_empty(&mut f, 2);
-        f.instruction(&Instruction::I32Or);
-        list_is_empty(&mut f, 3);
-        f.instruction(&Instruction::I32Or);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::Else);
-        // cons(f h1 h2 h3, map3(f, t1, t2, t3))
-        f.instruction(&Instruction::LocalGet(0));
-        list_head(&mut f, 1);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        list_head(&mut f, 2);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        list_head(&mut f, 3);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        f.instruction(&Instruction::LocalGet(0));
-        list_tail(&mut f, 1);
-        list_tail(&mut f, 2);
-        list_tail(&mut f, 3);
-        f.instruction(&Instruction::Call(self.list_map3_idx));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f
+        self.emit_list_mapn(3)
     }
 
-    /// list_mapN(f, l1..ln) : zip-map over n lists, stopping at the shortest
-    /// (recursive cons; `self_idx` is this function's own index). Params are
-    /// f(0) then the n lists (locals 1..=n).
-    fn emit_list_mapn(&self, n: u32, self_idx: u32) -> Function {
-        let mut f = Function::new([]);
-        // empty if ANY input is empty
-        list_is_empty(&mut f, 1);
-        for i in 2..=n {
-            list_is_empty(&mut f, i);
-            f.instruction(&Instruction::I32Or);
+    /// list_mapN(f, l1..ln) : zip-map over n lists, stopping at the shortest.
+    /// Params are f(0) then the n lists (locals 1..=n). One backing of the
+    /// shortest length, filled head first — the order `_List_mapN` applies
+    /// `f` in.
+    fn emit_list_mapn(&self, n: u32) -> Function {
+        // locals: cnt, i, start_1..start_n :i32; data_1..data_n, out :ref T_ARR
+        let mut f = Function::new([(2 + n, ValType::I32), (n + 1, ref_to(T_ARR))]);
+        let cnt = n + 1;
+        let i = n + 2;
+        let start = |k: u32| n + 2 + k; // k in 1..=n
+        let data = |k: u32| 2 * n + 2 + k;
+        let out = 3 * n + 3;
+        for k in 1..=n {
+            self.flatten_local(&mut f, k, false);
         }
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::Else);
-        // cons(f h1 .. hn, mapN(f, t1 .. tn))
+        // cnt = the shortest length
+        list_len(&mut f, 1);
+        f.instruction(&Instruction::LocalSet(cnt));
+        for k in 2..=n {
+            list_len(&mut f, k);
+            f.instruction(&Instruction::LocalGet(cnt));
+            f.instruction(&Instruction::I32LtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            list_len(&mut f, k);
+            f.instruction(&Instruction::LocalSet(cnt));
+            f.instruction(&Instruction::End);
+        }
+        f.instruction(&Instruction::LocalGet(cnt));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(out));
+        f.instruction(&Instruction::LocalGet(cnt));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        for k in 1..=n {
+            list_walk_setup(&mut f, k, data(k), start(k));
+        }
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(i));
+        loop_head(&mut f, i, cnt);
+        f.instruction(&Instruction::LocalGet(out));
+        f.instruction(&Instruction::LocalGet(i));
         f.instruction(&Instruction::LocalGet(0));
-        for i in 1..=n {
-            list_head(&mut f, i);
+        for k in 1..=n {
+            list_elem_at(&mut f, data(k), start(k), i);
             f.instruction(&Instruction::Call(self.apply1_idx));
         }
-        f.instruction(&Instruction::LocalGet(0));
-        for i in 1..=n {
-            list_tail(&mut f, i);
-        }
-        f.instruction(&Instruction::Call(self_idx));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        loop_tail(&mut f, i);
         f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        wrap_single_chunk(&mut f, cnt, out);
         f.instruction(&Instruction::End);
         f
     }
 
     /// list_partition(pred, xs) : `(matching, non-matching)` preserving order.
+    ///
+    /// One pass from the last element (Elm's partition is a foldr), each kept
+    /// element written to the top of one of two backings; no tuple and no
+    /// list header per element, and no recursion.
     fn emit_list_partition(&self) -> Function {
-        // params pred(0), xs(1). locals rest(2), head(3):eqref
-        let mut f = Function::new([(2, eqref())]);
-        list_is_empty(&mut f, 1);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        push_empty_list(&mut f);
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::Else);
-        // rest = partition(pred, tail); head = xs.head
-        f.instruction(&Instruction::LocalGet(0));
-        list_tail(&mut f, 1);
-        f.instruction(&Instruction::Call(self.list_partition_idx));
+        // params pred(0), xs(1). locals: len(2), start(3), i(4), wt(5), wf(6),
+        //   nt(7), nf(8):i32; xdata(9), td(10), fd(11):ref T_ARR; elem(12):eqref
+        let mut f =
+            Function::new([(7, ValType::I32), (3, ref_to(T_ARR)), (1, eqref())]);
+        self.flatten_local(&mut f, 1, false);
+        list_len(&mut f, 1);
         f.instruction(&Instruction::LocalSet(2));
-        list_head(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(3));
+        for (data, w, cap) in [(10, 5, 7), (11, 6, 8)] {
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+            f.instruction(&Instruction::LocalSet(data));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::LocalSet(w));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::LocalSet(cap));
+        }
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        list_walk_setup(&mut f, 1, 9, 3);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::BrIf(1));
+        list_elem_at(&mut f, 9, 3, 4);
+        f.instruction(&Instruction::LocalSet(12));
         f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(12));
         f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
         f.instruction(&Instruction::I31GetS);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        // [cons(head, rest[0]), rest[1]]
-        f.instruction(&Instruction::LocalGet(3));
-        self.load_arr(2, 0, &mut f);
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        self.load_arr(2, 1, &mut f);
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+        f.instruction(&Instruction::If(BlockType::Empty));
+        bump(&mut f, 5, -1);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::ArraySet(T_ARR));
         f.instruction(&Instruction::Else);
-        // [rest[0], cons(head, rest[1])]
-        self.load_arr(2, 0, &mut f);
-        f.instruction(&Instruction::LocalGet(3));
-        self.load_arr(2, 1, &mut f);
-        f.instruction(&Instruction::Call(self.list_cons_idx));
+        bump(&mut f, 6, -1);
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::End);
+        bump(&mut f, 4, -1);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // ( T_LIST{nt - wt, T_BACK{wt, td}}, T_LIST{nf - wf, T_BACK{wf, fd}} )
+        for (data, w, cap) in [(10, 5, 7), (11, 6, 8)] {
+            trim_slack(&mut f, cap, w, data, 9);
+            f.instruction(&Instruction::LocalGet(cap));
+            f.instruction(&Instruction::LocalGet(w));
+            f.instruction(&Instruction::I32Sub);
+            f.instruction(&Instruction::LocalGet(w));
+            f.instruction(&Instruction::LocalGet(data));
+            list_wrap(&mut f);
+        }
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         f
     }
 
-    /// list_unzip(xs) : `(firsts, seconds)` from a list of pairs.
+    /// list_unzip(xs) : `(firsts, seconds)` from a list of pairs. Two backings
+    /// of the list's length, filled in one loop.
     fn emit_list_unzip(&self) -> Function {
-        // param xs(0). locals rest(1), pair(2):eqref
-        let mut f = Function::new([(2, eqref())]);
+        // param xs(0). locals: n(1), start(2), i(3):i32;
+        //   xdata(4), a(5), b(6):ref T_ARR; pair(7):eqref
+        let mut f = Function::new([(3, ValType::I32), (3, ref_to(T_ARR)), (1, eqref())]);
         self.flatten_local(&mut f, 0, false);
-        list_is_empty(&mut f, 0);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        push_empty_list(&mut f);
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::Else);
-        list_tail(&mut f, 0);
-        f.instruction(&Instruction::Call(self.list_unzip_idx));
+        list_len(&mut f, 0);
         f.instruction(&Instruction::LocalSet(1));
-        list_head(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(2));
-        // [cons(pair[0], rest[0]), cons(pair[1], rest[1])]
-        self.load_arr(2, 0, &mut f);
-        self.load_arr(1, 0, &mut f);
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        self.load_arr(2, 1, &mut f);
-        self.load_arr(1, 1, &mut f);
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+        for column in [5, 6] {
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+            f.instruction(&Instruction::LocalSet(column));
+        }
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        list_walk_setup(&mut f, 0, 4, 2);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(3));
+        loop_head(&mut f, 3, 1);
+        list_elem_at(&mut f, 4, 2, 3);
+        f.instruction(&Instruction::LocalSet(7));
+        for (column, field) in [(5, 0), (6, 1)] {
+            f.instruction(&Instruction::LocalGet(column));
+            f.instruction(&Instruction::LocalGet(3));
+            self.load_arr(7, field, &mut f);
+            f.instruction(&Instruction::ArraySet(T_ARR));
+        }
+        loop_tail(&mut f, 3);
         f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        wrap_single_chunk(&mut f, 1, 5);
+        wrap_single_chunk(&mut f, 1, 6);
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::End);
         f
     }
@@ -22432,14 +23081,12 @@ impl<'a> Codegen<'a> {
             "++" => {
                 self.emit_expr(l, ctx, f)?;
                 self.emit_expr(r, ctx, f)?;
-                f.instruction(&Instruction::Call(self.list_append_idx));
-                // list_append widens its scalar args and returns a boxed T_LIST;
-                // canonicalize back to the unboxed rep so downstream scalar
-                // consumers see the expected type.
-                if let Some(sc) = list_scalar(&l.tipe) {
-                    let narrow = self.scalar_narrow(sc);
-                    f.instruction(&Instruction::Call(narrow));
-                }
+                // An unboxed list is appended as what it is.
+                let append = match list_scalar(&l.tipe) {
+                    Some(sc) => self.structural(Structural::Append, sc),
+                    None => self.list_append_idx,
+                };
+                f.instruction(&Instruction::Call(append));
             }
             "::" => {
                 if let Some(sc) = list_scalar(&r.tipe) {
@@ -22967,17 +23614,8 @@ impl<'a> Codegen<'a> {
                     _ => {}
                 }
             }
-            self.emit_kernel(module.as_str(), name.as_str(), args, ctx, f)?;
-            // The eqref kernels build a boxed `T_LIST`; canonicalize a scalar-list
-            // or SoA result back to its unboxed rep.
             let rty = peel_arrows(&func.tipe, args.len());
-            if let Some(sc) = list_scalar(rty) {
-                let narrow = self.scalar_narrow(sc);
-                f.instruction(&Instruction::Call(narrow));
-            } else if let Some(reps) = list_soa(rty) {
-                let narrow = self.soa_narrow(&reps);
-                f.instruction(&Instruction::Call(narrow));
-            }
+            self.emit_kernel_call(module.as_str(), name.as_str(), args, rty, ctx, f)?;
             return Ok(());
         }
         // The callee is an expression that evaluates to a closure (e.g. a
@@ -23932,36 +24570,43 @@ impl<'a> Codegen<'a> {
                 lctx.local_rep.insert(map_base + j as u32, *r);
             }
         }
-        // Scope: g captures (params 0..ng), then f captures (ng..ng+nf).
+        // The two bodies are two scopes, and each is emitted in its own: `g`
+        // sees its captures (params 0..ng) and its parameter, `f` its captures
+        // (ng..ng+nf) and its two. In one scope a name both use resolved to
+        // whichever was pushed last — `foldl (\x acc -> acc + x) 0 (map (\x ->
+        // x * 2) xs)` read `g`'s `x` from the slot of `f`'s, the mapped value
+        // it was in the middle of computing, and summed zeros.
+        let mut g_scope: Vec<(String, u32)> = Vec::new();
         if let Callee::Inline { caps, .. } = g {
             for (i, name) in caps.iter().enumerate() {
-                lctx.scope.push((name.clone(), i as u32));
-            }
-        }
-        if let Callee::Inline { caps, .. } = ff {
-            for (i, name) in caps.iter().enumerate() {
-                lctx.scope.push((name.clone(), ng + i as u32));
+                g_scope.push((name.clone(), i as u32));
             }
         }
         // g's parameter binds to the source element.
         if let Some(n) = &g_pnames[0] {
-            lctx.scope.push((n.clone(), elem));
+            g_scope.push((n.clone(), elem));
+        }
+        let mut f_scope: Vec<(String, u32)> = Vec::new();
+        if let Callee::Inline { caps, .. } = ff {
+            for (i, name) in caps.iter().enumerate() {
+                f_scope.push((name.clone(), ng + i as u32));
+            }
         }
         // f's element binding: tuple fields to the mapped locals, or the single
         // mapped value to f's element param.
         if let Some(fields) = f_fields {
             for (j, fld) in fields.iter().enumerate() {
                 if let Some(n) = fld {
-                    lctx.scope.push((n.clone(), map_base + j as u32));
+                    f_scope.push((n.clone(), map_base + j as u32));
                 }
             }
         } else if let Some(n) = &f_pnames[0] {
-            lctx.scope.push((n.clone(), map_base));
+            f_scope.push((n.clone(), map_base));
         }
         // f's accumulator param.
         if let Some(n) = &f_pnames[1] {
             let slot = if acc_f64 { af } else if acc_i64 { ai } else { acc };
-            lctx.scope.push((n.clone(), slot));
+            f_scope.push((n.clone(), slot));
         }
 
         // Unbox the initial accumulator once.
@@ -24010,6 +24655,7 @@ impl<'a> Codegen<'a> {
         lf.instruction(&Instruction::ArrayGet(src_arr));
         lf.instruction(&Instruction::LocalSet(elem));
         // Compute the mapped element (g's body) into the mapped local(s).
+        lctx.scope = g_scope;
         for (j, (r, e)) in outs.iter().enumerate() {
             match r {
                 Rep::F64 => self.emit_f64(e, &mut lctx, &mut lf)?,
@@ -24019,6 +24665,7 @@ impl<'a> Codegen<'a> {
             lf.instruction(&Instruction::LocalSet(map_base + j as u32));
         }
         // accumulator = f(mapped, accumulator)
+        lctx.scope = f_scope;
         if acc_f64 {
             self.emit_f64(f_body, &mut lctx, &mut lf)?;
             lf.instruction(&Instruction::LocalSet(af));
@@ -26037,6 +26684,91 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// A saturated call to a kernel whose result has type `rty`, leaving that
+    /// result in the representation its type says.
+    ///
+    /// A kernel body is written against the boxed list and builds boxed lists;
+    /// code compiled from Elm reads a `List Int`, `List Float` or `List Char`
+    /// in its unboxed form and casts to exactly that. So every list a kernel
+    /// *builds* is converted here, on the way out — whether it is the result
+    /// itself or sits inside one (`partition` and `unzip` return two, a decoder
+    /// returns one later). Lists a kernel only carries are not its to convert:
+    /// see `kernel_reads_list`.
+    fn emit_kernel_call(
+        &mut self,
+        module: &str,
+        name: &str,
+        args: &[TypedExpr],
+        rty: &can::Type,
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<(), String> {
+        // `Json.Decode.list` of an unboxed element: the list is built when the
+        // decoder runs, by code that has no types, so the decoder is mapped
+        // over with the conversion.
+        if (module, name) == ("Json.Decode", "list") {
+            if let can::Type::Type(_, _, targs) = rty {
+                if let Some(sc) = targs.first().and_then(list_scalar) {
+                    let narrow = self.scalar_narrow(sc);
+                    f.instruction(&Instruction::I32Const(15)); // map
+                    self.emit_make_closure(narrow, 1, f);
+                    self.emit_kernel(module, name, args, ctx, f)?;
+                    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+                    f.instruction(&Instruction::StructNew(T_CTOR));
+                    return Ok(());
+                }
+            }
+        }
+        self.emit_kernel(module, name, args, ctx, f)?;
+        if let Some(sc) = list_scalar(rty) {
+            let narrow = self.scalar_narrow(sc);
+            f.instruction(&Instruction::Call(narrow));
+        } else if let Some(reps) = list_soa(rty) {
+            let narrow = self.soa_narrow(&reps);
+            f.instruction(&Instruction::Call(narrow));
+        } else if let (("List", "partition" | "unzip"), can::Type::Tuple(a, b, None)) = ((module, name), rty) {
+            let mut narrow_of = |t: &can::Type| match (list_scalar(t), list_soa(t)) {
+                (Some(sc), _) => Some(self.scalar_narrow(sc)),
+                (None, Some(reps)) => Some(self.soa_narrow(&reps)),
+                (None, None) => None,
+            };
+            let narrows = [narrow_of(a), narrow_of(b)];
+            if narrows.iter().any(Option::is_some) {
+                let fix = self.pair_narrow(narrows);
+                f.instruction(&Instruction::Call(fix));
+            }
+        }
+        Ok(())
+    }
+
+    /// `(pair) -> pair` converting the components of a two-tuple a kernel has
+    /// just built with the given functions, in place.
+    fn pair_narrow(&mut self, narrows: [Option<u32>; 2]) -> u32 {
+        if let Some(&index) = self.pair_narrows.get(&narrows) {
+            return index;
+        }
+        self.fn_type(1);
+        let mut f = Function::new([]);
+        for (i, narrow) in narrows.iter().enumerate() {
+            let Some(narrow) = narrow else { continue };
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&cast_to(T_ARR));
+            f.instruction(&Instruction::I32Const(i as i32));
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&cast_to(T_ARR));
+            f.instruction(&Instruction::I32Const(i as i32));
+            f.instruction(&Instruction::ArrayGet(T_ARR));
+            f.instruction(&Instruction::Call(*narrow));
+            f.instruction(&Instruction::ArraySet(T_ARR));
+        }
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::End);
+        let index = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((1, f));
+        self.pair_narrows.insert(narrows, index);
+        index
+    }
+
     /// A saturated call to a known kernel (`Foreign`).
     fn emit_kernel(
         &mut self,
@@ -26052,16 +26784,24 @@ impl<'a> Codegen<'a> {
         // (the slots are reserved by `count_bindings`). No-op with the flag off.
         // Scalar-transparent kernels read the unboxed backing directly, so their
         // args must NOT be pre-widened (that would box the whole list back).
+        if module == "List" && self.try_structural(name, args, ctx, f)? {
+            return Ok(());
+        }
         let scalar_transparent = matches!((module, name), ("List", "sum") | ("List", "product"));
-        let needs_widen = |a: &TypedExpr| list_scalar(&a.tipe).is_some() || list_soa(&a.tipe).is_some();
+        let needs_widen = |(k, a): (usize, &TypedExpr)| {
+            kernel_reads_list(module, name, k)
+                && (list_scalar(&a.tipe).is_some() || list_soa(&a.tipe).is_some())
+        };
         let widened: Vec<TypedExpr>;
         let args: &[TypedExpr] =
-            if !scalar_transparent && args.iter().any(needs_widen) {
+            if !scalar_transparent && args.iter().enumerate().any(needs_widen) {
                 let mut v: Vec<TypedExpr> = Vec::with_capacity(args.len());
                 for (k, a) in args.iter().enumerate() {
-                    // A scalar or SoA list arg is widened to a boxed T_LIST so the
-                    // eqref kernel body reads it unchanged.
-                    let w = if let Some(sc) = list_scalar(&a.tipe) {
+                    // A scalar or SoA list the kernel walks is widened to a boxed
+                    // T_LIST so the eqref kernel body reads it unchanged.
+                    let w = if !kernel_reads_list(module, name, k) {
+                        None
+                    } else if let Some(sc) = list_scalar(&a.tipe) {
                         Some(self.scalar_widen(sc))
                     } else if list_soa(&a.tipe).is_some() {
                         Some(self.soa_widen())
