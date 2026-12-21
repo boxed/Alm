@@ -1318,14 +1318,16 @@ impl Checker<'_> {
 
     /// Whether the type is concrete enough to say a call passes too many
     /// arguments — an unresolved variable could still turn out to be a
-    /// function of any arity.
+    /// function of any arity. A constrained one (`number`, `comparable`,
+    /// `appendable`) could not: no function is any of those, so `negate 1 2`
+    /// has one argument too many however `number` is later resolved.
     fn is_known_function(&mut self, var: Variable) -> bool {
         let mut current = var;
         loop {
             let root = self.pool.find(current);
             match self.pool.content(root) {
                 Content::Structure(FlatType::Fun(_, result)) => current = result,
-                Content::FlexVar(_) | Content::FlexSuper(..) | Content::Error => return false,
+                Content::FlexVar(_) | Content::Error => return false,
                 _ => return true,
             }
         }

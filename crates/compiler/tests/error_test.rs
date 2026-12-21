@@ -81,6 +81,20 @@ fn unknown_names() {
     );
 }
 
+/// A `number` (or `comparable`, `appendable`) result can never be a function,
+/// so applying one is an error even though the variable is still unresolved.
+/// These used to compile, and then crash at run time calling a number.
+#[test]
+fn a_constrained_result_cannot_take_more_arguments() {
+    expect(
+        "double : number -> number\ndouble x =\n    x + x\n\nbad =\n    double 1 2\n",
+        "The `double` function expects 1 argument, but it got 2 instead.",
+    );
+    expect("bad =\n    negate 1 2\n", "The `negate` function expects 1 argument, but it got 2 instead.");
+    expect("bad =\n    1 2\n", "This value is not a function, but it was given 1 argument.");
+    expect("bad =\n    max 1 2 3\n", "The `max` function expects 2 arguments, but it got 3 instead.");
+}
+
 #[test]
 fn unknown_operator() {
     expect("x = 1 <=> 2\n", "I do not recognize the `<=>` operator");
