@@ -29,7 +29,7 @@ use crate::reporting::Report;
 
 /// Bump when anything about the format — or about what the fields *mean* —
 /// changes. Old entries then miss instead of being misread.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const MAGIC: &[u8; 4] = b"ALMC";
 
 /// The cache directory for a project. Versioned, so a format change starts a
@@ -732,6 +732,9 @@ pub struct CheckEntry {
     pub source_hash: u64,
     pub deps: Vec<(Name, u64)>,
     pub interface_hash: u64,
+    /// The module's interface, encoded (`encode_interface`): what the modules
+    /// importing it are handed, without this one's being put together again.
+    pub interface: Vec<u8>,
     /// Every top-level definition's type.
     pub types: HashMap<Name, can::Type>,
     /// Every expression's type, keyed by source region.
@@ -744,6 +747,7 @@ pub struct CheckStored<'a> {
     pub source_hash: u64,
     pub deps: &'a [(Name, u64)],
     pub interface_hash: u64,
+    pub interface: &'a [u8],
     pub types: &'a HashMap<Name, can::Type>,
     pub node_types: &'a crate::data::fxhash::FxHashMap<Region, can::Type>,
     pub scalar_comparisons: &'a HashSet<Region>,
@@ -872,6 +876,10 @@ pub fn load_check(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Ch
     let source_hash = r.u64()?;
     let deps = r.vec(|r| Some((r.name()?, r.u64()?)))?;
     let interface_hash = r.u64()?;
+    let interface = {
+        let len = r.u32()? as usize;
+        r.take(len)?.to_vec()
+    };
 
     let table = r.type_table()?;
 
@@ -891,6 +899,7 @@ pub fn load_check(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Ch
         source_hash,
         deps,
         interface_hash,
+        interface,
         types,
         node_types,
         scalar_comparisons,
@@ -918,6 +927,8 @@ pub fn store_check(dir: &Path, module_path: &Path, fingerprint: u64, entry: &Che
         w.u64(*hash);
     });
     w.u64(entry.interface_hash);
+    w.u32(entry.interface.len() as u32);
+    w.bytes.extend_from_slice(entry.interface);
 
     w.type_table(&table);
 

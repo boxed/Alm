@@ -1181,18 +1181,29 @@ fn find_ctor(union: &'static BuiltinUnion, name: &str) -> Option<(&'static Built
 
 // SIGNATURE PARSING
 
+thread_local! {
+    static CACHE: std::cell::RefCell<std::collections::HashMap<String, Type>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Drop this thread's cached signatures.
+///
+/// Every type `parse_signature` has returned shares its nodes with the copy
+/// kept here. A build thread that hands what it made to another thread
+/// (`project::Handed`) has to let go of its own references to all of it
+/// first, and this cache is one of the places it holds some.
+pub(crate) fn forget_signatures() {
+    CACHE.with(|c| c.borrow_mut().clear());
+}
+
 /// Parse a built-in type signature into a canonical type. Panics on
 /// malformed signatures — they are compiled into the binary, so a failure
 /// is an alm bug, not a user error.
 ///
 /// Results are cached: the type checker resolves the same signatures at
-/// every use site of every builtin. (Thread-local because `Name` is
-/// `Rc`-backed; the compiler is single-threaded.)
+/// every use site of every builtin. (Per thread, because `Name` is
+/// `Rc`-backed: see `forget_signatures`.)
 pub fn parse_signature(signature: &str) -> Type {
-    thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<String, Type>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
-    }
     if let Some(cached) = CACHE.with(|c| c.borrow().get(signature).cloned()) {
         return cached;
     }

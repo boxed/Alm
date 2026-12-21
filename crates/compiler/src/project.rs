@@ -944,56 +944,11 @@ pub fn compile_project_cached(
     // `None` is a cache entry that read cleanly and then would not decode,
     // which should be impossible: do a full build rather than reason about a
     // half-trusted cache.
-    let Some(finished) = run_jobs(&jobs, &entries, fingerprint) else {
+    let Some(Ran { finished, .. }) = run_jobs(&jobs, &entries, fingerprint, Wanted::Javascript) else {
         return compile_project_uncached(entry, optimize);
     };
     let compiled_at = started.elapsed();
-    if timing::enabled() {
-        // The longest chain of modules that each had to wait for the one
-        // before — for its interface, that is, which is all a module waits
-        // for: no number of threads gets a build under this.
-        let mut chain = vec![0u64; jobs.len()];
-        for (i, job) in jobs.iter().enumerate() {
-            let before = job.deps.iter().map(|&dep| chain[dep]).max().unwrap_or(0);
-            chain[i] = before + finished[i].front_nanos;
-        }
-        let ms = |ns: u64| ns as f64 / 1e6;
-        eprintln!(
-            "── alm build ── load {:.1} ms, modules {:.1} ms on {} threads \
-             (work {:.1} ms, longest chain {:.1} ms)",
-            ms(loaded_at.as_nanos() as u64),
-            ms((compiled_at - loaded_at).as_nanos() as u64),
-            job_threads(jobs.len()),
-            ms(finished.iter().map(|done| done.nanos).sum()),
-            ms(chain.iter().copied().max().unwrap_or(0)),
-        );
-        // That chain, last module first, with what each link cost.
-        let mut link = (0..jobs.len()).max_by_key(|&i| chain[i]);
-        let mut links: Vec<String> = Vec::new();
-        while let Some(i) = link {
-            if finished[i].front_nanos >= 1_000_000 {
-                // When it started, and how long until its interface was out.
-                links.push(format!(
-                    "{} @{:.0}+{:.1}",
-                    jobs[i].name,
-                    ms(finished[i].began_nanos),
-                    ms(finished[i].front_nanos)
-                ));
-            }
-            link = jobs[i].deps.iter().copied().max_by_key(|&dep| chain[dep]);
-        }
-        eprintln!("  chain: {}", links.join(" <- "));
-        eprintln!(
-            "  last module done at {:.1} ms",
-            ms(finished.iter().map(|done| done.began_nanos + done.nanos).max().unwrap_or(0))
-        );
-        let mut slowest: Vec<(u64, &str)> =
-            jobs.iter().zip(&finished).map(|(job, done)| (done.nanos, job.name.as_str())).collect();
-        slowest.sort_unstable_by(|a, b| b.cmp(a));
-        for (nanos, name) in slowest.iter().take(8) {
-            eprintln!("  {:>7.1} ms  {name}", ms(*nanos));
-        }
-    }
+    report_jobs(&jobs, &finished, loaded_at, compiled_at);
 
     // Put together in dependency order, whatever order the modules finished
     // in, so the bundle and the reports do not depend on scheduling.
@@ -1040,6 +995,61 @@ pub fn compile_project_cached(
     Ok((javascript, warnings))
 }
 
+/// `ALM_TIMING`: where the module phase of a build on threads went.
+fn report_jobs(
+    jobs: &[Job],
+    finished: &[Finished],
+    loaded_at: std::time::Duration,
+    compiled_at: std::time::Duration,
+) {
+    if timing::enabled() {
+        // The longest chain of modules that each had to wait for the one
+        // before — for its interface, that is, which is all a module waits
+        // for: no number of threads gets a build under this.
+        let mut chain = vec![0u64; jobs.len()];
+        for (i, job) in jobs.iter().enumerate() {
+            let before = job.deps.iter().map(|&dep| chain[dep]).max().unwrap_or(0);
+            chain[i] = before + finished[i].front_nanos;
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        eprintln!(
+            "── alm build ── load {:.1} ms, modules {:.1} ms on {} threads \
+             (work {:.1} ms, longest chain {:.1} ms)",
+            ms(loaded_at.as_nanos() as u64),
+            ms((compiled_at - loaded_at).as_nanos() as u64),
+            job_threads(jobs.len()),
+            ms(finished.iter().map(|done| done.nanos).sum()),
+            ms(chain.iter().copied().max().unwrap_or(0)),
+        );
+        // That chain, last module first, with what each link cost.
+        let mut link = (0..jobs.len()).max_by_key(|&i| chain[i]);
+        let mut links: Vec<String> = Vec::new();
+        while let Some(i) = link {
+            if finished[i].front_nanos >= 1_000_000 {
+                // When it started, and how long until its interface was out.
+                links.push(format!(
+                    "{} @{:.0}+{:.1}",
+                    jobs[i].name,
+                    ms(finished[i].began_nanos),
+                    ms(finished[i].front_nanos)
+                ));
+            }
+            link = jobs[i].deps.iter().copied().max_by_key(|&dep| chain[dep]);
+        }
+        eprintln!("  chain: {}", links.join(" <- "));
+        eprintln!(
+            "  last module done at {:.1} ms",
+            ms(finished.iter().map(|done| done.began_nanos + done.nanos).max().unwrap_or(0))
+        );
+        let mut slowest: Vec<(u64, &str)> =
+            jobs.iter().zip(finished).map(|(job, done)| (done.nanos, job.name.as_str())).collect();
+        slowest.sort_unstable_by(|a, b| b.cmp(a));
+        for (nanos, name) in slowest.iter().take(8) {
+            eprintln!("  {:>7.1} ms  {name}", ms(*nanos));
+        }
+    }
+}
+
 // ------------------------------------------------------------ parallel build
 //
 // A module needs only the interfaces of what it imports, so modules that do not
@@ -1055,6 +1065,63 @@ pub fn compile_project_cached(
 // count is ever touched by two threads: making `Name` atomic instead would have
 // every thread incrementing the same `"Basics"` and `"List"`, which is the
 // classic way to make eight cores run like two.
+
+/// What a build wants out of each module.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    /// Its JavaScript.
+    Javascript,
+    /// The module itself, checked, and the type of every expression in it:
+    /// what the back ends that specialize the whole program start from.
+    Checked,
+}
+
+/// A module as a `Wanted::Checked` build keeps it.
+struct Kept {
+    /// Which job it was.
+    index: usize,
+    module: can::Module,
+    types: HashMap<Name, can::Type>,
+    node_types: crate::data::fxhash::FxHashMap<Region, can::Type>,
+    path: PathBuf,
+    source: String,
+}
+
+/// Everything one build thread made and still holds when a `Wanted::Checked`
+/// build ends, moved to the thread that asked for the build.
+///
+/// A `Wanted::Javascript` build never needs this: what its threads produce is
+/// text. But the wasm and native back ends specialize the whole program on one
+/// thread, and they need every module's tree and types there to do it. Written
+/// out and read back in, the way an interface crosses, that would be the
+/// entire canonical AST as a format — so instead each thread hands over what
+/// it built, as it is.
+struct Handed {
+    kept: Vec<Kept>,
+    /// The rest of what the thread held, which shares its names and types
+    /// with `kept`: its copy of each interface, its tables.
+    #[allow(dead_code)]
+    rest: (Vec<Name>, HashMap<PathBuf, Name>, Vec<Option<crate::interface::Interface>>, typecheck::ClosedTypes),
+}
+
+// SAFETY: none of this is `Send`, because a `Name` is an `Rc<str>` and a type
+// is a tree of `Rc`s, and a reference count must only ever be touched by one
+// thread at a time. Handing a thread's work over whole keeps to that:
+//
+// - Every `Rc` reachable from a `Handed` was allocated by the thread that
+//   built it. Nothing with an `Rc` in it can reach a build thread from
+//   outside: a thread starts from `Job`s and `Front`s, which are plain data,
+//   and `Shared` could not hold them otherwise.
+// - Every other reference that thread has to those allocations is given up
+//   before the hand-over. Its tables are *in* the `Handed` (`rest`), its
+//   per-thread caches are emptied (`Worker::hand_over`), and after pushing
+//   the `Handed` the thread does nothing but return.
+//
+// So the counts move from one thread to another exactly once, and nothing is
+// left behind to race with. What would break this is a new place for a build
+// thread to keep an `Rc` that outlives `Worker` — a `thread_local!`, say —
+// without `Worker::hand_over` clearing it.
+unsafe impl Send for Handed {}
 
 /// One module's worth of work, as data a thread can be handed.
 struct Job {
@@ -1225,14 +1292,25 @@ pub(crate) fn job_threads(jobs: usize) -> usize {
     wanted.min(jobs).max(1)
 }
 
+/// What `run_jobs` comes back with.
+struct Ran {
+    /// What each job came to, in job order.
+    finished: Vec<Finished>,
+    /// Each module's encoded interface, in job order. Empty for one that failed.
+    interfaces: Vec<std::sync::Arc<Vec<u8>>>,
+    /// Under `Wanted::Checked`, what each thread built.
+    handed: Vec<Handed>,
+}
+
 /// Run every job, each once all of its dependencies have finished. Returns
-/// what each came to, in job order, or `None` if a thread found a cache entry
-/// it could not trust.
+/// what each came to, or `None` if a thread found a cache entry it could not
+/// trust.
 fn run_jobs(
     jobs: &std::sync::Arc<Vec<Job>>,
     entries: &Path,
     fingerprint: u64,
-) -> Option<Vec<Finished>> {
+    wanted: Wanted,
+) -> Option<Ran> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1245,6 +1323,8 @@ fn run_jobs(
         waiting: Vec<usize>,
         /// Jobs not yet finished.
         remaining: usize,
+        /// Threads that have handed over what they built (`Wanted::Checked`).
+        handed: usize,
     }
 
     /// What the threads share. Owned by all of them together rather than
@@ -1253,8 +1333,10 @@ fn run_jobs(
         jobs: Arc<Vec<Job>>,
         entries: PathBuf,
         fingerprint: u64,
+        wanted: Wanted,
         fronts: Vec<OnceLock<Front>>,
         finished: Mutex<Vec<Option<Finished>>>,
+        handed: Mutex<Vec<Handed>>,
         queue: Mutex<Queue>,
         wake: Condvar,
         stop: AtomicBool,
@@ -1276,7 +1358,20 @@ fn run_jobs(
     fn work(shared: &Shared) {
         let _guard = StopOnPanic(shared);
         let jobs: &[Job] = &shared.jobs;
-        let mut worker = Worker::new(jobs, &shared.entries, shared.fingerprint);
+        let mut worker = Worker::new(jobs, &shared.entries, shared.fingerprint, shared.wanted);
+        work_through(shared, &mut worker);
+        if shared.wanted == Wanted::Checked {
+            // The last thing this thread does with anything it built.
+            let handed = worker.hand_over();
+            shared.handed.lock().unwrap_or_else(|e| e.into_inner()).push(handed);
+            shared.queue.lock().unwrap_or_else(|e| e.into_inner()).handed += 1;
+            shared.wake.notify_all();
+        }
+    }
+
+    /// Take jobs until there are none left, or the build is called off.
+    fn work_through(shared: &Shared, worker: &mut Worker) {
+        let jobs: &[Job] = &shared.jobs;
         loop {
             let index = {
                 let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1337,8 +1432,10 @@ fn run_jobs(
         jobs: jobs.clone(),
         entries: entries.to_path_buf(),
         fingerprint,
+        wanted,
         fronts: jobs.iter().map(|_| OnceLock::new()).collect(),
         finished: Mutex::new(jobs.iter().map(|_| None).collect()),
+        handed: Mutex::new(Vec::new()),
         queue: Mutex::new(Queue {
             ready: jobs
                 .iter()
@@ -1348,6 +1445,7 @@ fn run_jobs(
                 .collect(),
             waiting: jobs.iter().map(|job| job.deps.len()).collect(),
             remaining: jobs.len(),
+            handed: 0,
         }),
         wake: Condvar::new(),
         stop: AtomicBool::new(false),
@@ -1373,8 +1471,13 @@ fn run_jobs(
         // megabytes of interfaces and type tables to free on its way out,
         // which nobody needs to stand and watch: the bundle is put together
         // while they do it.
+        //
+        // A build that wants the modules themselves does wait for each
+        // thread to hand over what it built, which is the last thing a
+        // thread does with any of it.
+        let owed = if wanted == Wanted::Checked { threads } else { 0 };
         let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        while queue.remaining > 0 && !shared.stop.load(Ordering::SeqCst) {
+        while (queue.remaining > 0 || queue.handed < owed) && !shared.stop.load(Ordering::SeqCst) {
             queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -1383,7 +1486,16 @@ fn run_jobs(
         return None;
     }
     let finished = std::mem::take(&mut *shared.finished.lock().unwrap_or_else(|e| e.into_inner()));
-    Some(finished.into_iter().map(|done| done.expect("every job ran")).collect())
+    let handed = std::mem::take(&mut *shared.handed.lock().unwrap_or_else(|e| e.into_inner()));
+    Some(Ran {
+        finished: finished.into_iter().map(|done| done.expect("every job ran")).collect(),
+        interfaces: shared
+            .fronts
+            .iter()
+            .map(|front| front.get().map(|front| front.interface.clone()).unwrap_or_default())
+            .collect(),
+        handed,
+    })
 }
 
 /// One thread's side of the build: its own names, and its own copy of every
@@ -1392,6 +1504,9 @@ struct Worker<'a> {
     jobs: &'a [Job],
     entries: &'a Path,
     fingerprint: u64,
+    wanted: Wanted,
+    /// Under `Wanted::Checked`, every module this thread checked.
+    kept: Vec<Kept>,
     names: Vec<Name>,
     unique_names: HashMap<PathBuf, Name>,
     decoded: Vec<Option<crate::interface::Interface>>,
@@ -1401,17 +1516,181 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(jobs: &'a [Job], entries: &'a Path, fingerprint: u64) -> Worker<'a> {
+    fn new(jobs: &'a [Job], entries: &'a Path, fingerprint: u64, wanted: Wanted) -> Worker<'a> {
         let names: Vec<Name> = jobs.iter().map(|job| Name::from(job.name.as_str())).collect();
         Worker {
             jobs,
             entries,
             fingerprint,
+            wanted,
+            kept: Vec::new(),
             unique_names: jobs.iter().zip(&names).map(|(job, name)| (job.path.clone(), name.clone())).collect(),
             names,
             decoded: jobs.iter().map(|_| None).collect(),
             closed: typecheck::ClosedTypes::default(),
         }
+    }
+
+    /// Give up everything this thread built, for another thread to own. See
+    /// `Handed` for why that is sound, and what has to stay true here: after
+    /// this, the thread holds no reference to anything in what it returns.
+    fn hand_over(self) -> Handed {
+        // The one place outside `self` where this thread keeps types.
+        crate::builtins::forget_signatures();
+        Handed {
+            kept: self.kept,
+            rest: (self.names, self.unique_names, self.decoded, self.closed),
+        }
+    }
+
+    /// `run`, for a build that wants the module rather than its JavaScript:
+    /// check it — or canonicalize it and take the checker's answers from the
+    /// cache — and keep it.
+    ///
+    /// The module is read, parsed and canonicalized whatever the cache says,
+    /// because the tree is what is wanted and the cache does not hold trees.
+    /// What a hit saves is the type checking.
+    fn check(
+        &mut self,
+        index: usize,
+        fronts: &[std::sync::OnceLock<Front>],
+        hand_over: &dyn Fn(Front),
+    ) -> Option<Finished> {
+        let jobs = self.jobs;
+        let job = &jobs[index];
+        let done = |dep: usize| fronts[dep].get().expect("a dependency's front comes first");
+        if job.deps.iter().any(|&dep| done(dep).failed) {
+            return Some(Finished::failed(Vec::new()));
+        }
+        let name = self.names[index].clone();
+        let mut deps: Vec<(Name, u64)> = job
+            .deps
+            .iter()
+            .map(|&dep| (self.names[dep].clone(), done(dep).interface_hash))
+            .collect();
+        deps.sort();
+
+        let known = LoadedModule {
+            path: job.path.clone(),
+            declared_name: Name::from(job.declared_name.as_str()),
+            imports: job
+                .imports
+                .iter()
+                .map(|(written, file)| (Name::from(written.as_str()), file.clone()))
+                .collect(),
+            matched_dir: job.matched_dir.clone(),
+            parsed: None,
+        };
+        let loaded = match parse_for_job(known, job.source.as_deref(), job.package_syntax) {
+            Ok(loaded) => loaded,
+            Err(error) => return Some(Finished::failed(vec![error.in_module(&name)])),
+        };
+        let source_hash = cache::hash_str(loaded.source());
+
+        let mut interfaces = Interfaces::with_capacity(job.closure.len());
+        for &dep in &job.closure {
+            match self.decoded[dep].take() {
+                Some(interface) => interfaces.insert(self.names[dep].clone(), interface),
+                None => interfaces.insert_encoded(self.names[dep].clone(), done(dep).interface.clone()),
+            }
+        }
+        let mut errors = Vec::new();
+        // The module, its interface if this thread built one, that interface
+        // encoded and hashed, and the checker's two tables.
+        let checked = 'checked: {
+            let Some((mut canonical, mut interface)) =
+                canonicalize_one(&loaded, &name, &self.unique_names, &interfaces, &mut errors)
+            else {
+                break 'checked None;
+            };
+            let hit = timing::cache(|| cache::load_check(self.entries, &job.path, self.fingerprint))
+                .filter(|hit| hit.source_hash == source_hash && hit.deps == deps);
+            // A hit means this module and everything it was checked against
+            // are unchanged, so type checking would reach the same answer —
+            // and so would the exhaustiveness check, which is skipped too.
+            if let Some(hit) = hit {
+                canonical.scalar_comparisons = hit.scalar_comparisons;
+                timing::simplify(|| optimize::simplify_module(&mut canonical));
+                break 'checked Some((
+                    canonical,
+                    None,
+                    hit.interface,
+                    hit.interface_hash,
+                    hit.types,
+                    hit.node_types,
+                ));
+            }
+            let Some((types, node_types)) = type_check_one(
+                &loaded,
+                &name,
+                &mut canonical,
+                &mut interface,
+                &interfaces,
+                true,
+                &mut self.closed,
+                &mut errors,
+            ) else {
+                break 'checked None;
+            };
+            let encoded = cache::encode_interface(&interface);
+            let interface_hash = cache::hash_bytes(&encoded);
+            Some((canonical, Some(interface), encoded, interface_hash, types, node_types))
+        };
+        if interfaces.is_broken() {
+            return None;
+        }
+        for &dep in &job.closure {
+            self.decoded[dep] = interfaces.take_decoded(&self.names[dep]);
+        }
+        let Some((canonical, interface, encoded, interface_hash, types, node_types)) = checked
+        else {
+            return Some(Finished::failed(errors));
+        };
+
+        hand_over(Front { failed: false, interface_hash, interface: std::sync::Arc::new(encoded) });
+        let reused = interface.is_none();
+        if let Some(interface) = interface {
+            let encoded = &fronts[index].get().expect("handed over just now").interface;
+            timing::cache(|| {
+                cache::store_check(
+                    self.entries,
+                    &job.path,
+                    self.fingerprint,
+                    &cache::CheckStored {
+                        source_hash,
+                        deps: &deps,
+                        interface_hash,
+                        interface: encoded,
+                        types: &types,
+                        node_types: &node_types,
+                        scalar_comparisons: &canonical.scalar_comparisons,
+                    },
+                )
+            });
+            self.decoded[index] = Some(interface);
+        }
+        let LoadedModule { path, parsed, .. } = loaded;
+        self.kept.push(Kept {
+            index,
+            module: canonical,
+            types,
+            node_types,
+            path,
+            source: parsed.map(|parsed| parsed.source).unwrap_or_default(),
+        });
+        Some(Finished {
+            front: None,
+            failed: false,
+            errors: Vec::new(),
+            javascript: String::new(),
+            exports: Vec::new(),
+            uses_debug: false,
+            warnings: Vec::new(),
+            reused,
+            nanos: 0,
+            front_nanos: 0,
+            began_nanos: 0,
+        })
     }
 
     /// Compile one module, or take it from the cache. `None` only for a cache
@@ -1422,6 +1701,9 @@ impl<'a> Worker<'a> {
         fronts: &[std::sync::OnceLock<Front>],
         hand_over: &dyn Fn(Front),
     ) -> Option<Finished> {
+        if self.wanted == Wanted::Checked {
+            return self.check(index, fronts, hand_over);
+        }
         let jobs = self.jobs;
         let job = &jobs[index];
         let done = |dep: usize| fronts[dep].get().expect("a dependency's front comes first");
@@ -1658,29 +1940,68 @@ fn check_one(
     closed: &mut typecheck::ClosedTypes,
     build_errors: &mut Vec<BuildError>,
 ) -> Option<(can::Module, crate::interface::Interface)> {
-    let rewritten = rewrite_module(source_module, unique_names);
     let (mut canonical, mut interface) =
-        match timing::canonicalize(|| canonicalize::canonicalize_module(&rewritten, interfaces)) {
-            Ok(pair) => pair,
-            Err(errors) => {
-                build_errors.extend(errors.into_iter().map(|e| {
-                    BuildError::new(
-                        source_module.path.clone(),
-                        source_module.source().to_string(),
-                        "NAMING PROBLEM",
-                        e.region,
-                        e.message,
-                    )
-                    .in_module(name)
-                }));
-                return None;
-            }
-        };
-
+        canonicalize_one(source_module, name, unique_names, interfaces, build_errors)?;
     // Without the per-expression type table: this is a JavaScript build, and
     // all that backend asks of the checker is `scalar_comparisons`.
+    type_check_one(
+        source_module,
+        name,
+        &mut canonical,
+        &mut interface,
+        interfaces,
+        false,
+        closed,
+        build_errors,
+    )?;
+    Some((canonical, interface))
+}
+
+/// The first half of `check_one`: the module canonicalized, and its interface
+/// as far as its declarations give it — the types of its values come from
+/// type checking.
+fn canonicalize_one(
+    source_module: &LoadedModule,
+    name: &Name,
+    unique_names: &HashMap<PathBuf, Name>,
+    interfaces: &Interfaces,
+    build_errors: &mut Vec<BuildError>,
+) -> Option<(can::Module, crate::interface::Interface)> {
+    let rewritten = rewrite_module(source_module, unique_names);
+    match timing::canonicalize(|| canonicalize::canonicalize_module(&rewritten, interfaces)) {
+        Ok(pair) => Some(pair),
+        Err(errors) => {
+            build_errors.extend(errors.into_iter().map(|e| {
+                BuildError::new(
+                    source_module.path.clone(),
+                    source_module.source().to_string(),
+                    "NAMING PROBLEM",
+                    e.region,
+                    e.message,
+                )
+                .in_module(name)
+            }));
+            None
+        }
+    }
+}
+
+/// The second half of `check_one`: type check and exhaustiveness check a
+/// canonical module, simplify it, and fill its interface in. Returns the type
+/// of every top-level definition and — if asked for — of every expression.
+#[allow(clippy::too_many_arguments)]
+fn type_check_one(
+    source_module: &LoadedModule,
+    name: &Name,
+    canonical: &mut can::Module,
+    interface: &mut crate::interface::Interface,
+    interfaces: &Interfaces,
+    want_node_types: bool,
+    closed: &mut typecheck::ClosedTypes,
+    build_errors: &mut Vec<BuildError>,
+) -> Option<(HashMap<Name, can::Type>, crate::data::fxhash::FxHashMap<Region, can::Type>)> {
     let checked = match timing::typecheck(|| {
-        typecheck::check_module_in(&canonical, interfaces, false, closed)
+        typecheck::check_module_in(canonical, interfaces, want_node_types, closed)
     }) {
         Ok(checked) => checked,
         Err(errors) => {
@@ -1708,7 +2029,7 @@ fn check_one(
         }
     };
 
-    if let Err(errors) = timing::nitpick(|| nitpick::check(&canonical, interfaces)) {
+    if let Err(errors) = timing::nitpick(|| nitpick::check(canonical, interfaces)) {
         build_errors.extend(errors.into_iter().map(|e| {
             BuildError::new(
                 source_module.path.clone(),
@@ -1723,7 +2044,7 @@ fn check_one(
     }
 
     canonical.scalar_comparisons = checked.scalar_comparisons;
-    timing::simplify(|| optimize::simplify_module(&mut canonical));
+    timing::simplify(|| optimize::simplify_module(canonical));
 
     for value in interface.value_names.clone() {
         if let Some(tipe) = checked.types.get(&value) {
@@ -1733,7 +2054,7 @@ fn check_one(
     for def in interface.binops.values_mut() {
         def.tipe = checked.types.get(&def.function).cloned();
     }
-    Some((canonical, interface))
+    Some((checked.types, checked.node_types))
 }
 
 /// Run the whole front end — load, parse, canonicalize, type check, and
@@ -1759,27 +2080,124 @@ pub fn check_project_with(
 /// This is what makes the wasm-gc and native builds incremental. They cannot
 /// reuse a module wholesale the way a JavaScript build does — monomorphization
 /// is whole-program and reads every module's canonical AST — but type checking
-/// is ~76% of a cold build and it is per module, so it is the half worth
-/// keeping. The AST is rebuilt from source every time: parsing and
-/// canonicalizing the whole project is ~74 ms against type checking's ~711 ms,
-/// and not serializing it avoids the entire canonical AST as a format to
+/// is most of the front end and it is per module, so it is the half worth
+/// keeping. The AST is rebuilt from source every time, which costs a fraction
+/// of what checking does and avoids the entire canonical AST as a format to
 /// maintain.
 ///
-/// `use_cache` is off for the reference path the differential tests compare
-/// against, so "full build" means one.
+/// With the cache on, the modules are also checked on several threads
+/// (`check_project_on_threads`). `use_cache` is off for the reference path the
+/// differential tests compare against, so "full build" means one: every
+/// module, in order, on the calling thread.
 pub fn check_project_cached(
     entry: &Path,
     want_node_types: bool,
     use_cache: bool,
 ) -> Result<CheckedProject, Vec<BuildError>> {
-    let scopes = resolve_scopes(entry);
     // Only the code-generating paths ask for node types, and they are most of
     // what is being cached, so a build that does not want them (`--docs`) takes
     // the plain path.
-    let use_cache = use_cache && want_node_types;
-    let cache_dir = cache::entries_dir(&cache::dir_for(&project_root(entry)), "check");
+    if use_cache && want_node_types {
+        // `None` is a cache entry that would not decode, or a build thread
+        // that did not come back: check the project the plain way instead.
+        if let Some(checked) = check_project_on_threads(entry) {
+            return checked;
+        }
+    }
+    check_project_alone(entry, want_node_types)
+}
+
+/// The front end for the back ends that specialize the whole program, on as
+/// many threads as the import graph allows and reusing the checker's answers
+/// for modules that have not changed.
+///
+/// The same scheme as a JavaScript build (`compile_project_cached`): a module
+/// is a job, it waits only for the interfaces of what it imports, and those
+/// cross between threads as bytes. What differs is what a job is for. A
+/// JavaScript build wants text out of each module; this wants the module —
+/// tree and types — and gets it by having each thread hand over everything it
+/// built once the build is done (`Handed`).
+///
+/// `None` if the build could not be trusted to have gone right: a cache entry
+/// that would not decode, a thread that did not come back.
+fn check_project_on_threads(entry: &Path) -> Option<Result<CheckedProject, Vec<BuildError>>> {
+    let scopes = resolve_scopes(entry);
+    let root = project_root(entry);
+    let dir = cache::dir_for(&root);
+    let entries = cache::entries_dir(&dir, "check");
     let fingerprint = cache::fingerprint(&[("target", "check")]);
-    let mut interface_hashes: HashMap<Name, u64> = HashMap::new();
+    let started = std::time::Instant::now();
+    let graph = timing::cache(|| cache::load_graph(&dir, graph_fingerprint(&root)));
+    let threads = job_threads(usize::MAX);
+    if graph.is_none() && threads > 1 {
+        read_ahead(entry, &scopes, threads);
+    }
+    let Loaded { modules, order, unique_names, entry_key } =
+        match load_and_order_with(entry, &scopes, graph.as_ref()) {
+            Ok(loaded) => loaded,
+            Err(errors) => return Some(Err(errors)),
+        };
+    scopes.ahead.borrow_mut().clear();
+    let loaded_at = started.elapsed();
+
+    let jobs = std::sync::Arc::new(plan_jobs(&modules, &order, &unique_names, scopes.is_package));
+    let Ran { finished, interfaces: encoded, handed } =
+        run_jobs(&jobs, &entries, fingerprint, Wanted::Checked)?;
+    report_jobs(&jobs, &finished, loaded_at, started.elapsed());
+
+    let mut build_errors: Vec<BuildError> = Vec::new();
+    let mut failed = false;
+    for done in finished {
+        failed |= done.failed;
+        build_errors.extend(done.errors);
+    }
+    if failed || !build_errors.is_empty() {
+        discard(handed);
+        return Some(Err(build_errors));
+    }
+    timing::cache(|| record_graph(&root, &modules, &order, graph.as_ref()));
+
+    // In dependency order, whichever thread each module was checked on.
+    let mut handed = handed;
+    let mut kept: Vec<Option<Kept>> = jobs.iter().map(|_| None).collect();
+    for thread in &mut handed {
+        for module in thread.kept.drain(..) {
+            let index = module.index;
+            kept[index] = Some(module);
+        }
+    }
+    // The threads' own tables have done their work.
+    discard(handed);
+
+    let mut checked = CheckedProject {
+        modules: Vec::with_capacity(jobs.len()),
+        interfaces: Interfaces::with_capacity(jobs.len()),
+        node_types: HashMap::with_capacity(jobs.len()),
+        types: HashMap::with_capacity(jobs.len()),
+        sources: HashMap::with_capacity(jobs.len()),
+        entry: unique_names[&entry_key].clone(),
+    };
+    for (module, interface) in kept.into_iter().zip(encoded) {
+        let Kept { module, types, node_types, path, source, .. } = module?;
+        let name = module.name.clone();
+        // Encoded still: whoever looks one up decodes it then.
+        checked.interfaces.insert_encoded(name.clone(), interface);
+        checked.node_types.insert(name.clone(), node_types);
+        checked.types.insert(name.clone(), types);
+        checked.sources.insert(name, (path, source));
+        checked.modules.push(module);
+    }
+    Some(Ok(checked))
+}
+
+/// The front end on the calling thread, one module after another, with no
+/// cache: the path `check_project_on_threads` is measured against, and what a
+/// build falls back to.
+fn check_project_alone(
+    entry: &Path,
+    want_node_types: bool,
+) -> Result<CheckedProject, Vec<BuildError>> {
+    let scopes = resolve_scopes(entry);
     let Loaded { modules, order, unique_names, entry_key } = load_and_order(entry, &scopes)?;
 
     // Compile each module against the interfaces of its dependencies.
@@ -1832,47 +2250,6 @@ pub fn check_project_cached(
                 continue;
             }
         };
-
-        // What this module was, or would be, checked against. Sorted, so the
-        // comparison does not depend on the order imports are listed in.
-        let mut deps: Vec<(Name, u64)> = source_module
-            .imports
-            .iter()
-            .filter_map(|(_, dep)| {
-                let dep_name = unique_names.get(dep)?;
-                Some((dep_name.clone(), *interface_hashes.get(dep_name)?))
-            })
-            .collect();
-        deps.sort();
-        deps.dedup();
-        let source_hash = cache::hash_str(source_module.source());
-
-        let cached = use_cache
-            .then(|| timing::cache(|| cache::load_check(&cache_dir, path, fingerprint)))
-            .flatten()
-            .filter(|hit| hit.source_hash == source_hash && hit.deps == deps);
-
-        // A hit means this module and everything it was checked against are
-        // unchanged, so type checking would reach the same answer — and so
-        // would the exhaustiveness check, which is why that is skipped too.
-        if let Some(hit) = cached {
-            canonical.scalar_comparisons = hit.scalar_comparisons;
-            timing::simplify(|| optimize::simplify_module(&mut canonical));
-            for value in interface.value_names.clone() {
-                if let Some(tipe) = hit.types.get(&value) {
-                    interface.values.insert(value, tipe.clone());
-                }
-            }
-            for def in interface.binops.values_mut() {
-                def.tipe = hit.types.get(&def.function).cloned();
-            }
-            interface_hashes.insert(name.clone(), hit.interface_hash);
-            interfaces.insert(name.clone(), interface);
-            all_node_types.insert(name.clone(), hit.node_types);
-            all_types.insert(name.clone(), hit.types);
-            canonical_modules.push(canonical);
-            continue;
-        }
 
         let type_checked = timing::typecheck(|| {
             typecheck::check_module_in(&canonical, &interfaces, want_node_types, &mut closed)
@@ -1941,25 +2318,6 @@ pub fn check_project_cached(
         for def in interface.binops.values_mut() {
             def.tipe = types.get(&def.function).cloned();
         }
-        if use_cache {
-            let hash = cache::interface_hash(&interface);
-            interface_hashes.insert(name.clone(), hash);
-            timing::cache(|| {
-                cache::store_check(
-                    &cache_dir,
-                    path,
-                    fingerprint,
-                    &cache::CheckStored {
-                        source_hash,
-                        deps: &deps,
-                        interface_hash: hash,
-                        types: &types,
-                        node_types: &all_node_types[&name],
-                        scalar_comparisons: &canonical.scalar_comparisons,
-                    },
-                )
-            });
-        }
         interfaces.insert(name.clone(), interface);
         all_types.insert(name.clone(), types);
         canonical_modules.push(canonical);
@@ -1967,14 +2325,6 @@ pub fn check_project_cached(
 
     if !build_errors.is_empty() {
         return Err(build_errors);
-    }
-    // The back ends that build from this need the graph to tell whether
-    // anything moved since last time. Every module here was read and parsed,
-    // so the stamps are current.
-    if use_cache {
-        timing::cache(|| {
-            record_graph(&project_root(entry), &modules, &order, None)
-        });
     }
 
     Ok(CheckedProject {
