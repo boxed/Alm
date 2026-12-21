@@ -233,6 +233,15 @@ fn build_ctxs<'a>(modules: &'a [ModuleInfo<'a>]) -> FxHashMap<Name, ModuleCtx<'a
 /// expected — invalid IR). `mangle` and `layout_of` already Int-default these
 /// names, so defaulting the instance keeps symbol, layout, and body consistent.
 pub fn default_numbers(tipe: &can::Type) -> can::Type {
+    // No variable at all, so no `number`: the usual case, and known without
+    // looking through the type again.
+    let closed = TYPE_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        ids.active && ids.is_ground(tipe)
+    });
+    if closed {
+        return tipe.clone();
+    }
     defaulted(tipe).unwrap_or_else(|| tipe.clone())
 }
 
@@ -720,11 +729,14 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
     // probed once per discovered reference, which put SipHash at 14% of a real
     // application's build. Membership only — never iterated, so the hasher
     // cannot reach the output (see `data::fxhash`).
-    let mut seen: FxHashSet<String> = FxHashSet::default();
+    //
+    // Shared with the specializer, which asks at each reference whether the
+    // instance it names is new: only a new one is put on `sink`.
+    let seen: std::cell::RefCell<FxHashSet<Name>> = Default::default();
     let mut worklist: Vec<Instance> = Vec::new();
     let mut error: Option<String> = None;
-    let mut seed = |inst: Instance, seen: &mut FxHashSet<String>, worklist: &mut Vec<Instance>| {
-        if seen.insert(mangle(&inst.module, &inst.name, &inst.tipe).to_string()) {
+    let seed = |inst: Instance, worklist: &mut Vec<Instance>| {
+        if seen.borrow_mut().insert(mangle(&inst.module, &inst.name, &inst.tipe)) {
             worklist.push(inst);
         }
     };
@@ -732,7 +744,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
         let analyzed = analyze_project(modules, entry);
         error = analyzed.error.clone();
         for inst in analyzed.instances {
-            seed(inst, &mut seen, &mut worklist);
+            seed(inst, &mut worklist);
         }
     } else if let Some(main_ty) = ctxs.get(entry).and_then(|c| c.types.get(&Name::from("main"))) {
         seed(
@@ -741,7 +753,6 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
                 name: Name::from("main"),
                 tipe: default_numbers(main_ty),
             },
-            &mut seen,
             &mut worklist,
         );
     }
@@ -767,7 +778,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
             let tipe = default_numbers(&subst_free_vars(pinned, &app_msg));
             let inst = Instance { module: home.clone(), name: Name::from(name), tipe: tipe.clone() };
             let mangled = mangle(&inst.module, &inst.name, &inst.tipe);
-            if seen.insert(mangled.to_string()) {
+            if seen.borrow_mut().insert(mangled.clone()) {
                 worklist.push(inst);
             }
             Some(mangled)
@@ -795,14 +806,24 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
         // Watchdog: specialization discovers further instances (via `sink`), so
         // a polymorphic recursion can still surface here even when the analysis
         // seed was shallow. See `POLY_REC_DEPTH_LIMIT`.
-        if type_depth(&instance.tipe) > POLY_REC_DEPTH_LIMIT {
+        //
+        // Both this and the next are properties of the type, known since it
+        // was first given an id; only a type with a free variable in it, which
+        // has none, is walked.
+        let measured = TYPE_IDS.with(|ids| ids.borrow_mut().measure(&instance.tipe));
+        let depth = measured.map_or_else(|| type_depth(&instance.tipe), |(depth, _)| depth);
+        if depth > POLY_REC_DEPTH_LIMIT {
             error = Some(poly_rec_error(&instance.module, &instance.name));
             break;
         }
         // Node-count watchdog (bloated-alias types, see `spec_type_node_limit`):
         // caught here before `spec.expr` clones the type across every body node.
         let node_limit = spec_type_node_limit();
-        if type_exceeds_nodes(&instance.tipe, node_limit) {
+        let too_large = match measured {
+            Some((_, size)) => size > node_limit as u64,
+            None => type_exceeds_nodes(&instance.tipe, node_limit),
+        };
+        if too_large {
             error = Some(type_too_large_error(&instance.module, &instance.name, node_limit));
             break;
         }
@@ -865,6 +886,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
             ctx: mctx,
             project: &ctxs,
             sink: &sink,
+            seen: &seen,
         };
         let mut body = spec.expr(&def.body, &subst);
         // Eta-normalize: when the declared parameters cover fewer arrows than
@@ -907,12 +929,8 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
             body: Reducer::default().opt(body),
             region: def.name.region,
         });
-        // Enqueue every instance this body's references demanded.
-        for inst in sink.borrow_mut().drain(..) {
-            if seen.insert(mangle(&inst.module, &inst.name, &inst.tipe).to_string()) {
-                worklist.push(inst);
-            }
-        }
+        // Enqueue every new instance this body's references demanded.
+        worklist.append(&mut sink.borrow_mut());
     }
 
     // `ALM_MONO_DUMP=<file>` writes the sorted mangled names of every emitted
@@ -1322,10 +1340,26 @@ struct Specializer<'a> {
     /// plain AST walk under the top-level substitution would leave their types
     /// polymorphic and miss the concrete instantiation.
     sink: &'a std::cell::RefCell<Vec<Instance>>,
+    /// The name of every instance demanded so far.
+    seen: &'a std::cell::RefCell<FxHashSet<Name>>,
 }
 
 impl Specializer<'_> {
     /// The concrete type of a node under a substitution.
+    /// The name of the specialization of `module.name` at `tipe`, which is
+    /// queued to be compiled if this is the first mention of it.
+    fn demand(&self, module: &Name, name: &Name, tipe: &can::Type) -> Name {
+        let mangled = mangle(module, name, tipe);
+        if self.seen.borrow_mut().insert(mangled.clone()) {
+            self.sink.borrow_mut().push(Instance {
+                module: module.clone(),
+                name: name.clone(),
+                tipe: tipe.clone(),
+            });
+        }
+        mangled
+    }
+
     fn node_ty(&self, expr: &can::Expr, subst: &FxHashMap<Name, can::Type>) -> can::Type {
         let captured = match self.ctx.node_types.get(&expr.region) {
             Some(t) => t.clone(),
@@ -1389,12 +1423,7 @@ impl Specializer<'_> {
                     // this node's concrete type. Effect-module `command`/
                     // `subscription` have no source def; they're synthesized as
                     // leaf-builders when the instance is processed.
-                    self.sink.borrow_mut().push(Instance {
-                        module: self.module.clone(),
-                        name: name.clone(),
-                        tipe: tipe.clone(),
-                    });
-                    TypedKind::Global(mangle(self.module, name, &tipe))
+                    TypedKind::Global(self.demand(self.module, name, &tipe))
                 } else {
                     TypedKind::Local(name.clone())
                 }
@@ -1425,12 +1454,7 @@ impl Specializer<'_> {
                 // A value from another project module resolves to its
                 // specialization; a built-in stays a kernel reference.
                 else if self.project.contains_key(module) {
-                    self.sink.borrow_mut().push(Instance {
-                        module: module.clone(),
-                        name: name.clone(),
-                        tipe: tipe.clone(),
-                    });
-                    TypedKind::Global(mangle(module, name, &tipe))
+                    TypedKind::Global(self.demand(module, name, &tipe))
                 } else {
                     TypedKind::Foreign(module.clone(), name.clone())
                 }
@@ -1468,12 +1492,7 @@ impl Specializer<'_> {
                         )),
                     );
                     let callee_kind = if self.project.contains_key(home) {
-                        self.sink.borrow_mut().push(Instance {
-                            module: home.clone(),
-                            name: func.clone(),
-                            tipe: func_ty.clone(),
-                        });
-                        TypedKind::Global(mangle(home, func, &func_ty))
+                        TypedKind::Global(self.demand(home, func, &func_ty))
                     } else {
                         TypedKind::Foreign(home.clone(), func.clone())
                     };
@@ -2395,7 +2414,7 @@ fn write_type_name(tipe: &can::Type, out: &mut String) {
         let mut ids = ids.borrow_mut();
         match ids.id_of(tipe) {
             Some(id) => {
-                ids.write(id, out);
+                ids.table.write(id, out);
                 true
             }
             None => false,
@@ -2434,17 +2453,20 @@ impl Drop for FreshTypeIds {
 /// a record's fields are in name order and its extension is not looked at.
 #[derive(Default)]
 struct TypeIds {
-    index: FxHashMap<TypeNode, u32>,
-    /// What each id is written as: the type spelled out as `write_mangled`
-    /// has it when that is short — most names stay readable in a dump, and a
-    /// short spelling is no slower than a number — and `#id` (`None`) when
-    /// not.
-    texts: Vec<Option<Box<str>>>,
+    table: TypeTable,
+    /// The ids of a node's parts, while the node is being looked up.
+    stack: Vec<u32>,
+    /// `Basics.Int`, which is what a `number` variable counts as.
+    int: Option<u32>,
     /// What a type node came to, by its address. Only for nodes inside an
     /// allocation that `pins` keeps alive: an address means nothing once
     /// its allocation has been freed and handed out again.
     seen: FxHashMap<usize, Option<u32>>,
-    /// The same for a whole record, by the address of its field list.
+    /// The same for an applied type, by the address of its argument list —
+    /// together with the type's name, since nothing says two types cannot
+    /// share one list.
+    apps: FxHashMap<usize, (Name, Name, Option<u32>)>,
+    /// And for a whole record, by the address of its field list.
     rows: FxHashMap<usize, Option<u32>>,
     pinned: FxHashSet<usize>,
     pins: Vec<TypePin>,
@@ -2456,7 +2478,28 @@ struct TypeIds {
     active: bool,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+/// The types themselves, each once, numbered in the order they were met.
+#[derive(Default)]
+struct TypeTable {
+    /// The latest id whose node hashes to this (`NodeRef::hash`); `next`
+    /// leads from an id to the one before it with the same hash. A table
+    /// keyed by the node would want an owned node to ask with, and asking is
+    /// nearly all that ever happens: a type is met thousands of times and is
+    /// new once.
+    index: FxHashMap<u64, u32>,
+    next: Vec<Option<u32>>,
+    nodes: Vec<TypeNode>,
+    /// What each id is written as: the type spelled out as `write_mangled`
+    /// has it when that is short — most names stay readable in a dump, and a
+    /// short spelling is no slower than a number — and `#id` (`None`) when
+    /// not.
+    texts: Vec<Option<Box<str>>>,
+    /// `type_depth` of each, and how many nodes it has written out in full
+    /// (`type_exceeds_nodes`): both asked of every specialization.
+    depth: Vec<u32>,
+    size: Vec<u64>,
+}
+
 enum TypeNode {
     App(Name, Name, Box<[u32]>),
     Fn(u32, u32),
@@ -2468,6 +2511,191 @@ enum TypeNode {
     Class(&'static str),
 }
 
+/// A `TypeNode` to look up, borrowed from wherever its parts are.
+#[derive(Clone, Copy)]
+enum NodeRef<'a> {
+    App(&'a Name, &'a Name, &'a [u32]),
+    Fn(u32, u32),
+    Tup(u32, u32, Option<u32>),
+    Rec(&'a [(Name, u32)]),
+    Unit,
+    Class(&'static str),
+}
+
+impl NodeRef<'_> {
+    fn hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::data::fxhash::FxHasher::default();
+        match self {
+            NodeRef::App(home, name, args) => {
+                0u8.hash(&mut h);
+                home.as_str().hash(&mut h);
+                name.as_str().hash(&mut h);
+                args.hash(&mut h);
+            }
+            NodeRef::Fn(a, b) => {
+                1u8.hash(&mut h);
+                a.hash(&mut h);
+                b.hash(&mut h);
+            }
+            NodeRef::Tup(a, b, c) => {
+                2u8.hash(&mut h);
+                a.hash(&mut h);
+                b.hash(&mut h);
+                c.hash(&mut h);
+            }
+            NodeRef::Rec(fields) => {
+                3u8.hash(&mut h);
+                for (name, id) in fields.iter() {
+                    name.as_str().hash(&mut h);
+                    id.hash(&mut h);
+                }
+            }
+            NodeRef::Unit => 4u8.hash(&mut h),
+            NodeRef::Class(class) => {
+                5u8.hash(&mut h);
+                class.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    fn is(&self, node: &TypeNode) -> bool {
+        match (self, node) {
+            (NodeRef::App(home, name, args), TypeNode::App(home2, name2, args2)) => {
+                **args == **args2 && *name == name2 && *home == home2
+            }
+            (NodeRef::Fn(a, b), TypeNode::Fn(a2, b2)) => a == a2 && b == b2,
+            (NodeRef::Tup(a, b, c), TypeNode::Tup(a2, b2, c2)) => a == a2 && b == b2 && c == c2,
+            (NodeRef::Rec(fields), TypeNode::Rec(fields2)) => **fields == **fields2,
+            (NodeRef::Unit, TypeNode::Unit) => true,
+            (NodeRef::Class(class), TypeNode::Class(class2)) => class == class2,
+            _ => false,
+        }
+    }
+
+    fn owned(&self) -> TypeNode {
+        match *self {
+            NodeRef::App(home, name, args) => TypeNode::App(home.clone(), name.clone(), args.into()),
+            NodeRef::Fn(a, b) => TypeNode::Fn(a, b),
+            NodeRef::Tup(a, b, c) => TypeNode::Tup(a, b, c),
+            NodeRef::Rec(fields) => TypeNode::Rec(fields.into()),
+            NodeRef::Unit => TypeNode::Unit,
+            NodeRef::Class(class) => TypeNode::Class(class),
+        }
+    }
+
+    fn each_part(&self, mut each: impl FnMut(u32)) {
+        match *self {
+            NodeRef::App(_, _, args) => args.iter().for_each(|&id| each(id)),
+            NodeRef::Fn(a, b) => {
+                each(a);
+                each(b);
+            }
+            NodeRef::Tup(a, b, c) => {
+                each(a);
+                each(b);
+                if let Some(c) = c {
+                    each(c);
+                }
+            }
+            NodeRef::Rec(fields) => fields.iter().for_each(|&(_, id)| each(id)),
+            NodeRef::Unit | NodeRef::Class(_) => {}
+        }
+    }
+}
+
+impl TypeTable {
+    /// A spelling longer than this is replaced by a number.
+    const SHORT: usize = 80;
+
+    fn intern(&mut self, node: NodeRef) -> u32 {
+        let hash = node.hash();
+        let latest = self.index.get(&hash).copied();
+        let mut at = latest;
+        while let Some(id) = at {
+            if node.is(&self.nodes[id as usize]) {
+                return id;
+            }
+            at = self.next[id as usize];
+        }
+        let id = self.nodes.len() as u32;
+        let (mut depth, mut size) = (0u32, 1u64);
+        node.each_part(|part| {
+            depth = depth.max(self.depth[part as usize]);
+            size = size.saturating_add(self.size[part as usize]);
+        });
+        self.depth.push(depth + 1);
+        self.size.push(size);
+        let text = self.spelling(&node);
+        self.texts.push(text);
+        self.nodes.push(node.owned());
+        self.next.push(latest);
+        self.index.insert(hash, id);
+        id
+    }
+
+    /// `node` as `write_mangled` spells it, if that is short.
+    fn spelling(&self, node: &NodeRef) -> Option<Box<str>> {
+        let mut out = String::new();
+        let texts = &self.texts;
+        let child = |id: &u32, out: &mut String| -> Option<()> {
+            out.push_str(texts[*id as usize].as_deref()?);
+            (out.len() <= Self::SHORT).then_some(())
+        };
+        match node {
+            NodeRef::App(home, name, args) => {
+                let _ = write!(out, "{home}${name}${}", args.len());
+                for arg in args.iter() {
+                    out.push('$');
+                    child(arg, &mut out)?;
+                }
+            }
+            NodeRef::Fn(a, b) => {
+                out.push_str("Fn$");
+                child(a, &mut out)?;
+                out.push('$');
+                child(b, &mut out)?;
+            }
+            NodeRef::Tup(a, b, c) => {
+                let _ = write!(out, "Tup{}$", if c.is_some() { 3 } else { 2 });
+                child(a, &mut out)?;
+                out.push('$');
+                child(b, &mut out)?;
+                if let Some(c) = c {
+                    out.push('$');
+                    child(c, &mut out)?;
+                }
+            }
+            NodeRef::Rec(fields) => {
+                let _ = write!(out, "Rec{}$", fields.len());
+                for (i, (name, id)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push('$');
+                    }
+                    let _ = write!(out, "{name}$");
+                    child(id, &mut out)?;
+                }
+            }
+            NodeRef::Unit => out.push_str("Unit"),
+            NodeRef::Class(class) => {
+                out.push('v');
+                out.push_str(class);
+            }
+        }
+        (out.len() <= Self::SHORT).then(|| out.into_boxed_str())
+    }
+
+    fn write(&self, id: u32, out: &mut String) {
+        match &self.texts[id as usize] {
+            Some(text) => out.push_str(text),
+            None => {
+                let _ = write!(out, "#{id}");
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 enum TypePin {
     One(Rc<can::Type>),
@@ -2476,35 +2704,80 @@ enum TypePin {
 }
 
 impl TypeIds {
-    /// A spelling longer than this is replaced by a number.
-    const SHORT: usize = 80;
-
     /// The id of `tipe`, or `None` if it has a free variable in it. `tipe`
     /// itself may live anywhere; everything below it is behind an `Rc`.
     fn id_of(&mut self, tipe: &can::Type) -> Option<u32> {
         use can::Type::*;
         let node = match tipe {
             Var(n) => match CONSTRAINT_PREFIXES.iter().find(|c| n.as_str().starts_with(**c)) {
-                Some(&"number") => TypeNode::App(Name::from("Basics"), Name::from("Int"), Box::new([])),
-                Some(class) => TypeNode::Class(class),
+                Some(&"number") => {
+                    if self.int.is_none() {
+                        let (home, name) = (Name::from("Basics"), Name::from("Int"));
+                        self.int = Some(self.table.intern(NodeRef::App(&home, &name, &[])));
+                    }
+                    return self.int;
+                }
+                Some(class) => NodeRef::Class(class),
                 None => return None,
             },
-            Unit => TypeNode::Unit,
+            Unit => NodeRef::Unit,
             Lambda(a, b) => {
-                let (a, b) = (self.id_of_shared(a), self.id_of_shared(b));
-                TypeNode::Fn(a?, b?)
+                let a = self.id_of_shared(a)?;
+                NodeRef::Fn(a, self.id_of_shared(b)?)
             }
-            Type(home, name, args) if args.is_empty() => {
-                TypeNode::App(home.clone(), name.clone(), Box::new([]))
+            Type(home, name, args) if args.is_empty() => NodeRef::App(home, name, &[]),
+            Type(home, name, args) if Rc::strong_count(args) == 1 => {
+                // Nobody else has this list: it was put together a moment
+                // ago, for this type, and most likely goes with it. Keeping
+                // it alive to remember it by would cost more than looking
+                // through it again if it does come back.
+                let base = self.stack.len();
+                let mut closed = true;
+                for arg in args.iter() {
+                    match self.id_of(arg) {
+                        Some(id) => self.stack.push(id),
+                        None => {
+                            closed = false;
+                            break;
+                        }
+                    }
+                }
+                let id = if closed {
+                    Some(self.table.intern(NodeRef::App(home, name, &self.stack[base..])))
+                } else {
+                    None
+                };
+                self.stack.truncate(base);
+                return id;
             }
             Type(home, name, args) => {
-                self.pin(Rc::as_ptr(args) as usize, || TypePin::Args(args.clone()));
-                let mut ids = Vec::with_capacity(args.len());
+                let list = Rc::as_ptr(args) as usize;
+                let met = match self.apps.get(&list) {
+                    Some((home2, name2, id)) if name2 == name && home2 == home => return *id,
+                    known => known.is_some(),
+                };
+                self.pin(list, || TypePin::Args(args.clone()));
+                let base = self.stack.len();
+                let mut closed = true;
                 for arg in args.iter() {
-                    ids.push(self.id_of_pinned(arg));
+                    match self.id_of_pinned(arg) {
+                        Some(id) => self.stack.push(id),
+                        None => {
+                            closed = false;
+                            break;
+                        }
+                    }
                 }
-                let ids: Option<Vec<u32>> = ids.into_iter().collect();
-                TypeNode::App(home.clone(), name.clone(), ids?.into_boxed_slice())
+                let id = if closed {
+                    Some(self.table.intern(NodeRef::App(home, name, &self.stack[base..])))
+                } else {
+                    None
+                };
+                self.stack.truncate(base);
+                if !met {
+                    self.apps.insert(list, (home.clone(), name.clone(), id));
+                }
+                return id;
             }
             Record(fields, _) => {
                 let row = Rc::as_ptr(fields) as usize;
@@ -2512,34 +2785,50 @@ impl TypeIds {
                     return *known;
                 }
                 self.pin(row, || TypePin::Fields(fields.clone()));
-                let mut ids = Vec::with_capacity(fields.len());
-                for (_, field) in fields.iter() {
-                    ids.push(self.id_of_pinned(field));
+                let mut sorted: Vec<(Name, u32)> = Vec::with_capacity(fields.len());
+                let mut closed = true;
+                for (name, field) in fields.iter() {
+                    match self.id_of_pinned(field) {
+                        Some(id) => sorted.push((name.clone(), id)),
+                        None => {
+                            closed = false;
+                            break;
+                        }
+                    }
                 }
-                let ids: Option<Vec<u32>> = ids.into_iter().collect();
-                let id = ids.map(|ids| {
-                    let mut sorted: Vec<(Name, u32)> =
-                        fields.iter().map(|(name, _)| name.clone()).zip(ids).collect();
+                let id = closed.then(|| {
                     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                    self.intern(TypeNode::Rec(sorted.into_boxed_slice()))
+                    self.table.intern(NodeRef::Rec(&sorted))
                 });
                 self.rows.insert(row, id);
                 return id;
             }
             Tuple(a, b, c) => {
-                let (a, b) = (self.id_of_shared(a), self.id_of_shared(b));
+                let a = self.id_of_shared(a)?;
+                let b = self.id_of_shared(b)?;
                 let c = match c {
                     Some(c) => Some(self.id_of_shared(c)?),
                     None => None,
                 };
-                TypeNode::Tup(a?, b?, c)
+                NodeRef::Tup(a, b, c)
             }
         };
-        Some(self.intern(node))
+        Some(self.table.intern(node))
+    }
+
+    /// `type_depth` of `tipe` and its size as `type_exceeds_nodes` counts
+    /// it, if it has no free variable.
+    fn measure(&mut self, tipe: &can::Type) -> Option<(usize, u64)> {
+        let id = self.id_of(tipe)? as usize;
+        Some((self.table.depth[id] as usize, self.table.size[id]))
     }
 
     /// As `id_of`, for a type behind its own `Rc`.
     fn id_of_shared(&mut self, tipe: &Rc<can::Type>) -> Option<u32> {
+        if Rc::strong_count(tipe) == 1 {
+            // As for an argument list nobody else has: see `id_of`.
+            return self.id_of(tipe);
+        }
         let address = Rc::as_ptr(tipe) as usize;
         if let Some(known) = self.seen.get(&address) {
             return *known;
@@ -2618,77 +2907,6 @@ impl TypeIds {
         let ground = fields.iter().all(|(_, field)| self.is_ground(field));
         self.ground.insert(address, ground);
         ground
-    }
-
-    fn intern(&mut self, node: TypeNode) -> u32 {
-        if let Some(&id) = self.index.get(&node) {
-            return id;
-        }
-        let id = self.texts.len() as u32;
-        let text = self.spelling(&node);
-        self.texts.push(text);
-        self.index.insert(node, id);
-        id
-    }
-
-    /// `node` as `write_mangled` spells it, if that is short.
-    fn spelling(&self, node: &TypeNode) -> Option<Box<str>> {
-        let mut out = String::new();
-        let texts = &self.texts;
-        let child = |id: &u32, out: &mut String| -> Option<()> {
-            out.push_str(texts[*id as usize].as_deref()?);
-            (out.len() <= Self::SHORT).then_some(())
-        };
-        match node {
-            TypeNode::App(home, name, args) => {
-                let _ = write!(out, "{home}${name}${}", args.len());
-                for arg in args.iter() {
-                    out.push('$');
-                    child(arg, &mut out)?;
-                }
-            }
-            TypeNode::Fn(a, b) => {
-                out.push_str("Fn$");
-                child(a, &mut out)?;
-                out.push('$');
-                child(b, &mut out)?;
-            }
-            TypeNode::Tup(a, b, c) => {
-                let _ = write!(out, "Tup{}$", if c.is_some() { 3 } else { 2 });
-                child(a, &mut out)?;
-                out.push('$');
-                child(b, &mut out)?;
-                if let Some(c) = c {
-                    out.push('$');
-                    child(c, &mut out)?;
-                }
-            }
-            TypeNode::Rec(fields) => {
-                let _ = write!(out, "Rec{}$", fields.len());
-                for (i, (name, id)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push('$');
-                    }
-                    let _ = write!(out, "{name}$");
-                    child(id, &mut out)?;
-                }
-            }
-            TypeNode::Unit => out.push_str("Unit"),
-            TypeNode::Class(class) => {
-                out.push('v');
-                out.push_str(class);
-            }
-        }
-        (out.len() <= Self::SHORT).then(|| out.into_boxed_str())
-    }
-
-    fn write(&self, id: u32, out: &mut String) {
-        match &self.texts[id as usize] {
-            Some(text) => out.push_str(text),
-            None => {
-                let _ = write!(out, "#{id}");
-            }
-        }
     }
 }
 
