@@ -109,6 +109,38 @@ fn a_constrained_result_cannot_take_more_arguments() {
     expect("bad =\n    max 1 2 3\n", "The `max` function expects 2 arguments, but it got 3 instead.");
 }
 
+/// A polymorphic result can still become a function, so the call is not
+/// TOO MANY ARGS — but then the earlier arguments have to fit that function.
+/// elm grows `a -> a` to `(b -> c) -> b -> c` before checking any argument;
+/// alm used to check the extra arguments against nothing and accept the call.
+#[test]
+fn extra_arguments_to_a_polymorphic_result_are_checked() {
+    expect(
+        "bad =\n    identity \"x\" 2\n",
+        "The 1st argument to `identity` is not what I expect:",
+    );
+    expect("bad =\n    identity 1 2\n", "The 1st argument to `identity` is not what I expect:");
+    expect(
+        "apply : (a -> b) -> a -> b\napply f x =\n    f x\n\nbad =\n    apply identity 1 2\n",
+        "The 2nd argument to `apply` is not what I expect:",
+    );
+    expect(
+        "bad : String\nbad =\n    List.head [ 1 ] 2\n",
+        "The `head` function expects 1 argument, but it got 2 instead.",
+    );
+}
+
+/// The same calls with arguments that do fit still type-check.
+#[test]
+fn a_polymorphic_result_can_be_applied_further() {
+    let source = "module Test exposing (..)\n\n\
+                  apply : (a -> b) -> a -> b\napply f x =\n    f x\n\n\
+                  a =\n    identity negate 2\n\n\
+                  b =\n    apply identity negate 2\n\n\
+                  c f =\n    f 1 2 3\n";
+    assert!(alm_compiler::compile(source).is_ok());
+}
+
 #[test]
 fn unknown_operator() {
     expect("x = 1 <=> 2\n", "I do not recognize the `<=>` operator");

@@ -1302,11 +1302,40 @@ impl Checker<'_> {
         if let Content::Structure(FlatType::Fun(arg, result)) = self.pool.content(root) {
             return (arg, result);
         }
-        let arg = self.pool.fresh_var();
-        let result = self.pool.fresh_var();
-        let arrow = self.pool.fresh(Content::Structure(FlatType::Fun(arg, result)));
-        let _ = self.pool.unify(func, arrow);
-        (arg, result)
+        // Not reached: every caller runs `extend_arrows` first and reports its
+        // failure. Unconstrained variables keep a slip here from cascading.
+        (self.pool.fresh_var(), self.pool.fresh_var())
+    }
+
+    /// Make `func` a function of at least `count` arguments, the way elm
+    /// unifies a call's function with `a -> b -> … -> result` before it looks
+    /// at a single argument. Only a type still open at its end can grow: for
+    /// `identity "x" 2` this turns `a -> a` into `(b -> c) -> b -> c`, and the
+    /// string then fails as the first argument. Anything else is an error for
+    /// the caller to report — it must not be dropped, or the extra arguments
+    /// are checked against nothing at all and the call is accepted.
+    fn extend_arrows(&mut self, func: Variable, count: usize) -> Result<(), ()> {
+        let mut arity = 0;
+        let mut end = func;
+        loop {
+            let root = self.pool.find(end);
+            match self.pool.content(root) {
+                Content::Structure(FlatType::Fun(_, result)) => {
+                    arity += 1;
+                    end = result;
+                }
+                _ => break,
+            }
+        }
+        if arity >= count {
+            return Ok(());
+        }
+        let mut chain = self.pool.fresh_var();
+        for _ in arity..count {
+            let arg = self.pool.fresh_var();
+            chain = self.pool.fresh(Content::Structure(FlatType::Fun(arg, chain)));
+        }
+        self.pool.unify(end, chain).map_err(|_| ())
     }
 
 
@@ -1759,6 +1788,13 @@ impl Checker<'_> {
                 // type rather than unifying a whole `l -> r -> res` against it:
                 // that lets a failure say which side is at fault.
                 let func_var = self.binop_function_type(op, home, function, region)?;
+                if self.extend_arrows(func_var, 2).is_err() {
+                    return Err(Error {
+                        message: format!("The ({op}) operator is not a function of two arguments."),
+                        region,
+                        report: None,
+                    });
+                }
                 let (left_param, rest) = self.peel_arrow(func_var);
                 let (right_param, result) = self.peel_arrow(rest);
                 let left_var = self.infer_expr(left)?;
@@ -1803,7 +1839,14 @@ impl Checker<'_> {
                 let func_var = self.infer_expr(func)?;
                 let name = self.func_name(func);
                 let arity = self.arrow_arity(func_var);
-                if arity < args.len() && self.is_known_function(func_var) {
+                // Too many arguments for a type that cannot grow is elm's
+                // TOO MANY ARGS. One that can grow (it ends in an open
+                // variable) is grown now, so each argument below has a
+                // parameter to be checked against.
+                if arity < args.len()
+                    && (self.is_known_function(func_var)
+                        || self.extend_arrows(func_var, args.len()).is_err())
+                {
                     let mut names = types::ErrorTypeNames::new();
                     let actual_type = self.pool.to_error_type(func_var, &mut names);
                     let report = crate::reporting::type_error::to_expr_report(
