@@ -799,8 +799,8 @@ pub fn compile_project_wasmgc_with(
     // Ports: name -> outgoing? (outgoing = `payload -> Cmd msg`). For outgoing
     // ports also record the payload type, so the WasmGC backend can convert the
     // `out payload` argument to a `Json.Value` before serializing it.
-    let mut ports: HashMap<String, bool> = HashMap::new();
-    let mut port_types: HashMap<String, can::Type> = HashMap::new();
+    let mut ports: crate::data::fxhash::FxHashMap<String, bool> = Default::default();
+    let mut port_types: crate::data::fxhash::FxHashMap<String, can::Type> = Default::default();
     for module in &checked.modules {
         for port in &module.ports {
             let outgoing = matches!(
@@ -818,7 +818,8 @@ pub fn compile_project_wasmgc_with(
     }
     // Constructor argument types, keyed by (home, union, ctor-index): lets the
     // WasmGC backend give a record sub-pattern in a ctor-arg position its type.
-    let mut ctor_arg_types: HashMap<(String, String, u32), Vec<can::Type>> = HashMap::new();
+    let mut ctor_arg_types: crate::data::fxhash::FxHashMap<(String, String, u32), Vec<can::Type>> =
+        Default::default();
     for module in &checked.modules {
         for union in &module.unions {
             for ctor in &union.ctors {
@@ -832,7 +833,8 @@ pub fn compile_project_wasmgc_with(
     // Full union info, keyed by (home, union): the type variables (for arg-type
     // substitution) and each constructor's (name, tag/index, declared arg types).
     // Powers type-directed `Debug.toString` rendering of custom types.
-    let mut unions: HashMap<(String, String), generate::wasmgc::UnionInfo> = HashMap::new();
+    let mut unions: crate::data::fxhash::FxHashMap<(String, String), generate::wasmgc::UnionInfo> =
+        Default::default();
     for module in &checked.modules {
         for union in &module.unions {
             let ctors = union
@@ -849,7 +851,7 @@ pub fn compile_project_wasmgc_with(
             );
         }
     }
-    let sources: Option<HashMap<String, (String, String)>> = source_maps.then(|| {
+    let sources: Option<crate::data::fxhash::FxHashMap<String, (String, String)>> = source_maps.then(|| {
         checked
             .sources
             .iter()

@@ -8,7 +8,9 @@
 //! struct (null = `[]`); Tuple/Record/ctor-args are arrays; custom types are
 //! `struct { i32 tag, array args }`. All functions are `(N × eqref) -> eqref`.
 
-use std::collections::HashMap;
+// Every map here is looked things up in by name, a few times per expression,
+// and none is iterated into the output: FxHash, not the default SipHash.
+use crate::data::fxhash::FxHashMap as HashMap;
 use std::path::Path;
 
 use wasm_encoder::{
@@ -56,6 +58,7 @@ fn tree_shake(bytes: &[u8]) -> (Vec<u8>, std::collections::HashSet<usize>) {
     let num_imported_funcs: u32 = N_IMPORTS;
     let mut roots: Vec<u32> = Vec::new();
     // Per defined function (code order): (content_range, callee indices).
+    // The callees are filled in after this pass: see `callees_of`.
     let mut bodies: Vec<(std::ops::Range<usize>, Vec<u32>)> = Vec::new();
 
     for payload in Parser::new(0).parse_all(bytes) {
@@ -110,22 +113,61 @@ fn tree_shake(bytes: &[u8]) -> (Vec<u8>, std::collections::HashSet<usize>) {
                     }
                 }
             }
-            Payload::CodeSectionEntry(body) => {
-                let mut callees = Vec::new();
-                if let Ok(reader) = body.get_operators_reader() {
-                    for op in reader {
-                        match op {
-                            Ok(Operator::Call { function_index })
-                            | Ok(Operator::ReturnCall { function_index })
-                            | Ok(Operator::RefFunc { function_index }) => callees.push(function_index),
-                            _ => {}
-                        }
-                    }
-                }
-                bodies.push((body.range(), callees));
-            }
+            Payload::CodeSectionEntry(body) => bodies.push((body.range(), Vec::new())),
             _ => {}
         }
+    }
+
+    // Every function a body calls or takes a reference to. Finding them
+    // means decoding every instruction in the module, which is most of what
+    // tree-shaking costs — and one body says nothing about another, so the
+    // bodies are shared out between threads.
+    fn callees_of(bytes: &[u8], range: &std::ops::Range<usize>) -> Vec<u32> {
+        let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(
+            &bytes[range.clone()],
+            range.start,
+        ));
+        let mut callees = Vec::new();
+        if let Ok(reader) = body.get_operators_reader() {
+            for op in reader {
+                match op {
+                    Ok(Operator::Call { function_index })
+                    | Ok(Operator::ReturnCall { function_index })
+                    | Ok(Operator::RefFunc { function_index }) => callees.push(function_index),
+                    _ => {}
+                }
+            }
+        }
+        callees
+    }
+    let threads = crate::project::job_threads(bodies.len() / 512);
+    if threads <= 1 {
+        for (range, callees) in bodies.iter_mut() {
+            *callees = callees_of(bytes, range);
+        }
+    } else {
+        // Shared out by size, not by count: bodies run from three bytes to
+        // tens of kilobytes.
+        let total: usize = bodies.iter().map(|(range, _)| range.len()).sum();
+        let share = total / threads + 1;
+        std::thread::scope(|scope| {
+            let mut rest: &mut [(std::ops::Range<usize>, Vec<u32>)] = &mut bodies;
+            while !rest.is_empty() {
+                let mut size = 0;
+                let mut count = 0;
+                while count < rest.len() && size < share {
+                    size += rest[count].0.len();
+                    count += 1;
+                }
+                let (mine, others) = rest.split_at_mut(count);
+                rest = others;
+                scope.spawn(move || {
+                    for (range, callees) in mine.iter_mut() {
+                        *callees = callees_of(bytes, range);
+                    }
+                });
+            }
+        });
     }
 
     // BFS over the call graph. Defined function `d` owns body `d - num_imported`.
@@ -416,7 +458,10 @@ fn collect_first_class(
         Int(_) | Float(_) | Str(_) | Chr(_) | Unit | Local(_) | Foreign(_, _) | Accessor(_)
         | Ctor(_, _, _) => {}
         Global(name) => {
-            out.insert(name.to_string());
+            // Asked first: a function is mentioned many times and is new once.
+            if !out.contains(name.as_str()) {
+                out.insert(name.to_string());
+            }
         }
         Negate(x) | Access(x, _) => collect_first_class(x, arity, out),
         Binop(_, _, _, l, r) => {
@@ -427,7 +472,7 @@ fn collect_first_class(
         Lambda(_, body) => collect_first_class(body, arity, out),
         Call(func, args) => {
             let saturated_global = matches!(&func.kind, Global(name)
-                if arity.get(&name.to_string()) == Some(&(args.len() as u32)));
+                if arity.get(name.as_str()) == Some(&(args.len() as u32)));
             if !saturated_global {
                 collect_first_class(func, arity, out);
             }
@@ -1910,7 +1955,7 @@ fn debug_type_key(ty: &can::Type) -> String {
 /// Substitute a union's type variables (by name) into a declared arg type.
 fn subst_type(subst: &HashMap<String, can::Type>, ty: &can::Type) -> can::Type {
     match ty {
-        can::Type::Var(n) => subst.get(&n.to_string()).cloned().unwrap_or_else(|| ty.clone()),
+        can::Type::Var(n) => subst.get(n.as_str()).cloned().unwrap_or_else(|| ty.clone()),
         can::Type::Lambda(a, b) => can::Type::Lambda(
             Rc::new(subst_type(subst, a)),
             Rc::new(subst_type(subst, b)),
@@ -2434,24 +2479,24 @@ impl<'a> Codegen<'a> {
     fn new(mono: &'a MonoProgram) -> Self {
         Codegen {
             mono,
-            ctor_arg_types: HashMap::new(),
-            unions: HashMap::new(),
-            debug_renderers: HashMap::new(),
+            ctor_arg_types: HashMap::default(),
+            unions: HashMap::default(),
+            debug_renderers: HashMap::default(),
             debug_paren_idx: None,
             debug_escape_idx: None,
-            bytes_helpers: HashMap::new(),
+            bytes_helpers: HashMap::default(),
             bytes_write_idx: None,
             bytes_tag_ty: 0,
-            func_index: HashMap::new(),
-            fn_types: HashMap::new(),
+            func_index: HashMap::default(),
+            fn_types: HashMap::default(),
             fn_type_order: Vec::new(),
             next_type: N_FIXED,
             string_data: Vec::new(),
-            str_offsets: HashMap::new(),
+            str_offsets: HashMap::default(),
             str_order: Vec::new(),
-            str_ids: HashMap::new(),
+            str_ids: HashMap::default(),
             closure_order: Vec::new(),
-            closure_slots: HashMap::new(),
+            closure_slots: HashMap::default(),
             str_append_idx: 0,
             str_from_int_idx: 0,
             apply1_idx: 0,
@@ -2466,7 +2511,7 @@ impl<'a> Codegen<'a> {
             htmljson_node_idx: None,
             htmljson_facts_idx: None,
             htmljson_attr_idx: None,
-            mjs_idx: HashMap::new(),
+            mjs_idx: HashMap::default(),
             list_cons_idx: 0,
             list_map_idx: 0,
             list_foldl_idx: 0,
@@ -2687,19 +2732,19 @@ impl<'a> Codegen<'a> {
             list_flatten_idx: 0,
             list_flatten_f_idx: 0,
             list_flatten_i_idx: 0,
-            ports: HashMap::new(),
-            port_types: HashMap::new(),
-            port_encoders: HashMap::new(),
-            port_thunks: HashMap::new(),
-            func_arity: HashMap::new(),
-            spec_fns: HashMap::new(),
-            const_int: HashMap::new(),
-            const_float: HashMap::new(),
+            ports: HashMap::default(),
+            port_types: HashMap::default(),
+            port_encoders: HashMap::default(),
+            port_thunks: HashMap::default(),
+            func_arity: HashMap::default(),
+            spec_fns: HashMap::default(),
+            const_int: HashMap::default(),
+            const_float: HashMap::default(),
             lifted: Vec::new(),
             lifted_base: 0,
             maps_on: false,
             map_url: String::new(),
-            srcmap_sources: HashMap::new(),
+            srcmap_sources: HashMap::default(),
             sm_entries: Vec::new(),
             cur_fn: None,
         }
@@ -3094,9 +3139,9 @@ impl<'a> Codegen<'a> {
         // emitted at the end of the type section in this same order. Distinct
         // signatures are deduplicated.
         let mut spec_sigs: Vec<(Vec<Rep>, Rep)> = Vec::new();
-        let mut spec_sig_idx: HashMap<(Vec<Rep>, Rep), u32> = HashMap::new();
+        let mut spec_sig_idx: HashMap<(Vec<Rep>, Rep), u32> = HashMap::default();
         for (i, mf) in self.mono.functions.iter().enumerate() {
-            if let Some(sig) = self.spec_fns.get(&mf.mangled.to_string()) {
+            if let Some(sig) = self.spec_fns.get(mf.mangled.as_str()) {
                 let idx = *spec_sig_idx.entry(sig.clone()).or_insert_with(|| {
                     let t = self.next_type;
                     self.next_type += 1;
@@ -4162,10 +4207,10 @@ impl<'a> Codegen<'a> {
         }
         let mut sm = crate::generate::sourcemap::SourceMap::new("");
         // Intern sources deterministically (by module name) so indices are stable.
-        let mut src_idx: HashMap<String, u32> = HashMap::new();
+        let mut src_idx: HashMap<String, u32> = HashMap::default();
         let mut modules: Vec<&String> = self.srcmap_sources.keys().collect();
         modules.sort();
-        let mut line_count: HashMap<String, u32> = HashMap::new();
+        let mut line_count: HashMap<String, u32> = HashMap::default();
         for m in modules {
             let (path, content) = &self.srcmap_sources[m];
             src_idx.insert(m.clone(), sm.add_source(path, content));
@@ -21365,7 +21410,7 @@ impl<'a> Codegen<'a> {
             .map(|(p, _)| pat_size(p))
             .sum();
         let extra = count_bindings(&f.body) + param_dtor;
-        let spec = self.spec_fns.get(&f.mangled.to_string()).cloned();
+        let spec = self.spec_fns.get(f.mangled.as_str()).cloned();
         // Reserve scratch locals after the binding block: one eqref + one i64 for
         // inlining unbox_int/box_int on the arithmetic hot path. Specialized
         // (closure-free) functions also get i64/f64 pools for unboxed scalar
@@ -21457,7 +21502,7 @@ impl<'a> Codegen<'a> {
         f: &mut Function,
     ) -> Result<Option<Rep>, String> {
         if let TypedKind::Global(name) = &func.kind {
-            if let Some((preps, ret)) = self.spec_fns.get(&name.to_string()).cloned() {
+            if let Some((preps, ret)) = self.spec_fns.get(name.as_str()).cloned() {
                 if args.len() == preps.len() {
                     let idx = self.func_index[&name.to_string()];
                     for (a, pr) in args.iter().zip(&preps) {
@@ -21521,7 +21566,7 @@ impl<'a> Codegen<'a> {
                 // non-tail unboxed emit (correct; loses TCO only for the rare
                 // scalar-returning call that crosses an ABI boundary).
                 if let TypedKind::Global(name) = &func.kind {
-                    if let Some((preps, ret)) = self.spec_fns.get(&name.to_string()).cloned() {
+                    if let Some((preps, ret)) = self.spec_fns.get(name.as_str()).cloned() {
                         if ret == rep && args.len() == preps.len() {
                             let idx = self.func_index[&name.to_string()];
                             for (a, pr) in args.iter().zip(&preps) {
@@ -21888,7 +21933,7 @@ impl<'a> Codegen<'a> {
         }
         // A nullary Int constant → inline the literal (no call + unbox).
         if let TypedKind::Global(name) = &e.kind {
-            if let Some(&n) = self.const_int.get(&name.to_string()) {
+            if let Some(&n) = self.const_int.get(name.as_str()) {
                 f.instruction(&Instruction::I64Const(n));
                 return Ok(());
             }
@@ -21897,7 +21942,7 @@ impl<'a> Codegen<'a> {
         // no box→unbox round-trip.
         if let TypedKind::Call(func, args) = &e.kind {
             if let TypedKind::Global(name) = &func.kind {
-                if let Some((preps, ret)) = self.spec_fns.get(&name.to_string()).cloned() {
+                if let Some((preps, ret)) = self.spec_fns.get(name.as_str()).cloned() {
                     if ret == Rep::I64 && args.len() == preps.len() {
                         self.try_emit_spec_call(func, args, ctx, f)?;
                         return Ok(());
@@ -22172,7 +22217,7 @@ impl<'a> Codegen<'a> {
         }
         // A nullary Float constant → inline the literal.
         if let TypedKind::Global(name) = &e.kind {
-            if let Some(&x) = self.const_float.get(&name.to_string()) {
+            if let Some(&x) = self.const_float.get(name.as_str()) {
                 f.instruction(&Instruction::F64Const(x.into()));
                 return Ok(());
             }
@@ -22180,7 +22225,7 @@ impl<'a> Codegen<'a> {
         // Saturated call to a specialized f64-returning function → unboxed call.
         if let TypedKind::Call(func, args) = &e.kind {
             if let TypedKind::Global(name) = &func.kind {
-                if let Some((preps, ret)) = self.spec_fns.get(&name.to_string()).cloned() {
+                if let Some((preps, ret)) = self.spec_fns.get(name.as_str()).cloned() {
                     if ret == Rep::F64 && args.len() == preps.len() {
                         self.try_emit_spec_call(func, args, ctx, f)?;
                         return Ok(());
@@ -22847,7 +22892,7 @@ impl<'a> Codegen<'a> {
                 self.box_rep(ret, ctx, f);
                 return Ok(());
             }
-            if let Some(&idx) = self.func_index.get(&name.to_string()) {
+            if let Some(&idx) = self.func_index.get(name.as_str()) {
                 let arity = self.func_arity[&name.to_string()] as usize;
                 if args.len() == arity {
                     for a in args {
@@ -23076,7 +23121,7 @@ impl<'a> Codegen<'a> {
             // TCO for eqref-returning specialized functions (e.g. a scalar-param
             // list/dict builder recursing to great depth). If it returns a scalar
             // the rep can't cross the boundary, so emit a boxed non-tail call.
-            if let Some((preps, ret)) = self.spec_fns.get(&name.to_string()).cloned() {
+            if let Some((preps, ret)) = self.spec_fns.get(name.as_str()).cloned() {
                 if args.len() == preps.len() {
                     let idx = self.func_index[&name.to_string()];
                     for (a, pr) in args.iter().zip(&preps) {
@@ -23091,7 +23136,7 @@ impl<'a> Codegen<'a> {
                     return Ok(());
                 }
             }
-            if let Some(&idx) = self.func_index.get(&name.to_string()) {
+            if let Some(&idx) = self.func_index.get(name.as_str()) {
                 let arity = self.func_arity[&name.to_string()] as usize;
                 if args.len() == arity {
                     for a in args {
@@ -29285,7 +29330,7 @@ impl FnCtx {
             scratch_eqref: u32::MAX,
             scratch_i64: u32::MAX,
             self_fns: Vec::new(),
-            local_rep: HashMap::new(),
+            local_rep: HashMap::default(),
             i64_pool_next: u32::MAX,
             f64_pool_next: u32::MAX,
         }
