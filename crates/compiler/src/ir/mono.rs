@@ -233,35 +233,66 @@ fn build_ctxs<'a>(modules: &'a [ModuleInfo<'a>]) -> HashMap<Name, ModuleCtx<'a>>
 /// expected — invalid IR). `mangle` and `layout_of` already Int-default these
 /// names, so defaulting the instance keeps symbol, layout, and body consistent.
 pub fn default_numbers(tipe: &can::Type) -> can::Type {
+    defaulted(tipe).unwrap_or_else(|| tipe.clone())
+}
+
+/// `default_numbers`, or `None` if there is no `number` in `tipe` to default.
+///
+/// Whatever has none is shared with `tipe`, not copied — which is nearly
+/// always all of it. A specialization's type used to be rebuilt node for node
+/// here, so that no two specializations had a part in common and everything
+/// that recognizes a type by where it lives (`TypeIds`) met each one new.
+fn defaulted(tipe: &can::Type) -> Option<can::Type> {
     use can::Type::*;
+    fn shared(new: Option<can::Type>, old: &Rc<can::Type>) -> Rc<can::Type> {
+        new.map_or_else(|| old.clone(), Rc::new)
+    }
     match tipe {
         Var(n) if n.as_str().starts_with("number") => {
-            Type(Name::from("Basics"), Name::from("Int"), Rc::new(Vec::new()))
+            Some(Type(Name::from("Basics"), Name::from("Int"), Rc::new(Vec::new())))
         }
-        Var(_) | Unit => tipe.clone(),
-        Lambda(a, b) => Lambda(
-            Rc::new(default_numbers(a)),
-            Rc::new(default_numbers(b)),
-        ),
-        Type(home, name, args) => Type(
-            home.clone(),
-            name.clone(),
-            Rc::new(args.iter().map(default_numbers).collect()),
-        ),
-        Record(fields, ext) => Record(
-            Rc::new(
-                fields
-                    .iter()
-                    .map(|(n, t)| (n.clone(), default_numbers(t)))
-                    .collect(),
-            ),
-            ext.clone(),
-        ),
-        Tuple(a, b, c) => Tuple(
-            Rc::new(default_numbers(a)),
-            Rc::new(default_numbers(b)),
-            c.as_ref().map(|c| Rc::new(default_numbers(c))),
-        ),
+        Var(_) | Unit => None,
+        Lambda(a, b) => {
+            let (new_a, new_b) = (defaulted(a), defaulted(b));
+            if new_a.is_none() && new_b.is_none() {
+                return None;
+            }
+            Some(Lambda(shared(new_a, a), shared(new_b, b)))
+        }
+        Type(home, name, args) => {
+            let new: Vec<Option<can::Type>> = args.iter().map(defaulted).collect();
+            if new.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(Type(
+                home.clone(),
+                name.clone(),
+                Rc::new(new.into_iter().zip(args.iter()).map(|(n, old)| n.unwrap_or_else(|| old.clone())).collect()),
+            ))
+        }
+        Record(fields, ext) => {
+            let new: Vec<Option<can::Type>> = fields.iter().map(|(_, t)| defaulted(t)).collect();
+            if new.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(Record(
+                Rc::new(
+                    new.into_iter()
+                        .zip(fields.iter())
+                        .map(|(n, (name, old))| (name.clone(), n.unwrap_or_else(|| old.clone())))
+                        .collect(),
+                ),
+                ext.clone(),
+            ))
+        }
+        Tuple(a, b, c) => {
+            let (new_a, new_b) = (defaulted(a), defaulted(b));
+            let new_c = c.as_ref().map(|c| (defaulted(c), c));
+            if new_a.is_none() && new_b.is_none() && new_c.as_ref().is_none_or(|(n, _)| n.is_none()) {
+                return None;
+            }
+            Some(Tuple(shared(new_a, a), shared(new_b, b), new_c.map(|(n, old)| shared(n, old))))
+        }
     }
 }
 
@@ -292,10 +323,27 @@ const POLY_REC_DEPTH_LIMIT: usize = 200;
 /// The true fix is structural type sharing (interning) so duplicated subtypes
 /// don't clone; until then this bounds the damage. Tunable for investigation.
 fn spec_type_node_limit() -> usize {
-    std::env::var("ALM_SPEC_TYPE_NODE_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(400_000)
+    // Read once: this is asked per specialization, and the environment is
+    // behind a lock.
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("ALM_SPEC_TYPE_NODE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400_000)
+    })
+}
+
+/// `ALM_MONO_TRACE=<name>`: the definition whose specialization to narrate.
+/// Read once — it is asked at every reference in every specialized body.
+fn mono_trace(name: &str) -> bool {
+    static TRACED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TRACED.get_or_init(|| std::env::var("ALM_MONO_TRACE").ok()).as_deref() == Some(name)
+}
+
+fn speclet_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ALM_SPECLET_TRACE").is_ok())
 }
 
 fn poly_rec_error(module: &Name, name: &Name) -> String {
@@ -648,6 +696,7 @@ pub fn specialize_program(
 /// Analyze and specialize a whole project, emitting one typed function per
 /// reachable specialization across all modules.
 pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
+    let _type_ids = FreshTypeIds::new();
     let ctxs = build_ctxs(modules);
 
     let mut functions = Vec::new();
@@ -779,7 +828,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
             continue;
         };
         let mangled = mangle(&instance.module, &instance.name, &instance.tipe);
-        if std::env::var("ALM_MONO_TRACE").map_or(false, |t| t == instance.name.as_str()) {
+        if mono_trace(instance.name.as_str()) {
             eprintln!(
                 "[mono spec {}] inst={:?}\n   scheme={:?}",
                 instance.name.as_str(),
@@ -1324,7 +1373,7 @@ impl Specializer<'_> {
             Shader(shader) => TypedKind::Str(shader.src.clone()),
             VarLocal(name) => TypedKind::Local(name.clone()),
             VarTopLevel(name) => {
-                if std::env::var("ALM_MONO_TRACE").map_or(false, |t| t == name.as_str()) {
+                if mono_trace(name.as_str()) {
                     eprintln!(
                         "[mono {} @{}:{}] {:?}",
                         name.as_str(),
@@ -1353,7 +1402,7 @@ impl Specializer<'_> {
             VarForeign(module, name) => {
                 // ALM_MONO_TRACE=<name> prints every instantiation of a
                 // definition during specialization (debugging aid).
-                if std::env::var("ALM_MONO_TRACE").map_or(false, |t| t == name.as_str()) {
+                if mono_trace(name.as_str()) {
                     eprintln!(
                         "[mono {} @{}:{}] {:?}",
                         name.as_str(),
@@ -1745,7 +1794,7 @@ impl Specializer<'_> {
             }
             let poly = &polys[&name];
             let g_sub = apply_subst(subst, &poly.generic);
-            if std::env::var("ALM_SPECLET_TRACE").is_ok() {
+            if speclet_trace() {
                 eprintln!(
                     "[speclet {}] use-ty={:?}\n   g_sub={:?}\n   mangled={}",
                     name.as_str(), ty, g_sub, mangled.as_str()
@@ -1985,7 +2034,7 @@ fn mangle_local(name: &Name, tipe: &can::Type) -> Name {
     let mut out = String::with_capacity(48);
     out.push_str(name.as_str());
     out.push('$');
-    write_mangled(tipe, &mut Vec::new(), &mut out);
+    write_type_name(tipe, &mut out);
     Name::from(out)
 }
 
@@ -2324,8 +2373,315 @@ pub fn mangle(module: &Name, name: &Name, tipe: &can::Type) -> Name {
     out.push('$');
     out.push_str(name.as_str());
     out.push('$');
-    write_mangled(tipe, &mut Vec::new(), &mut out);
+    write_type_name(tipe, &mut out);
     Name::from(out)
+}
+
+/// Append what stands for `tipe` in a mangled name.
+///
+/// `write_mangled` spells a type out in full, and a specialization is named
+/// once per reference to it: on a real application the names averaged two
+/// kilobytes and ran to ninety, and writing, hashing and comparing them was
+/// half of monomorphization. The spelling is only ever an identity, though —
+/// nothing reads it back — so a type with no free variable in it is given a
+/// number instead (`TypeIds`), found by the address of its parts when those
+/// have been seen before, which after `subst_shared` they nearly always have.
+///
+/// A type that still has a variable is spelled out as before: its variables
+/// are numbered across the whole type, so no part of it has a name of its own.
+/// These are a percent or two of the specializations.
+fn write_type_name(tipe: &can::Type, out: &mut String) {
+    let named = TYPE_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        match ids.id_of(tipe) {
+            Some(id) => {
+                ids.write(id, out);
+                true
+            }
+            None => false,
+        }
+    });
+    if !named {
+        write_mangled(tipe, &mut Vec::new(), out);
+    }
+}
+
+thread_local! {
+    /// The types named so far in this thread's current `specialize_project`.
+    static TYPE_IDS: std::cell::RefCell<TypeIds> = std::cell::RefCell::new(TypeIds::default());
+}
+
+/// Starts the type numbering afresh for a program, and lets go of it after:
+/// the table keeps every type it has looked at alive.
+struct FreshTypeIds;
+
+impl FreshTypeIds {
+    fn new() -> FreshTypeIds {
+        TYPE_IDS.with(|ids| *ids.borrow_mut() = TypeIds { active: true, ..TypeIds::default() });
+        FreshTypeIds
+    }
+}
+
+impl Drop for FreshTypeIds {
+    fn drop(&mut self) {
+        TYPE_IDS.with(|ids| *ids.borrow_mut() = TypeIds::default());
+    }
+}
+
+/// One number per variable-free type, where two types get the same number
+/// exactly when `write_mangled` would spell them the same: a `number`
+/// variable is `Int`, the other constrained variables stand for their class,
+/// a record's fields are in name order and its extension is not looked at.
+#[derive(Default)]
+struct TypeIds {
+    index: FxHashMap<TypeNode, u32>,
+    /// What each id is written as: the type spelled out as `write_mangled`
+    /// has it when that is short — most names stay readable in a dump, and a
+    /// short spelling is no slower than a number — and `#id` (`None`) when
+    /// not.
+    texts: Vec<Option<Box<str>>>,
+    /// What a type node came to, by its address. Only for nodes inside an
+    /// allocation that `pins` keeps alive: an address means nothing once
+    /// its allocation has been freed and handed out again.
+    seen: FxHashMap<usize, Option<u32>>,
+    /// The same for a whole record, by the address of its field list.
+    rows: FxHashMap<usize, Option<u32>>,
+    pinned: FxHashSet<usize>,
+    pins: Vec<TypePin>,
+    /// Whether an allocation — a boxed type, an argument list, a field list —
+    /// has no variable of any kind in it, by its address. See `subst_shared`.
+    ground: FxHashMap<usize, bool>,
+    /// Between `FreshTypeIds::new` and its drop. Outside that nothing is
+    /// remembered by address, because nothing would ever let go of it.
+    active: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum TypeNode {
+    App(Name, Name, Box<[u32]>),
+    Fn(u32, u32),
+    Tup(u32, u32, Option<u32>),
+    /// In field-name order.
+    Rec(Box<[(Name, u32)]>),
+    Unit,
+    /// A `comparable`, `appendable` or `compappend` variable.
+    Class(&'static str),
+}
+
+#[allow(dead_code)]
+enum TypePin {
+    One(Rc<can::Type>),
+    Args(Rc<Vec<can::Type>>),
+    Fields(Rc<Vec<(Name, can::Type)>>),
+}
+
+impl TypeIds {
+    /// A spelling longer than this is replaced by a number.
+    const SHORT: usize = 80;
+
+    /// The id of `tipe`, or `None` if it has a free variable in it. `tipe`
+    /// itself may live anywhere; everything below it is behind an `Rc`.
+    fn id_of(&mut self, tipe: &can::Type) -> Option<u32> {
+        use can::Type::*;
+        let node = match tipe {
+            Var(n) => match CONSTRAINT_PREFIXES.iter().find(|c| n.as_str().starts_with(**c)) {
+                Some(&"number") => TypeNode::App(Name::from("Basics"), Name::from("Int"), Box::new([])),
+                Some(class) => TypeNode::Class(class),
+                None => return None,
+            },
+            Unit => TypeNode::Unit,
+            Lambda(a, b) => {
+                let (a, b) = (self.id_of_shared(a), self.id_of_shared(b));
+                TypeNode::Fn(a?, b?)
+            }
+            Type(home, name, args) if args.is_empty() => {
+                TypeNode::App(home.clone(), name.clone(), Box::new([]))
+            }
+            Type(home, name, args) => {
+                self.pin(Rc::as_ptr(args) as usize, || TypePin::Args(args.clone()));
+                let mut ids = Vec::with_capacity(args.len());
+                for arg in args.iter() {
+                    ids.push(self.id_of_pinned(arg));
+                }
+                let ids: Option<Vec<u32>> = ids.into_iter().collect();
+                TypeNode::App(home.clone(), name.clone(), ids?.into_boxed_slice())
+            }
+            Record(fields, _) => {
+                let row = Rc::as_ptr(fields) as usize;
+                if let Some(known) = self.rows.get(&row) {
+                    return *known;
+                }
+                self.pin(row, || TypePin::Fields(fields.clone()));
+                let mut ids = Vec::with_capacity(fields.len());
+                for (_, field) in fields.iter() {
+                    ids.push(self.id_of_pinned(field));
+                }
+                let ids: Option<Vec<u32>> = ids.into_iter().collect();
+                let id = ids.map(|ids| {
+                    let mut sorted: Vec<(Name, u32)> =
+                        fields.iter().map(|(name, _)| name.clone()).zip(ids).collect();
+                    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                    self.intern(TypeNode::Rec(sorted.into_boxed_slice()))
+                });
+                self.rows.insert(row, id);
+                return id;
+            }
+            Tuple(a, b, c) => {
+                let (a, b) = (self.id_of_shared(a), self.id_of_shared(b));
+                let c = match c {
+                    Some(c) => Some(self.id_of_shared(c)?),
+                    None => None,
+                };
+                TypeNode::Tup(a?, b?, c)
+            }
+        };
+        Some(self.intern(node))
+    }
+
+    /// As `id_of`, for a type behind its own `Rc`.
+    fn id_of_shared(&mut self, tipe: &Rc<can::Type>) -> Option<u32> {
+        self.pin(Rc::as_ptr(tipe) as usize, || TypePin::One(tipe.clone()));
+        self.id_of_pinned(tipe)
+    }
+
+    /// As `id_of`, for a node inside an allocation that is already pinned,
+    /// whose answer can therefore be kept by address.
+    fn id_of_pinned(&mut self, tipe: &can::Type) -> Option<u32> {
+        let address = tipe as *const can::Type as usize;
+        if let Some(known) = self.seen.get(&address) {
+            return *known;
+        }
+        let id = self.id_of(tipe);
+        self.seen.insert(address, id);
+        id
+    }
+
+    fn pin(&mut self, address: usize, pin: impl FnOnce() -> TypePin) {
+        if self.pinned.insert(address) {
+            self.pins.push(pin());
+        }
+    }
+
+    /// Whether `tipe` has no variable in it, of any kind.
+    fn is_ground(&mut self, tipe: &can::Type) -> bool {
+        use can::Type::*;
+        match tipe {
+            Var(_) => false,
+            Unit => true,
+            Lambda(a, b) => self.is_ground_one(a) && self.is_ground_one(b),
+            Type(_, _, args) => args.is_empty() || self.is_ground_args(args),
+            Record(fields, ext) => ext.is_none() && self.is_ground_fields(fields),
+            Tuple(a, b, c) => {
+                self.is_ground_one(a)
+                    && self.is_ground_one(b)
+                    && c.as_ref().is_none_or(|c| self.is_ground_one(c))
+            }
+        }
+    }
+
+    fn is_ground_one(&mut self, tipe: &Rc<can::Type>) -> bool {
+        let address = Rc::as_ptr(tipe) as usize;
+        if let Some(&known) = self.ground.get(&address) {
+            return known;
+        }
+        self.pin(address, || TypePin::One(tipe.clone()));
+        let ground = self.is_ground(tipe);
+        self.ground.insert(address, ground);
+        ground
+    }
+
+    fn is_ground_args(&mut self, args: &Rc<Vec<can::Type>>) -> bool {
+        let address = Rc::as_ptr(args) as usize;
+        if let Some(&known) = self.ground.get(&address) {
+            return known;
+        }
+        self.pin(address, || TypePin::Args(args.clone()));
+        let ground = args.iter().all(|arg| self.is_ground(arg));
+        self.ground.insert(address, ground);
+        ground
+    }
+
+    fn is_ground_fields(&mut self, fields: &Rc<Vec<(Name, can::Type)>>) -> bool {
+        let address = Rc::as_ptr(fields) as usize;
+        if let Some(&known) = self.ground.get(&address) {
+            return known;
+        }
+        self.pin(address, || TypePin::Fields(fields.clone()));
+        let ground = fields.iter().all(|(_, field)| self.is_ground(field));
+        self.ground.insert(address, ground);
+        ground
+    }
+
+    fn intern(&mut self, node: TypeNode) -> u32 {
+        if let Some(&id) = self.index.get(&node) {
+            return id;
+        }
+        let id = self.texts.len() as u32;
+        let text = self.spelling(&node);
+        self.texts.push(text);
+        self.index.insert(node, id);
+        id
+    }
+
+    /// `node` as `write_mangled` spells it, if that is short.
+    fn spelling(&self, node: &TypeNode) -> Option<Box<str>> {
+        let mut out = String::new();
+        let texts = &self.texts;
+        let child = |id: &u32, out: &mut String| -> Option<()> {
+            out.push_str(texts[*id as usize].as_deref()?);
+            (out.len() <= Self::SHORT).then_some(())
+        };
+        match node {
+            TypeNode::App(home, name, args) => {
+                let _ = write!(out, "{home}${name}${}", args.len());
+                for arg in args.iter() {
+                    out.push('$');
+                    child(arg, &mut out)?;
+                }
+            }
+            TypeNode::Fn(a, b) => {
+                out.push_str("Fn$");
+                child(a, &mut out)?;
+                out.push('$');
+                child(b, &mut out)?;
+            }
+            TypeNode::Tup(a, b, c) => {
+                let _ = write!(out, "Tup{}$", if c.is_some() { 3 } else { 2 });
+                child(a, &mut out)?;
+                out.push('$');
+                child(b, &mut out)?;
+                if let Some(c) = c {
+                    out.push('$');
+                    child(c, &mut out)?;
+                }
+            }
+            TypeNode::Rec(fields) => {
+                let _ = write!(out, "Rec{}$", fields.len());
+                for (i, (name, id)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push('$');
+                    }
+                    let _ = write!(out, "{name}$");
+                    child(id, &mut out)?;
+                }
+            }
+            TypeNode::Unit => out.push_str("Unit"),
+            TypeNode::Class(class) => {
+                out.push('v');
+                out.push_str(class);
+            }
+        }
+        (out.len() <= Self::SHORT).then(|| out.into_boxed_str())
+    }
+
+    fn write(&self, id: u32, out: &mut String) {
+        match &self.texts[id as usize] {
+            Some(text) => out.push_str(text),
+            None => {
+                let _ = write!(out, "#{id}");
+            }
+        }
+    }
 }
 
 /// Append `tipe`'s mangling to `out`, renaming type variables as it goes.
@@ -2461,8 +2817,30 @@ fn apply_subst(subst: &HashMap<Name, can::Type>, tipe: &can::Type) -> can::Type 
 
 /// The substitution workhorse. Returns `None` when `tipe` is unchanged (nothing
 /// in it was substituted), letting the caller keep the shared original.
+///
+/// A specialization applies its substitution to the type of every node in
+/// its body, and most of those types have no variable in them at all: the
+/// `model` being passed around is the same three-hundred-node record at every
+/// mention. Walking each one to find nothing to replace was most of
+/// monomorphization, so whether an allocation holds a variable is remembered
+/// by its address (`TypeIds::ground`) and asked before going in.
 fn subst_shared(subst: &HashMap<Name, can::Type>, tipe: &can::Type) -> Option<can::Type> {
     use can::Type::*;
+    if subst.is_empty() {
+        return None;
+    }
+    // Nothing to ask about a leaf, and the asking is not free.
+    let ground = match tipe {
+        Var(_) | Unit => false,
+        Type(_, _, args) if args.is_empty() => true,
+        _ => TYPE_IDS.with(|ids| {
+            let mut ids = ids.borrow_mut();
+            ids.active && ids.is_ground(tipe)
+        }),
+    };
+    if ground {
+        return None;
+    }
     // An unchanged child: reuse the shared `Rc` (O(1)); a changed one: box the
     // new type. `changed` tracks whether any child actually differed.
     fn child(subst: &HashMap<Name, can::Type>, rc: &Rc<can::Type>, changed: &mut bool) -> Rc<can::Type> {

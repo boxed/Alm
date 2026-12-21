@@ -697,8 +697,16 @@ fn list_elem_type(tipe: Option<&can::Type>) -> Option<&can::Type> {
 /// the uniform boxed eqref backing. Now the DEFAULT; `ALM_BOX_FLOATLIST=1` is a
 /// kill-switch back to the boxed rep (the whole eqref path is retained behind
 /// it) pending broader registry-conformance validation.
+/// `ALM_NO_CASE_OPT=1` turns decision trees and jump tables off. Read once.
+fn case_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ALM_NO_CASE_OPT").is_err())
+}
+
 fn unbox_floatlist() -> bool {
-    std::env::var_os("ALM_BOX_FLOATLIST").is_none()
+    // Read once: asked per expression, and the environment is behind a lock.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ALM_BOX_FLOATLIST").is_none())
 }
 
 /// Backing element kind of a list type: `F64` for an unboxed `List Float`
@@ -715,10 +723,14 @@ fn list_kind(tipe: &can::Type) -> Rep {
 /// paths are wired up incrementally; flipped on once the full path (accessors,
 /// cons, fused ops, widen/narrow, dispatch) is validated end-to-end.
 fn unbox_intlist() -> bool {
-    std::env::var_os("ALM_BOX_INTLIST").is_none()
+    // Read once: asked per expression, and the environment is behind a lock.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ALM_BOX_INTLIST").is_none())
 }
 fn unbox_charlist() -> bool {
-    std::env::var_os("ALM_BOX_CHARLIST").is_none()
+    // Read once: asked per expression, and the environment is behind a lock.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ALM_BOX_CHARLIST").is_none())
 }
 
 /// Whether the unboxed backing for a given `Scalar` rep is enabled.
@@ -767,7 +779,9 @@ fn scalar_rep(tipe: &can::Type) -> Option<Scalar> {
 
 /// SoA (columnar) feature gate — default off while it's built incrementally.
 fn unbox_soa() -> bool {
-    std::env::var_os("ALM_UNBOX_SOA").is_some()
+    // Read once: asked per expression, and the environment is behind a lock.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ALM_UNBOX_SOA").is_some())
 }
 
 /// The SoA (structure-of-arrays) column reps for a list element, when eligible.
@@ -21479,7 +21493,7 @@ impl<'a> Codegen<'a> {
                 let s = ctx.bind("$scrut");
                 self.emit_expr(scrut, ctx, f)?;
                 f.instruction(&Instruction::LocalSet(s));
-                if std::env::var("ALM_NO_CASE_OPT").is_err()
+                if case_opt()
                     && branches.iter().all(|(p, _)| !pattern_has_list(p))
                 {
                     let patterns: Vec<can::Pattern> =
@@ -22943,7 +22957,7 @@ impl<'a> Codegen<'a> {
                 let s = ctx.bind("$scrut");
                 self.emit_expr(scrut, ctx, f)?;
                 f.instruction(&Instruction::LocalSet(s));
-                if std::env::var("ALM_NO_CASE_OPT").is_err()
+                if case_opt()
                     && branches.iter().all(|(p, _)| !pattern_has_list(p))
                 {
                     let patterns: Vec<can::Pattern> =
@@ -23178,7 +23192,8 @@ impl<'a> Codegen<'a> {
         nparams: usize,
         ctx: &FnCtx,
     ) -> Option<Callee<'e>> {
-        if std::env::var_os("ALM_NO_FUSE").is_some() {
+        static NO_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NO_FUSE.get_or_init(|| std::env::var_os("ALM_NO_FUSE").is_some()) {
             return None;
         }
         match &callee.kind {
@@ -28415,7 +28430,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalSet(s));
         // `ALM_NO_CASE_OPT=1` forces the sequential path (jump tables + decision
         // trees off) — a safety switch and the benchmark baseline.
-        if std::env::var("ALM_NO_CASE_OPT").is_err() {
+        if case_opt() {
             if self.try_emit_jump_table(branches, s, Some(&scrut.tipe), ctx, f)? {
                 return Ok(());
             }
