@@ -175,12 +175,12 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **178 ms** | 1565 ms |
-| incremental (one module edited) | 165 ms | **38 ms** | 1190 ms |
-| no-op (nothing changed at all) | 168 ms | 32 ms | **16 ms** |
+| full (build cache cleared) | 1507 ms | **182 ms** | 1570 ms |
+| incremental (one module edited) | 165 ms | **40 ms** | 1188 ms |
+| no-op (nothing changed at all) | 168 ms | **8 ms** | **8 ms** |
 
-A full JavaScript build is 8.5x faster than elm's, an incremental one 4.3x and a
-no-op 5.3x. Modules are compiled in parallel, each as soon as the ones it
+A full JavaScript build is 8.3x faster than elm's, an incremental one 4.1x and a
+no-op 21x. Modules are compiled in parallel, each as soon as the ones it
 imports are done, on up to eight threads (`ALM_JOBS=n` to choose). That is not
 the whole of it: on a single thread (`ALM_JOBS=1`) the same full build takes
 480 ms, still 3.1x faster than elm's.
@@ -193,7 +193,7 @@ it, so smaller projects go further:
 | terezka/elm-charts | 90 ms | **13 ms** | 6.9x |
 | ianmackenzie/elm-geometry | 102 ms | **20 ms** | 5.1x |
 | data-viz-lab/elm-chart-builder | 103 ms | **19 ms** | 5.4x |
-| exosphere (59k lines) | 170 ms | **38 ms** | 4.5x |
+| exosphere (59k lines) | 170 ms | **40 ms** | 4.3x |
 
 elm's no-op costs about what its incremental build does — 166 ms against 170 ms
 on exosphere — so with the official compiler a save that changed nothing pays
@@ -217,7 +217,8 @@ alm's cache lives in `.alm-stuff` (self-ignoring, safe to delete). A module is
 reused when its source *and* every interface it was checked against are
 unchanged, and an untouched file is recognized by its timestamp and length, so
 it is never read or parsed at all. A build whose sources all still match — same
-compiler, target and output — is skipped outright rather than redone.
+compiler, `elm.json`, target and options, and the output file still as that
+build left it — is skipped outright rather than redone.
 
 The JavaScript target reuses a module whole: interface, generated code, exports.
 wasm-gc and native cannot, because monomorphization is whole-program and reads

@@ -297,16 +297,36 @@ fn make(args: &[String]) -> ExitCode {
                 },
             )
         }
-        Backend::Js => alm_compiler::project::compile_project_with(&input, optimize).and_then(
-            |(javascript, warnings)| {
-                let output = output.unwrap_or_else(|| input.with_extension("js"));
-                std::fs::write(&output, javascript).map_err(|err| {
-                    eprintln!("I could not write {}: {}", output.display(), err);
-                    Vec::new()
-                })?;
-                Ok((output, warnings))
-            },
-        ),
+        Backend::Js => {
+            use alm_compiler::project;
+            let output = output.unwrap_or_else(|| input.with_extension("js"));
+            if project::js_output_is_current(&input, &output, optimize) {
+                // Nothing has changed since the build that wrote this file.
+                Ok((output, Vec::new()))
+            } else {
+                project::compile_project_with(&input, optimize).and_then(
+                    |(javascript, warnings)| {
+                        std::fs::write(&output, javascript).map_err(|err| {
+                            eprintln!("I could not write {}: {}", output.display(), err);
+                            Vec::new()
+                        })?;
+                        // A build with hints is never recorded as done, so
+                        // that it is never skipped: the hints still apply.
+                        if warnings.is_empty() {
+                            let started = std::time::Instant::now();
+                            project::js_output_written(&input, &output, optimize);
+                            if std::env::var_os("ALM_TIMING").is_some() {
+                                eprintln!(
+                                    "── alm stamp ── {:.1} ms",
+                                    started.elapsed().as_secs_f64() * 1e3
+                                );
+                            }
+                        }
+                        Ok((output, warnings))
+                    },
+                )
+            }
+        }
     };
 
     match result {

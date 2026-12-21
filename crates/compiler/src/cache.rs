@@ -73,6 +73,20 @@ pub fn fingerprint(flags: &[(&str, &str)]) -> u64 {
         key.hash(&mut h);
         value.hash(&mut h);
     }
+    // The environment, where it can change what gets built: every `ALM_`
+    // switch (they turn passes off, swap the runtime, ask for dumps) and where
+    // packages are read from. None of them is worth a stale build to someone
+    // in the middle of finding out what one does.
+    let mut switches: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            let counts = key == "ELM_HOME"
+                || (key.starts_with("ALM_") && key != "ALM_TIMING" && key != "ALM_JOBS");
+            counts.then(|| (key, value.to_string_lossy().into_owned()))
+        })
+        .collect();
+    switches.sort();
+    switches.hash(&mut h);
     h.finish()
 }
 
@@ -955,9 +969,13 @@ pub fn build_stamp(graph: &Graph, closure: &[PathBuf], fingerprint: u64) -> u64 
 pub fn unchanged_closure(graph: &Graph, entry: &Path) -> Option<Vec<PathBuf>> {
     let entry = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let mut seen = Vec::new();
+    // By the bytes of the path: comparing two paths walks both a component at
+    // a time, and looking each one up in the list so far did that tens of
+    // thousands of times — most of what this check cost.
+    let mut met: HashSet<std::ffi::OsString> = HashSet::new();
     let mut queue = vec![entry];
     while let Some(path) = queue.pop() {
-        if seen.contains(&path) {
+        if !met.insert(path.as_os_str().to_os_string()) {
             continue;
         }
         // Bundled modules come from the compiler binary, which the fingerprint

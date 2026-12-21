@@ -530,18 +530,30 @@ pub fn compile_project_source_maps(
     Ok((js, map, warnings))
 }
 
+/// What a recorded module graph is good for: this compiler, and this `elm.json`.
+///
+/// The graph remembers which *file* each import resolved to, so that an
+/// untouched module need not be read to find out. `elm.json` is what decides
+/// that — the source directories and their order, each dependency's version —
+/// and changing it can point an import somewhere else while leaving every
+/// source file exactly as it was. So a graph answers for one `elm.json` only.
+fn graph_fingerprint(root: &Path) -> u64 {
+    let outline = std::fs::read(root.join("elm.json")).unwrap_or_default();
+    cache::fingerprint(&[("outline", &format!("{:016x}", cache::hash_bytes(&outline)))])
+}
+
 /// Record the module graph as this build saw it: each file's timestamp, length,
 /// declared name and resolved imports. Written every build, since a module that
 /// was reloaded has a new timestamp to remember.
 fn record_graph(
-    dir: &Path,
+    root: &Path,
     modules: &HashMap<PathBuf, LoadedModule>,
     order: &[PathBuf],
     previous: Option<&cache::Graph>,
 ) {
     cache::store_graph(
-        dir,
-        cache::fingerprint(&[]),
+        &cache::dir_for(root),
+        graph_fingerprint(root),
         &cache::Graph {
             modules: order
                 .iter()
@@ -575,51 +587,89 @@ fn record_graph(
 
 /// Whether this exact build has already been done and its output is still
 /// there — every source unchanged since the graph was recorded, the same
-/// compiler, the same target, the same output path.
+/// compiler, the same target and options, and the output file at the same path
+/// exactly as that build left it.
 ///
-/// Worth its own check because monomorphization and code generation are
-/// whole-program: no per-module cache reaches them, so a save that changed
-/// nothing costs a wasm-gc build a second of work to arrive at the file already
-/// on disk. Costs ~360 `stat` calls on a 360-module project.
+/// Worth its own check because some of a build is whole-program — bundling and
+/// tree-shaking for JavaScript, monomorphization and code generation for the
+/// others — and no per-module cache reaches that: a save that changed nothing
+/// costs a wasm-gc build a second of work to arrive at the file already on
+/// disk. Costs ~360 `stat` calls on a 360-module project.
 ///
 /// Deliberately conservative. Anything it cannot account for — a file it has no
-/// record of, a missing output, source maps — falls through to the ordinary
-/// build, which is only slower.
-fn nothing_to_do(entry: &Path, output: &Path, target: &str) -> bool {
-    if !output.is_file() {
-        return false;
-    }
-    let dir = cache::dir_for(&project_root(entry));
-    let Some(graph) = cache::load_graph(&dir, cache::fingerprint(&[])) else {
-        return false;
-    };
-    let Some(closure) = cache::unchanged_closure(&graph, entry) else {
+/// record of, an output that is missing or that something has written to
+/// since, source maps — falls through to the ordinary build, which is only
+/// slower.
+fn nothing_to_do(entry: &Path, output: &Path, target: &str, options: &str) -> bool {
+    let root = project_root(entry);
+    let dir = cache::dir_for(&root);
+    let Some(stamp) = build_stamp(&root, entry, output, target, options) else {
         return false;
     };
-    let stamp = cache::build_stamp(
-        &graph,
-        &closure,
-        cache::fingerprint(&[("target", target), ("output", &output.display().to_string())]),
-    );
-    let key = format!("{target}:{}", output.display());
-    cache::load_build_stamp(&dir, &key) == Some(stamp)
+    cache::load_build_stamp(&dir, &stamp_key(output, target)) == Some(stamp)
 }
 
 /// Record that this build happened, so an identical one can be skipped.
-fn built(entry: &Path, output: &Path, target: &str) {
-    let dir = cache::dir_for(&project_root(entry));
-    let Some(graph) = cache::load_graph(&dir, cache::fingerprint(&[])) else {
-        return;
-    };
-    let Some(closure) = cache::unchanged_closure(&graph, entry) else {
-        return;
-    };
-    let stamp = cache::build_stamp(
+fn built(entry: &Path, output: &Path, target: &str, options: &str) {
+    let root = project_root(entry);
+    if let Some(stamp) = build_stamp(&root, entry, output, target, options) {
+        cache::store_build_stamp(&cache::dir_for(&root), &stamp_key(output, target), stamp);
+    }
+}
+
+fn stamp_key(output: &Path, target: &str) -> String {
+    format!("{target}:{}", output.display())
+}
+
+/// Everything a finished build depended on and the file it left, as one
+/// number. `None` when that cannot be said: no recorded graph for this
+/// `elm.json`, a source that has changed since, no output.
+fn build_stamp(root: &Path, entry: &Path, output: &Path, target: &str, options: &str) -> Option<u64> {
+    // The output as it stands. A build that is skipped leaves the file alone,
+    // so it must be the file that build wrote: one that has been rewritten
+    // since — minified in place, replaced by another tool — is not.
+    let (written_ns, length) = cache::stamp(output)?;
+    let graph = cache::load_graph(&cache::dir_for(root), graph_fingerprint(root))?;
+    let closure = cache::unchanged_closure(&graph, entry)?;
+    Some(cache::build_stamp(
         &graph,
         &closure,
-        cache::fingerprint(&[("target", target), ("output", &output.display().to_string())]),
-    );
-    cache::store_build_stamp(&dir, &format!("{target}:{}", output.display()), stamp);
+        cache::fingerprint(&[
+            ("target", target),
+            ("options", options),
+            ("output", &output.display().to_string()),
+            ("written", &written_ns.to_string()),
+            ("length", &length.to_string()),
+        ]),
+    ))
+}
+
+/// Whether the JavaScript bundle at `output` is already what building `entry`
+/// would write there, so the build can be skipped. Pairs with
+/// `js_output_written`, which the caller runs after writing a bundle.
+///
+/// Separate from `compile_project_with` because that returns the bundle and
+/// leaves the writing to its caller: only a caller that writes a file has one
+/// to find still in place.
+pub fn js_output_is_current(entry: &Path, output: &Path, optimize: bool) -> bool {
+    std::env::var_os("ALM_NO_CACHE").is_none()
+        // A runtime read from a file can change without anything here moving.
+        && std::env::var_os("ALM_RUNTIME_JS").is_none()
+        && nothing_to_do(entry, output, "js", &js_options(optimize))
+}
+
+/// Record that `output` now holds the bundle for `entry`.
+///
+/// Not to be called for a build that had something to say — a performance
+/// hint, say. A skipped build is silent, and the hint is still true.
+pub fn js_output_written(entry: &Path, output: &Path, optimize: bool) {
+    if std::env::var_os("ALM_NO_CACHE").is_none() {
+        built(entry, output, "js", &js_options(optimize));
+    }
+}
+
+fn js_options(optimize: bool) -> String {
+    format!("optimize={optimize} dce={}", dce_wanted())
 }
 
 /// Compile a project to a native binary or wasm module at `output` via the
@@ -631,7 +681,12 @@ pub fn compile_project_native(
     opt: generate::OptLevel,
 ) -> Result<Vec<crate::lint::Warning>, Vec<BuildError>> {
     let use_cache = std::env::var_os("ALM_NO_CACHE").is_none();
-    if use_cache && nothing_to_do(entry, output, "native") {
+    // The optimization level is the difference between two binaries.
+    let options = match opt {
+        generate::OptLevel::Debug => "debug",
+        generate::OptLevel::Release => "release",
+    };
+    if use_cache && nothing_to_do(entry, output, "native", options) {
         return Ok(Vec::new());
     }
     // The native backend shares the front end, so it caches the same way.
@@ -641,7 +696,7 @@ pub fn compile_project_native(
     timing::generate(|| generate::native::build(&program, output, opt))
         .map(|()| {
             if use_cache {
-                built(entry, output, "native");
+                built(entry, output, "native", options);
             }
             warnings
         })
@@ -678,7 +733,7 @@ pub fn compile_project_wasmgc_with(
     source_maps: bool,
     use_cache: bool,
 ) -> Result<Vec<crate::lint::Warning>, Vec<BuildError>> {
-    if use_cache && !source_maps && nothing_to_do(entry, output, "wasm-gc") {
+    if use_cache && !source_maps && nothing_to_do(entry, output, "wasm-gc", "") {
         return Ok(Vec::new());
     }
     let checked = check_project_cached(entry, true, use_cache)?;
@@ -792,7 +847,7 @@ pub fn compile_project_wasmgc_with(
         // Only after the output is actually written: a stamp recorded for a
         // build that failed would skip the retry.
         if use_cache && !source_maps {
-            built(entry, output, "wasm-gc");
+            built(entry, output, "wasm-gc", "");
         }
         warnings
     })
@@ -825,7 +880,8 @@ pub fn compile_project_cached(
     dce: bool,
 ) -> Result<(String, Vec<crate::lint::Warning>), Vec<BuildError>> {
     let scopes = resolve_scopes(entry);
-    let dir = cache::dir_for(&project_root(entry));
+    let root = project_root(entry);
+    let dir = cache::dir_for(&root);
     // Anything that changes what a module compiles to, but is not the module's
     // own text or its dependencies' interfaces, belongs in the fingerprint.
     let fingerprint = cache::fingerprint(&[
@@ -839,7 +895,7 @@ pub fn compile_project_cached(
     // build would otherwise spend its time on.
     let entries = cache::entries_dir(&dir, "js");
     let started = std::time::Instant::now();
-    let graph = timing::cache(|| cache::load_graph(&dir, cache::fingerprint(&[])));
+    let graph = timing::cache(|| cache::load_graph(&dir, graph_fingerprint(&root)));
     // With no graph every file is about to be read: do that on every core.
     // (With one, the loader reads only what changed.)
     let threads = job_threads(usize::MAX);
@@ -929,7 +985,7 @@ pub fn compile_project_cached(
             crate::debug_uses::debug_remnants_report(&debug_users),
         )]);
     }
-    timing::cache(|| record_graph(&dir, &modules, &order, graph.as_ref()));
+    timing::cache(|| record_graph(&root, &modules, &order, graph.as_ref()));
     let recorded_at = started.elapsed();
 
     let javascript = timing::generate(|| for_release(generate::assemble(&chunks, dce), optimize));
@@ -1782,7 +1838,7 @@ pub fn check_project_cached(
     // so the stamps are current.
     if use_cache {
         timing::cache(|| {
-            record_graph(&cache::dir_for(&project_root(entry)), &modules, &order, None)
+            record_graph(&project_root(entry), &modules, &order, None)
         });
     }
 

@@ -466,3 +466,112 @@ fn a_wasm_build_is_not_skipped_for_a_different_output_path() {
         "building to a second path produced something different"
     );
 }
+
+// ------------------------------------------------- elm.json, and the js skip
+//
+// `elm.json` decides which file an import means, so changing it can re-point
+// one without touching a single source. And a JavaScript build to a file is
+// skipped, like the others, when the file is already what it would write.
+
+fn outline(dir: &Path, source_directories: &str) {
+    std::fs::write(
+        dir.join("elm.json"),
+        format!(
+            r#"{{ "type": "application", "source-directories": {source_directories}, "elm-version": "0.19.3",
+            "dependencies": {{ "direct": {{ "elm/core": "1.0.5" }}, "indirect": {{}} }},
+            "test-dependencies": {{ "direct": {{}}, "indirect": {{}} }} }}"#
+        ),
+    )
+    .expect("write elm.json");
+}
+
+#[test]
+fn an_import_re_pointed_by_elm_json_is_followed() {
+    let dir = common::test_dir("alm-incremental", "outline-re-points");
+    project_with(&dir, LABEL);
+    // A second `Label`, same interface, in a directory that loses to `src`.
+    std::fs::create_dir_all(dir.join("alt")).expect("create alt");
+    std::fs::write(
+        dir.join("alt").join("Label.elm"),
+        LABEL.replace("\"widget\"", "\"the other widget\""),
+    )
+    .expect("write the other Label");
+    outline(&dir, r#"["src", "alt"]"#);
+    let before = assert_agrees(&dir, "before elm.json changed");
+    assert!(!before.contains("the other widget"), "the directory listed second won");
+
+    // Now it wins. No source file has changed.
+    outline(&dir, r#"["alt", "src"]"#);
+    let after = assert_agrees(&dir, "after elm.json put `alt` first");
+    assert!(after.contains("the other widget"), "the build kept the file `elm.json` no longer means");
+
+    // The wasm build's skip rests on the same record.
+    let wasm = build_wasm(&dir, true).expect("wasm with alt first");
+    outline(&dir, r#"["src", "alt"]"#);
+    let back = build_wasm(&dir, true).expect("wasm with src first");
+    assert_ne!(back, wasm, "an elm.json change was skipped as though nothing had changed");
+    assert_eq!(back, build_wasm(&dir, false).expect("full"));
+}
+
+/// What `alm make --output=…` does for the JavaScript target.
+fn make_js(dir: &Path, output: &Path, optimize: bool) -> bool {
+    let entry = dir.join("src").join("Main.elm");
+    if project::js_output_is_current(&entry, output, optimize) {
+        return false;
+    }
+    let (javascript, _) = project::compile_project_with(&entry, optimize)
+        .map_err(render)
+        .expect("build");
+    std::fs::write(output, javascript).expect("write the bundle");
+    project::js_output_written(&entry, output, optimize);
+    true
+}
+
+#[test]
+fn a_js_build_with_nothing_to_do_is_skipped_but_still_correct() {
+    let dir = common::test_dir("alm-incremental", "js-noop");
+    project_with(&dir, LABEL);
+    let output = dir.join("out.js");
+    assert!(make_js(&dir, &output, false), "the first build was skipped");
+    let first = std::fs::read_to_string(&output).expect("read");
+    assert_eq!(first, build_full(&dir).expect("full"));
+
+    assert!(!make_js(&dir, &output, false), "a build with nothing to do was redone");
+    assert!(!make_js(&dir, &output, false));
+    assert_eq!(std::fs::read_to_string(&output).expect("read"), first);
+
+    // A real change is not skipped.
+    let edited = LABEL.replace("String.toUpper text", "String.toLower text");
+    std::fs::write(dir.join("src").join("Label.elm"), &edited).expect("edit Label");
+    assert!(make_js(&dir, &output, false), "an edit was skipped as though nothing had changed");
+    assert_eq!(std::fs::read_to_string(&output).expect("read"), build_full(&dir).expect("full"));
+    assert!(!make_js(&dir, &output, false));
+}
+
+#[test]
+fn a_js_build_is_not_skipped_when_its_output_is_not_what_it_wrote() {
+    let dir = common::test_dir("alm-incremental", "js-output-moved");
+    project_with(&dir, LABEL);
+    let output = dir.join("out.js");
+    assert!(make_js(&dir, &output, false));
+    let first = std::fs::read_to_string(&output).expect("read");
+
+    // Gone.
+    std::fs::remove_file(&output).expect("delete the output");
+    assert!(make_js(&dir, &output, false), "skipped with no output there");
+
+    // Rewritten by something else — a minifier working in place, say.
+    std::fs::write(&output, "/* minified */").expect("overwrite the output");
+    assert!(make_js(&dir, &output, false), "skipped over a file another tool wrote");
+    assert_eq!(std::fs::read_to_string(&output).expect("read"), first);
+
+    // Somewhere else: nothing there to stand in for the work.
+    let elsewhere = dir.join("other.js");
+    assert!(make_js(&dir, &elsewhere, false), "skipped for a path never built to");
+    assert_eq!(std::fs::read_to_string(&elsewhere).expect("read"), first);
+
+    // Other options: `--optimize` is a different build of the same sources.
+    assert!(make_js(&dir, &output, true), "skipped though the options changed");
+    assert!(!make_js(&dir, &output, true));
+    assert!(make_js(&dir, &output, false), "skipped back to a build that was overwritten");
+}
