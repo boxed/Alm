@@ -760,15 +760,15 @@ pub struct CheckStored<'a> {
 #[derive(Default)]
 struct TypeTable {
     nodes: Vec<TypeNode>,
-    index: HashMap<TypeNode, u32>,
+    index: crate::data::fxhash::FxHashMap<TypeNode, u32>,
     /// Interning results keyed by `Rc` identity. Inference shares subtrees
     /// aggressively, so without this the walk re-descends the same type
     /// millions of times to reach the same answer — 11 million visits on a
     /// 59k-line project, which cost more than the type checking being cached.
     /// With it the walk sees each shared subtree once.
-    by_pointer: HashMap<usize, u32>,
+    by_pointer: crate::data::fxhash::FxHashMap<usize, u32>,
     /// The same, for argument and field lists behind `Rc<Vec<…>>`.
-    lists: HashMap<usize, Vec<u32>>,
+    lists: crate::data::fxhash::FxHashMap<usize, Vec<u32>>,
 }
 
 /// A decoded type table: each distinct type built once, and shared from there.

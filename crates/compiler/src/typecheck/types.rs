@@ -84,6 +84,11 @@ pub struct ClosedTypes {
     /// once its allocation is gone, so only nodes inside a pinned allocation
     /// are recorded.
     seen: FxHashMap<usize, Option<ClosedId>>,
+    /// The same for a whole closed record, by the address of its field list:
+    /// an alias for a record is expanded once and shared, so this is what
+    /// makes the hundredth mention of `Model` one lookup instead of one per
+    /// field.
+    rows: FxHashMap<usize, Option<ClosedId>>,
     pinned: FxHashSet<usize>,
     pins: Vec<Pin>,
 }
@@ -139,7 +144,13 @@ impl ClosedTypes {
                 }
             }
             can::Type::Record(fields, extension) => {
-                self.pin(Rc::as_ptr(fields) as usize, || Pin::Fields(fields.clone()));
+                let row = Rc::as_ptr(fields) as usize;
+                if extension.is_none() {
+                    if let Some(known) = self.rows.get(&row) {
+                        return *known;
+                    }
+                }
+                self.pin(row, || Pin::Fields(fields.clone()));
                 let mut ids = Vec::with_capacity(fields.len());
                 let mut closed = extension.is_none();
                 for (name, field) in fields.iter() {
@@ -149,6 +160,9 @@ impl ClosedTypes {
                     }
                 }
                 if !closed {
+                    if extension.is_none() {
+                        self.rows.insert(row, None);
+                    }
                     return None;
                 }
                 // The order a row keeps its fields in, and — should a name
@@ -165,7 +179,9 @@ impl ClosedTypes {
                     }
                     ids = kept;
                 }
-                ClosedNode::Record(ids.into_boxed_slice())
+                let id = self.intern(ClosedNode::Record(ids.into_boxed_slice()));
+                self.rows.insert(row, Some(id));
+                return Some(id);
             }
             can::Type::Tuple(a, b, c) => {
                 let a = self.id_of_shared(a);

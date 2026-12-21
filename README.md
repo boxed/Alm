@@ -175,15 +175,15 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **180 ms** | 1557 ms |
-| incremental (one module edited) | 165 ms | **33 ms** | 1176 ms |
-| no-op (nothing changed at all) | 168 ms | **8 ms** | **8 ms** |
+| full (build cache cleared) | 1507 ms | **116 ms** | 1293 ms |
+| incremental (one module edited) | 165 ms | **33 ms** | 1120 ms |
+| no-op (nothing changed at all) | 168 ms | 9 ms | **7 ms** |
 
-A full JavaScript build is 8.4x faster than elm's, an incremental one 5.0x and a
-no-op 21x. Modules are compiled in parallel, each as soon as the ones it
+A full JavaScript build is 13x faster than elm's, an incremental one 5.0x and a
+no-op 19x. Modules are compiled in parallel, each as soon as the ones it
 imports are done, on up to eight threads (`ALM_JOBS=n` to choose). That is not
 the whole of it: on a single thread (`ALM_JOBS=1`) the same full build takes
-480 ms, still 3.1x faster than elm's.
+320 ms, still 4.7x faster than elm's.
 
 The incremental figure tracks the size of what you edit and how much depends on
 it, so smaller projects go further:
@@ -202,8 +202,10 @@ nearly the full price.
 Most of the single-thread gain is in the type checker. A type with no
 variables in it — which is nearly every type a module imports — is kept once per
 build and compared by identity, where it used to be copied into each module
-that mentioned it and compared field by field. A cached interface is stored the
-same way, as a table of its distinct types.
+that mentioned it and compared field by field. An alias such as `Model` is
+expanded once per module and shared by every annotation that names it, rather
+than copied out for each. A cached interface is stored the same way, as a table
+of its distinct types.
 
 Bundle sizes for exosphere, pre-minification: alm 3591 KB, elm dev 3312 KB, elm
 `--optimize` 3093 KB — 8% larger than elm's development build here. On a smaller

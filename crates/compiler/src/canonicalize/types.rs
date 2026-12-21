@@ -123,6 +123,17 @@ fn resolve_type(
                 return Ok(can::Type::Type(env.module_name.clone(), name.clone(), Rc::new(args)));
             }
             if let Some((vars, body)) = env.aliases.get(name) {
+                // An alias that takes no arguments expands to the same type
+                // every time, so it is expanded once and shared from then on
+                // (see `subst_can_type` for why sharing matters).
+                if vars.is_empty() && args.is_empty() {
+                    if let Some(known) = env.expanded.borrow().get(name) {
+                        return Ok(known.clone());
+                    }
+                    let expanded = expand_alias(env, region, name, vars, body, args, depth)?;
+                    env.expanded.borrow_mut().insert(name.clone(), expanded.clone());
+                    return Ok(expanded);
+                }
                 return expand_alias(env, region, name, vars, body, args, depth);
             }
             if let Some(module) = env.exposed_types.get(name) {
@@ -214,24 +225,65 @@ fn resolve_foreign_type(
 
 /// Substitute type variables in an already-canonical type (used to expand
 /// aliases exported by other modules).
+///
+/// Whatever the substitution does not reach is *shared* with `tipe`, not
+/// copied. An application's `Model` alias is a record of records hundreds of
+/// nodes deep with not a variable in it, and every annotation that mentions it
+/// got its own copy — which the type checker then walked to find out it had
+/// seen it before, and the interface writer walked again. Shared, each of them
+/// recognizes it by address.
 pub(crate) fn subst_can_type(tipe: &can::Type, map: &HashMap<Name, can::Type>) -> can::Type {
+    if map.is_empty() {
+        return tipe.clone();
+    }
+    substituted(tipe, map).unwrap_or_else(|| tipe.clone())
+}
+
+/// `tipe` with `map` applied, or `None` if that changes nothing.
+fn substituted(tipe: &can::Type, map: &HashMap<Name, can::Type>) -> Option<can::Type> {
+    // `new` where the substitution reached, the original where it did not.
+    fn shared(new: Option<can::Type>, old: &Rc<can::Type>) -> Rc<can::Type> {
+        new.map_or_else(|| old.clone(), Rc::new)
+    }
     match tipe {
-        can::Type::Var(name) => map.get(name).cloned().unwrap_or_else(|| tipe.clone()),
-        can::Type::Lambda(arg, result) => can::Type::Lambda(
-            Rc::new(subst_can_type(arg, map)),
-            Rc::new(subst_can_type(result, map)),
-        ),
-        can::Type::Type(home, name, args) => can::Type::Type(
-            home.clone(),
-            name.clone(),
-            Rc::new(args.iter().map(|a| subst_can_type(a, map)).collect()),
-        ),
+        can::Type::Var(name) => map.get(name).cloned(),
+        can::Type::Lambda(arg, result) => {
+            let (new_arg, new_result) = (substituted(arg, map), substituted(result, map));
+            if new_arg.is_none() && new_result.is_none() {
+                return None;
+            }
+            Some(can::Type::Lambda(shared(new_arg, arg), shared(new_result, result)))
+        }
+        can::Type::Type(home, name, args) => {
+            let new_args: Vec<Option<can::Type>> = args.iter().map(|a| substituted(a, map)).collect();
+            if new_args.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(can::Type::Type(
+                home.clone(),
+                name.clone(),
+                Rc::new(
+                    new_args
+                        .into_iter()
+                        .zip(args.iter())
+                        .map(|(new, old)| new.unwrap_or_else(|| old.clone()))
+                        .collect(),
+                ),
+            ))
+        }
         can::Type::Record(fields, ext) => {
-            let new_fields: Vec<(Name, can::Type)> = fields
-                .iter()
-                .map(|(n, t)| (n.clone(), subst_can_type(t, map)))
+            let changed: Vec<Option<can::Type>> =
+                fields.iter().map(|(_, t)| substituted(t, map)).collect();
+            let ext_becomes = ext.as_ref().and_then(|e| map.get(e));
+            if ext_becomes.is_none() && changed.iter().all(Option::is_none) {
+                return None;
+            }
+            let new_fields: Vec<(Name, can::Type)> = changed
+                .into_iter()
+                .zip(fields.iter())
+                .map(|(new, (n, old))| (n.clone(), new.unwrap_or_else(|| old.clone())))
                 .collect();
-            match ext.as_ref().and_then(|e| map.get(e)) {
+            Some(match ext_becomes {
                 None => can::Type::Record(Rc::new(new_fields), ext.clone()),
                 Some(can::Type::Var(n)) => can::Type::Record(Rc::new(new_fields), Some(n.clone())),
                 Some(can::Type::Record(more_fields, ext2)) => {
@@ -240,14 +292,21 @@ pub(crate) fn subst_can_type(tipe: &can::Type, map: &HashMap<Name, can::Type>) -
                     can::Type::Record(Rc::new(merged), ext2.clone())
                 }
                 Some(_) => can::Type::Record(Rc::new(new_fields), ext.clone()),
-            }
+            })
         }
-        can::Type::Unit => can::Type::Unit,
-        can::Type::Tuple(a, b, c) => can::Type::Tuple(
-            Rc::new(subst_can_type(a, map)),
-            Rc::new(subst_can_type(b, map)),
-            c.as_ref().map(|c| Rc::new(subst_can_type(c, map))),
-        ),
+        can::Type::Unit => None,
+        can::Type::Tuple(a, b, c) => {
+            let (new_a, new_b) = (substituted(a, map), substituted(b, map));
+            let new_c = c.as_ref().map(|c| (substituted(c, map), c));
+            if new_a.is_none() && new_b.is_none() && new_c.as_ref().is_none_or(|(new, _)| new.is_none()) {
+                return None;
+            }
+            Some(can::Type::Tuple(
+                shared(new_a, a),
+                shared(new_b, b),
+                new_c.map(|(new, old)| shared(new, old)),
+            ))
+        }
     }
 }
 

@@ -72,6 +72,9 @@ struct Env<'a> {
     ctors: HashMap<Name, CtorInfo>,
     local_types: HashSet<Name>,
     aliases: HashMap<Name, (Vec<Name>, src::Type)>,
+    /// What each local alias without parameters expands to, once it has been
+    /// asked for.
+    expanded: std::cell::RefCell<HashMap<Name, can::Type>>,
     /// Modules reachable under which names (identity plus `as` aliases).
     /// One alias may point at several modules (`import A as X` twice).
     import_names: HashMap<Name, Vec<Name>>,
@@ -467,6 +470,7 @@ pub fn canonicalize_module(
         ctors,
         local_types,
         aliases,
+        expanded: Default::default(),
         import_names,
         exposed_values,
         exposed_types,
