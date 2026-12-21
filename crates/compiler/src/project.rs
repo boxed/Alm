@@ -911,7 +911,7 @@ pub fn compile_project_cached(
     // Every module is its own unit of work — look it up in the cache, or
     // check and generate it — and depends only on the modules it imports, so
     // they run on as many threads as the import graph allows.
-    let jobs = plan_jobs(&modules, &order, &unique_names, scopes.is_package);
+    let jobs = std::sync::Arc::new(plan_jobs(&modules, &order, &unique_names, scopes.is_package));
     // `None` is a cache entry that read cleanly and then would not decode,
     // which should be impossible: do a full build rather than reason about a
     // half-trusted cache.
@@ -921,11 +921,12 @@ pub fn compile_project_cached(
     let compiled_at = started.elapsed();
     if timing::enabled() {
         // The longest chain of modules that each had to wait for the one
-        // before: no number of threads gets a build under this.
+        // before — for its interface, that is, which is all a module waits
+        // for: no number of threads gets a build under this.
         let mut chain = vec![0u64; jobs.len()];
         for (i, job) in jobs.iter().enumerate() {
             let before = job.deps.iter().map(|&dep| chain[dep]).max().unwrap_or(0);
-            chain[i] = before + finished[i].nanos;
+            chain[i] = before + finished[i].front_nanos;
         }
         let ms = |ns: u64| ns as f64 / 1e6;
         eprintln!(
@@ -941,12 +942,22 @@ pub fn compile_project_cached(
         let mut link = (0..jobs.len()).max_by_key(|&i| chain[i]);
         let mut links: Vec<String> = Vec::new();
         while let Some(i) = link {
-            if finished[i].nanos >= 1_000_000 {
-                links.push(format!("{} {:.1}", jobs[i].name, ms(finished[i].nanos)));
+            if finished[i].front_nanos >= 1_000_000 {
+                // When it started, and how long until its interface was out.
+                links.push(format!(
+                    "{} @{:.0}+{:.1}",
+                    jobs[i].name,
+                    ms(finished[i].began_nanos),
+                    ms(finished[i].front_nanos)
+                ));
             }
             link = jobs[i].deps.iter().copied().max_by_key(|&dep| chain[dep]);
         }
         eprintln!("  chain: {}", links.join(" <- "));
+        eprintln!(
+            "  last module done at {:.1} ms",
+            ms(finished.iter().map(|done| done.began_nanos + done.nanos).max().unwrap_or(0))
+        );
         let mut slowest: Vec<(u64, &str)> =
             jobs.iter().zip(&finished).map(|(job, done)| (done.nanos, job.name.as_str())).collect();
         slowest.sort_unstable_by(|a, b| b.cmp(a));
@@ -1043,37 +1054,63 @@ struct Job {
     weight: u64,
 }
 
-/// What a module came to. Plain data again: this is read by other threads.
-struct Finished {
+/// The part of a module's result that the modules importing it wait for:
+/// whether it compiled, and its interface.
+///
+/// Handed over the moment it exists, which is before the module is done. Once
+/// a module has type checked, everything left — generating its JavaScript,
+/// writing its cache entry — is its own business and cannot fail, so the
+/// modules behind it start while that is still going on. What bounds a build
+/// with cores to spare is its longest chain of imports, and this takes about
+/// a third off every link.
+struct Front {
     /// Did not compile, or depends on something that did not.
     failed: bool,
-    errors: Vec<BuildError>,
     interface_hash: u64,
     /// Encoded (`cache::encode_interface`).
     interface: Vec<u8>,
+}
+
+impl Front {
+    fn failed() -> Front {
+        Front { failed: true, interface_hash: 0, interface: Vec::new() }
+    }
+}
+
+/// What a module came to. Plain data again: this is read by other threads.
+struct Finished {
+    /// The module's `Front`, unless it was handed over on the way.
+    front: Option<Front>,
+    /// Did not compile, or depends on something that did not.
+    failed: bool,
+    errors: Vec<BuildError>,
     javascript: String,
     exports: Vec<String>,
     uses_debug: bool,
     warnings: Vec<crate::lint::Warning>,
     /// Came out of the cache rather than being compiled.
     reused: bool,
-    /// How long it took, for `ALM_TIMING`.
+    /// How long it took, for `ALM_TIMING`, and how long until its `Front`.
     nanos: u64,
+    front_nanos: u64,
+    /// When it started, from the start of the build's module phase.
+    began_nanos: u64,
 }
 
 impl Finished {
     fn failed(errors: Vec<BuildError>) -> Finished {
         Finished {
+            front: Some(Front::failed()),
             failed: true,
             errors,
-            interface_hash: 0,
-            interface: Vec::new(),
             javascript: String::new(),
             exports: Vec::new(),
             uses_debug: false,
             warnings: Vec::new(),
             reused: false,
             nanos: 0,
+            front_nanos: 0,
+            began_nanos: 0,
         }
     }
 }
@@ -1161,111 +1198,162 @@ pub(crate) fn job_threads(jobs: usize) -> usize {
 /// Run every job, each once all of its dependencies have finished. Returns
 /// what each came to, in job order, or `None` if a thread found a cache entry
 /// it could not trust.
-fn run_jobs(jobs: &[Job], entries: &Path, fingerprint: u64) -> Option<Vec<Finished>> {
+fn run_jobs(
+    jobs: &std::sync::Arc<Vec<Job>>,
+    entries: &Path,
+    fingerprint: u64,
+) -> Option<Vec<Finished>> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     struct Queue {
         /// Heaviest first; among equals, earliest in the build order.
         ready: BinaryHeap<(u64, Reverse<usize>)>,
-        /// Per job, how many of its dependencies are still running.
+        /// Per job, how many of its dependencies have yet to hand over a front.
         waiting: Vec<usize>,
+        /// Jobs not yet finished.
         remaining: usize,
     }
 
-    /// Tells the other threads to stop if this one unwinds: they would
-    /// otherwise wait forever for work that is never going to be handed out.
-    struct StopOnPanic<'a>(&'a AtomicBool, &'a Condvar);
+    /// What the threads share. Owned by all of them together rather than
+    /// borrowed from this call, because they outlive it: see the end.
+    struct Shared {
+        jobs: Arc<Vec<Job>>,
+        entries: PathBuf,
+        fingerprint: u64,
+        fronts: Vec<OnceLock<Front>>,
+        finished: Mutex<Vec<Option<Finished>>>,
+        queue: Mutex<Queue>,
+        wake: Condvar,
+        stop: AtomicBool,
+        began: std::time::Instant,
+    }
+
+    /// Tells everyone to stop if this thread unwinds: they would otherwise
+    /// wait forever for work that is never going to be handed out.
+    struct StopOnPanic<'a>(&'a Shared);
     impl Drop for StopOnPanic<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
-                self.0.store(true, Ordering::SeqCst);
-                self.1.notify_all();
+                self.0.stop.store(true, Ordering::SeqCst);
+                self.0.wake.notify_all();
             }
         }
     }
 
-    let finished: Vec<OnceLock<Finished>> = jobs.iter().map(|_| OnceLock::new()).collect();
-    let queue = Mutex::new(Queue {
-        ready: jobs
-            .iter()
-            .enumerate()
-            .filter(|(_, job)| job.deps.is_empty())
-            .map(|(i, job)| (job.weight, Reverse(i)))
-            .collect(),
-        waiting: jobs.iter().map(|job| job.deps.len()).collect(),
-        remaining: jobs.len(),
-    });
-    let wake = Condvar::new();
-    let stop = AtomicBool::new(false);
-
-    let work = || {
-        let _guard = StopOnPanic(&stop, &wake);
-        let mut worker = Worker::new(jobs, entries, fingerprint);
+    fn work(shared: &Shared) {
+        let _guard = StopOnPanic(shared);
+        let jobs: &[Job] = &shared.jobs;
+        let mut worker = Worker::new(jobs, &shared.entries, shared.fingerprint);
         loop {
             let index = {
-                let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+                let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if queue.remaining == 0 || stop.load(Ordering::SeqCst) {
+                    if queue.remaining == 0 || shared.stop.load(Ordering::SeqCst) {
                         return;
                     }
                     if let Some((_, Reverse(index))) = queue.ready.pop() {
                         break index;
                     }
-                    queue = wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
             };
             let began = std::time::Instant::now();
-            let Some(mut done) = worker.run(index, &finished) else {
-                stop.store(true, Ordering::SeqCst);
-                wake.notify_all();
+            let front_nanos = std::cell::Cell::new(0u64);
+            // Hand the module's front to the ones waiting on it. Once per
+            // module: by the worker as soon as it has one, or here.
+            let hand_over = |front: Front| {
+                front_nanos.set(began.elapsed().as_nanos() as u64);
+                let _ = shared.fronts[index].set(front);
+                let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let mut woke = false;
+                for &dependent in &jobs[index].dependents {
+                    queue.waiting[dependent] -= 1;
+                    if queue.waiting[dependent] == 0 {
+                        queue.ready.push((jobs[dependent].weight, Reverse(dependent)));
+                        woke = true;
+                    }
+                }
+                drop(queue);
+                if woke {
+                    shared.wake.notify_all();
+                }
+            };
+            let Some(mut done) = worker.run(index, &shared.fronts, &hand_over) else {
+                shared.stop.store(true, Ordering::SeqCst);
+                shared.wake.notify_all();
                 return;
             };
-            done.nanos = began.elapsed().as_nanos() as u64;
-            let _ = finished[index].set(done);
-            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue.remaining -= 1;
-            for &dependent in &jobs[index].dependents {
-                queue.waiting[dependent] -= 1;
-                if queue.waiting[dependent] == 0 {
-                    queue.ready.push((jobs[dependent].weight, Reverse(dependent)));
-                }
+            if let Some(front) = done.front.take() {
+                hand_over(front);
             }
+            done.nanos = began.elapsed().as_nanos() as u64;
+            done.front_nanos = front_nanos.get();
+            done.began_nanos = (began - shared.began).as_nanos() as u64;
+            shared.finished.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(done);
+            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.remaining -= 1;
+            let last = queue.remaining == 0;
             drop(queue);
-            wake.notify_all();
+            if last {
+                shared.wake.notify_all();
+            }
         }
-    };
+    }
+
+    let shared = Arc::new(Shared {
+        jobs: jobs.clone(),
+        entries: entries.to_path_buf(),
+        fingerprint,
+        fronts: jobs.iter().map(|_| OnceLock::new()).collect(),
+        finished: Mutex::new(jobs.iter().map(|_| None).collect()),
+        queue: Mutex::new(Queue {
+            ready: jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.deps.is_empty())
+                .map(|(i, job)| (job.weight, Reverse(i)))
+                .collect(),
+            waiting: jobs.iter().map(|job| job.deps.len()).collect(),
+            remaining: jobs.len(),
+        }),
+        wake: Condvar::new(),
+        stop: AtomicBool::new(false),
+        began: std::time::Instant::now(),
+    });
 
     let threads = job_threads(jobs.len());
     if threads <= 1 {
-        work();
+        work(&shared);
     } else {
-        std::thread::scope(|scope| {
-            for _ in 1..threads {
-                // The checker recurses as deep as the code it reads nests. A
-                // spawned thread's default stack is a quarter of the main
-                // thread's, and a module must not overflow on one and compile
-                // on the other.
-                std::thread::Builder::new()
-                    .stack_size(64 << 20)
-                    .spawn_scoped(scope, &work)
-                    .expect("spawn a build thread");
-            }
-            work();
-        });
+        for _ in 0..threads {
+            let shared = shared.clone();
+            // The checker recurses as deep as the code it reads nests. A
+            // spawned thread's default stack is a quarter of the main
+            // thread's, and a module must not overflow on one and compile
+            // on the other.
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || work(&shared))
+                .expect("spawn a build thread");
+        }
+        // Wait for the work — not for the threads. Each has a few
+        // megabytes of interfaces and type tables to free on its way out,
+        // which nobody needs to stand and watch: the bundle is put together
+        // while they do it.
+        let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while queue.remaining > 0 && !shared.stop.load(Ordering::SeqCst) {
+            queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
-    if stop.load(Ordering::SeqCst) {
+    if shared.stop.load(Ordering::SeqCst) {
         return None;
     }
-    Some(
-        finished
-            .into_iter()
-            .map(|cell| cell.into_inner().expect("every job ran"))
-            .collect(),
-    )
+    let finished = std::mem::take(&mut *shared.finished.lock().unwrap_or_else(|e| e.into_inner()));
+    Some(finished.into_iter().map(|done| done.expect("every job ran")).collect())
 }
 
 /// One thread's side of the build: its own names, and its own copy of every
@@ -1301,11 +1389,12 @@ impl<'a> Worker<'a> {
     fn run(
         &mut self,
         index: usize,
-        finished: &[std::sync::OnceLock<Finished>],
+        fronts: &[std::sync::OnceLock<Front>],
+        hand_over: &dyn Fn(Front),
     ) -> Option<Finished> {
         let jobs = self.jobs;
         let job = &jobs[index];
-        let done = |dep: usize| finished[dep].get().expect("a dependency finishes first");
+        let done = |dep: usize| fronts[dep].get().expect("a dependency's front comes first");
         if job.deps.iter().any(|&dep| done(dep).failed) {
             return Some(Finished::failed(Vec::new()));
         }
@@ -1331,10 +1420,13 @@ impl<'a> Worker<'a> {
             };
             if source_unchanged && hit.deps == deps {
                 return Some(Finished {
+                    front: Some(Front {
+                        failed: false,
+                        interface_hash: hit.interface_hash,
+                        interface: hit.interface.into_bytes(),
+                    }),
                     failed: false,
                     errors: Vec::new(),
-                    interface_hash: hit.interface_hash,
-                    interface: hit.interface.into_bytes(),
                     javascript: hit.javascript,
                     exports: hit.exports.iter().map(|export| export.to_string()).collect(),
                     uses_debug: hit.uses_debug,
@@ -1349,6 +1441,8 @@ impl<'a> Worker<'a> {
                         .collect(),
                     reused: true,
                     nanos: 0,
+                    front_nanos: 0,
+                    began_nanos: 0,
                 });
             }
         }
@@ -1398,6 +1492,13 @@ impl<'a> Worker<'a> {
             return Some(Finished::failed(errors));
         };
 
+        // Type checked: nothing from here on can fail, and nothing from here
+        // on is anything an importing module needs. Let them start.
+        let encoded = cache::encode_interface(&interface);
+        let interface_hash = cache::hash_bytes(&encoded);
+        hand_over(Front { failed: false, interface_hash, interface: encoded });
+        let encoded = &fronts[index].get().expect("handed over just now").interface;
+
         let warnings = timing::lint(|| {
             crate::lint::lint(
                 std::slice::from_ref(&canonical),
@@ -1409,8 +1510,6 @@ impl<'a> Worker<'a> {
         let (javascript, exports) =
             timing::generate(|| generate::module_chunk(&canonical));
 
-        let encoded = cache::encode_interface(&interface);
-        let interface_hash = cache::hash_bytes(&encoded);
         timing::cache(|| {
             cache::store(
                 self.entries,
@@ -1420,7 +1519,7 @@ impl<'a> Worker<'a> {
                     source_hash,
                     deps: &deps,
                     interface_hash,
-                    interface: &encoded,
+                    interface: encoded,
                     javascript: &javascript,
                     exports: &exports,
                     uses_debug,
@@ -1430,16 +1529,17 @@ impl<'a> Worker<'a> {
         });
         self.decoded[index] = Some(interface);
         Some(Finished {
+            front: None,
             failed: false,
             errors: Vec::new(),
-            interface_hash,
-            interface: encoded,
             javascript,
             exports: exports.iter().map(|export| export.to_string()).collect(),
             uses_debug,
             warnings,
             reused: false,
             nanos: 0,
+            front_nanos: 0,
+            began_nanos: 0,
         })
     }
 }
@@ -2701,8 +2801,6 @@ fn read_ahead(entry: &Path, scopes: &Scopes, threads: usize) {
         queue: Vec<(PathBuf, &'a [PathBuf])>,
         /// Every path ever queued.
         claimed: HashSet<PathBuf>,
-        /// `Path::is_file`, remembered.
-        files: HashMap<PathBuf, bool>,
         /// Threads in the middle of a file, which may yet queue more.
         busy: usize,
         done: HashMap<PathBuf, ReadAhead>,
@@ -2724,11 +2822,15 @@ fn read_ahead(entry: &Path, scopes: &Scopes, threads: usize) {
     let shared = Mutex::new(Shared {
         queue: vec![(entry.to_path_buf(), app_search.as_slice())],
         claimed: HashSet::from([entry.to_path_buf()]),
-        files: HashMap::new(),
         busy: 0,
         done: HashMap::new(),
     });
     let wake = Condvar::new();
+    // `Path::is_file`, remembered. Apart from the queue, and read far more
+    // than written: every import is looked for in one directory after
+    // another, and the threads were spending as long waiting for each other
+    // here as they spent parsing.
+    let files: std::sync::RwLock<HashMap<PathBuf, bool>> = Default::default();
 
     let work = || loop {
         let (path, search) = {
@@ -2770,13 +2872,12 @@ fn read_ahead(entry: &Path, scopes: &Scopes, threads: usize) {
             let relative = module_file_name(&Name::from(import.as_str()));
             for dir in search {
                 let candidate = dir.join(&relative);
-                let known = shared.lock().unwrap_or_else(|e| e.into_inner()).files.get(&candidate).copied();
+                let known = files.read().unwrap_or_else(|e| e.into_inner()).get(&candidate).copied();
                 let is_file = known.unwrap_or_else(|| {
                     let is_file = candidate.is_file();
-                    shared
-                        .lock()
+                    files
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .files
                         .insert(candidate.clone(), is_file);
                     is_file
                 });
@@ -2812,7 +2913,7 @@ fn read_ahead(entry: &Path, scopes: &Scopes, threads: usize) {
 
     let shared = shared.into_inner().unwrap_or_else(|e| e.into_inner());
     *scopes.ahead.borrow_mut() = shared.done;
-    scopes.files.borrow_mut().extend(shared.files);
+    scopes.files.borrow_mut().extend(files.into_inner().unwrap_or_else(|e| e.into_inner()));
 }
 
 fn module_file_name(name: &Name) -> String {
