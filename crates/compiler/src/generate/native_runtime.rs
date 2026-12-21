@@ -1188,6 +1188,17 @@ unsafe fn to_vec(xs: u64) -> Vec<u64> {
     out
 }
 
+/// `list_from_slice` for elements that are already in a `Vec` of their own:
+/// the `Vec` becomes the backing, and they are not copied a second time.
+unsafe fn list_from_vec(items: Vec<u64>) -> u64 {
+    if items.is_empty() {
+        return nil();
+    }
+    let len = items.len() as u32;
+    let data = alloc(Value::LBack { hd: 0, buf: items });
+    alloc(Value::List { data, off: 0, len, next: nil() })
+}
+
 /// Build a list from elements in Elm order (head first) as one dense chunk.
 unsafe fn list_from_slice(items: &[u64]) -> u64 {
     if items.is_empty() {
@@ -2668,18 +2679,56 @@ unsafe extern "C" fn list_tail(xs: u64) -> u64 {
         _ => nothing(),
     }
 }
+/// The first `n` elements, as one chunk. Reads no further than it takes: this
+/// copied the whole list first, so taking ten from the front of a list of a
+/// million cost a million.
 #[export_name = "rtb$List$take"]
 unsafe extern "C" fn list_take(n: u64, xs: u64) -> u64 {
-    let count = (as_int(n).max(0) as usize).min(list_len(xs));
-    let mut v = to_vec(xs);
-    v.truncate(count);
-    list_from_slice(&v)
+    let total = list_len(xs);
+    let count = (as_int(n).max(0) as usize).min(total);
+    if count == 0 {
+        return nil();
+    }
+    if count == total {
+        if let Value::List { next, .. } = deref(xs) {
+            if rt_is_nil(*next) {
+                // All of a list that is one chunk already: the list itself.
+                return xs;
+            }
+        }
+    }
+    // The one allocation that can collect comes before anything is borrowed
+    // from the list: the collector takes a pointer to the start of an object
+    // as a root, and a reference into a chunk's backing is not one.
+    let mut out: Vec<u64> = Vec::with_capacity(count);
+    let mut cur = xs;
+    while out.len() < count {
+        let Value::List { data, off, len, next } = deref(cur) else { break };
+        let Value::LBack { buf, .. } = deref(*data) else { break };
+        let taken = (count - out.len()).min(*len as usize);
+        out.extend_from_slice(&buf[*off as usize..*off as usize + taken]);
+        cur = *next;
+    }
+    list_from_vec(out)
 }
+/// The list without its first `n` elements: a view of the chunk the cut falls
+/// in, sharing everything after it. Nothing is copied — this copied the whole
+/// list twice, which made the usual take/drop loop quadratic in time and, with
+/// the copies waiting for a collection, in memory.
 #[export_name = "rtb$List$drop"]
 unsafe extern "C" fn list_drop(n: u64, xs: u64) -> u64 {
-    let v = to_vec(xs);
-    let start = (as_int(n).max(0) as usize).min(v.len());
-    list_from_slice(&v[start..])
+    let mut left = as_int(n).max(0) as usize;
+    let mut cur = xs;
+    while left > 0 {
+        let Value::List { data, off, len, next } = deref(cur) else { break };
+        if left < *len as usize {
+            let skipped = left as u32;
+            return alloc(Value::List { data: *data, off: *off + skipped, len: *len - skipped, next: *next });
+        }
+        left -= *len as usize;
+        cur = *next;
+    }
+    cur
 }
 unsafe extern "C" fn list_partition(is_good: u64, xs: u64) -> u64 {
     let (mut yes, mut no) = (Vec::new(), Vec::new());
