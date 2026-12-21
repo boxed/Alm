@@ -1067,13 +1067,14 @@ struct Front {
     /// Did not compile, or depends on something that did not.
     failed: bool,
     interface_hash: u64,
-    /// Encoded (`cache::encode_interface`).
-    interface: Vec<u8>,
+    /// Encoded (`cache::encode_interface`), and shared with every thread
+    /// that may come to decode it.
+    interface: std::sync::Arc<Vec<u8>>,
 }
 
 impl Front {
     fn failed() -> Front {
-        Front { failed: true, interface_hash: 0, interface: Vec::new() }
+        Front { failed: true, interface_hash: 0, interface: Default::default() }
     }
 }
 
@@ -1423,7 +1424,7 @@ impl<'a> Worker<'a> {
                     front: Some(Front {
                         failed: false,
                         interface_hash: hit.interface_hash,
-                        interface: hit.interface.into_bytes(),
+                        interface: std::sync::Arc::new(hit.interface.into_bytes()),
                     }),
                     failed: false,
                     errors: Vec::new(),
@@ -1468,13 +1469,15 @@ impl<'a> Worker<'a> {
         };
         let source_hash = cache::hash_str(loaded.source());
 
+        // Everything it can reach, as the rule is — but an interface this
+        // thread has not met yet goes in encoded, and is decoded only if the
+        // module turns out to look at it.
         let mut interfaces = Interfaces::with_capacity(job.closure.len());
         for &dep in &job.closure {
-            let interface = match self.decoded[dep].take() {
-                Some(interface) => interface,
-                None => timing::cache(|| cache::decode_interface(&done(dep).interface))?,
-            };
-            interfaces.insert(self.names[dep].clone(), interface);
+            match self.decoded[dep].take() {
+                Some(interface) => interfaces.insert(self.names[dep].clone(), interface),
+                None => interfaces.insert_encoded(self.names[dep].clone(), done(dep).interface.clone()),
+            }
         }
         let mut errors = Vec::new();
         let checked = check_one(
@@ -1485,8 +1488,11 @@ impl<'a> Worker<'a> {
             &mut self.closed,
             &mut errors,
         );
+        if interfaces.is_broken() {
+            return None;
+        }
         for &dep in &job.closure {
-            self.decoded[dep] = interfaces.remove(&self.names[dep]);
+            self.decoded[dep] = interfaces.take_decoded(&self.names[dep]);
         }
         let Some((canonical, interface)) = checked else {
             return Some(Finished::failed(errors));
@@ -1496,7 +1502,7 @@ impl<'a> Worker<'a> {
         // on is anything an importing module needs. Let them start.
         let encoded = cache::encode_interface(&interface);
         let interface_hash = cache::hash_bytes(&encoded);
-        hand_over(Front { failed: false, interface_hash, interface: encoded });
+        hand_over(Front { failed: false, interface_hash, interface: std::sync::Arc::new(encoded) });
         let encoded = &fronts[index].get().expect("handed over just now").interface;
 
         let warnings = timing::lint(|| {

@@ -39,66 +39,68 @@ enum Literal {
 }
 
 /// Where to find the constructors of every union reachable from a module.
-pub struct UnionTable {
-    unions: HashMap<(Name, Name), Alts>,
+///
+/// Looked up as patterns mention them, not gathered up front: a module can
+/// reach thousands of unions and matches on a handful, and listing them all
+/// for every module was a cost that grew with the project instead of with the
+/// module.
+pub struct UnionTable<'a> {
+    module: &'a can::Module,
+    interfaces: &'a Interfaces,
+    found: std::cell::RefCell<HashMap<(Name, Name), Option<Alts>>>,
 }
 
-impl UnionTable {
-    pub fn new(module: &can::Module, interfaces: &Interfaces) -> UnionTable {
-        let mut unions = HashMap::new();
-        for union in &module.unions {
-            unions.insert(
-                (module.name.clone(), union.name.clone()),
-                Rc::new(
-                    union
-                        .ctors
-                        .iter()
-                        .map(|c| (c.name.clone(), c.args.len()))
-                        .collect::<Vec<_>>(),
-                ),
-            );
-        }
-        for (module_name, interface) in interfaces {
-            for union in interface.unions.values() {
-                unions.insert(
-                    (module_name.clone(), union.name.clone()),
-                    Rc::new(
-                        union
-                            .ctors
-                            .iter()
-                            .map(|c| (c.name.clone(), c.args.len()))
-                            .collect::<Vec<_>>(),
-                    ),
-                );
-            }
-        }
-        for union in builtins::UNIONS {
-            unions.insert(
-                (Name::from(union.module), Name::from(union.name)),
-                Rc::new(
-                    union
-                        .ctors
-                        .iter()
-                        .map(|(name, args)| (Name::from(*name), args.len()))
-                        .collect::<Vec<_>>(),
-                ),
-            );
-        }
-        UnionTable { unions }
+impl<'a> UnionTable<'a> {
+    pub fn new(module: &'a can::Module, interfaces: &'a Interfaces) -> UnionTable<'a> {
+        UnionTable { module, interfaces, found: Default::default() }
     }
 
     fn alts(&self, home: &Name, union: &Name, fallback_ctor: &can::Ctor) -> Alts {
-        self.unions
-            .get(&(home.clone(), union.clone()))
-            .cloned()
-            .unwrap_or_else(|| {
-                // An opaque union imported without (..): we know at least
-                // how many constructors it has.
-                Rc::new(vec![(
-                    fallback_ctor.name.clone(),
-                    fallback_ctor.arity as usize,
-                )])
-            })
+        let key = (home.clone(), union.clone());
+        let known = self.found.borrow().get(&key).cloned();
+        let found = known.unwrap_or_else(|| {
+            let found = self.look_up(home, union);
+            self.found.borrow_mut().insert(key, found.clone());
+            found
+        });
+        found.unwrap_or_else(|| {
+            // An opaque union imported without (..): we know at least
+            // how many constructors it has.
+            Rc::new(vec![(
+                fallback_ctor.name.clone(),
+                fallback_ctor.arity as usize,
+            )])
+        })
+    }
+
+    /// A builtin union wins over an interface's, and an interface's over the
+    /// module's own: the order the table used to be filled in, last writer
+    /// winning.
+    fn look_up(&self, home: &Name, union: &Name) -> Option<Alts> {
+        let from = |ctors: &[can::UnionCtor]| {
+            Rc::new(ctors.iter().map(|c| (c.name.clone(), c.args.len())).collect::<Vec<_>>())
+        };
+        if let Some(builtin) = builtins::UNIONS
+            .iter()
+            .find(|u| u.module == home.as_str() && u.name == union.as_str())
+        {
+            return Some(Rc::new(
+                builtin
+                    .ctors
+                    .iter()
+                    .map(|(name, args)| (Name::from(*name), args.len()))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        if let Some(theirs) = self.interfaces.get(home).and_then(|i| i.unions.get(union)) {
+            // An interface files a union under the name it exports it by.
+            return Some(from(&theirs.ctors));
+        }
+        if *home == self.module.name {
+            // The last declaration of a name, as inserting each in turn had it.
+            return self.module.unions.iter().rev().find(|u| u.name == *union).map(|u| from(&u.ctors));
+        }
+        None
     }
 }
 

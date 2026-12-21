@@ -33,4 +33,73 @@ pub struct Interface {
     pub binops: HashMap<Name, BinopDef>,
 }
 
-pub type Interfaces = HashMap<Name, Interface>;
+/// The interfaces a module is compiled against, by module name.
+///
+/// A module is handed the interface of everything it can reach through its
+/// imports, and looks at very few of them: the ones it imports itself, and
+/// whichever others the types it touches come from. In a build an interface
+/// arrives encoded (it crossed a thread, or came out of the cache), so each
+/// one is decoded the first time somebody asks for it and not before. An
+/// application's entry module can reach all three hundred and sixty others,
+/// and decoding every one of them used to cost several times what compiling
+/// the module did.
+#[derive(Default)]
+pub struct Interfaces {
+    slots: HashMap<Name, Slot>,
+    /// An encoded interface would not decode.
+    broken: std::cell::Cell<bool>,
+}
+
+struct Slot {
+    interface: std::cell::OnceCell<Option<Interface>>,
+    /// Empty for an interface that was put in decoded.
+    encoded: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+impl Interfaces {
+    pub fn new() -> Interfaces {
+        Interfaces::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Interfaces {
+        Interfaces { slots: HashMap::with_capacity(capacity), broken: Default::default() }
+    }
+
+    pub fn insert(&mut self, name: Name, interface: Interface) {
+        self.slots.insert(name, Slot { interface: Some(interface).into(), encoded: None });
+    }
+
+    /// An interface as `cache::encode_interface` wrote it, to be decoded if
+    /// it is ever looked at.
+    pub fn insert_encoded(&mut self, name: Name, encoded: std::sync::Arc<Vec<u8>>) {
+        self.slots.insert(name, Slot { interface: Default::default(), encoded: Some(encoded) });
+    }
+
+    pub fn get(&self, name: &Name) -> Option<&Interface> {
+        let slot = self.slots.get(name)?;
+        let interface = slot.interface.get_or_init(|| {
+            let decoded = slot.encoded.as_ref().and_then(|bytes| crate::cache::decode_interface(bytes));
+            if decoded.is_none() {
+                self.broken.set(true);
+            }
+            decoded
+        });
+        interface.as_ref()
+    }
+
+    /// Take `name` out, if it has been decoded: what there is to keep of it.
+    pub fn take_decoded(&mut self, name: &Name) -> Option<Interface> {
+        self.slots.remove(name)?.interface.into_inner().flatten()
+    }
+
+    /// Whether some interface that was asked for would not decode. Whatever
+    /// was concluded without it is not to be trusted.
+    pub fn is_broken(&self) -> bool {
+        self.broken.get()
+    }
+
+    /// Every interface, decoding whichever have not been.
+    pub fn iter(&self) -> impl Iterator<Item = (&Name, &Interface)> {
+        self.slots.keys().filter_map(|name| Some((name, self.get(name)?)))
+    }
+}
