@@ -100,6 +100,9 @@ pub struct Checker<'a> {
     /// the enclosing function's scheme. Monomorphization relies on that
     /// alignment to substitute structurally.
     node_vars: Vec<(Region, Variable)>,
+    /// Each `<`/`>`/`<=`/`>=` application: its region and its left operand's
+    /// type. Resolved into `Checked::scalar_comparisons` at the end.
+    comparisons: Vec<(Region, Variable)>,
     /// Whether to build `node_types` at all — only the monomorphizing
     /// backends read it, and materializing a type per expression is the
     /// single most expensive thing the checker does.
@@ -132,6 +135,8 @@ pub struct Checker<'a> {
 pub struct Checked {
     pub types: HashMap<Name, can::Type>,
     pub node_types: HashMap<Region, can::Type>,
+    /// See `can::Module::scalar_comparisons`, which this is for.
+    pub scalar_comparisons: HashSet<Region>,
 }
 
 /// Check a single module with no user imports (single-file mode).
@@ -151,9 +156,10 @@ pub fn check_module(
 }
 
 /// `want_node_types` builds the per-expression type table that
-/// monomorphization consumes. The JS backend never looks at it, and filling it
-/// in costs more than the rest of type checking put together, so a JS build
-/// asks for it to be skipped.
+/// monomorphization consumes. The JS backend never looks at it — the one thing
+/// it wants to know about expression types is `Checked::scalar_comparisons`,
+/// which is always computed — and filling it in is a quarter of type checking,
+/// so a JS build asks for it to be skipped.
 pub fn check_module_with(
     module: &can::Module,
     interfaces: &Interfaces,
@@ -220,6 +226,7 @@ pub fn check_module_with(
         let_depth: 0,
         errors: Vec::new(),
         node_vars: Vec::new(),
+        comparisons: Vec::new(),
         want_node_types,
         node_types: HashMap::new(),
     };
@@ -285,9 +292,19 @@ pub fn check_module_with(
         for (name, tipe) in manager_types {
             types.insert(name, tipe);
         }
+        // Asked only now, with every definition checked: a comparison's
+        // operand is a scalar if that is what its variable finally resolved
+        // to, and one left polymorphic (`comparable`) is still a variable.
+        let comparisons = std::mem::take(&mut checker.comparisons);
+        let scalar_comparisons = comparisons
+            .into_iter()
+            .filter(|&(_, operand)| checker.is_scalar(operand))
+            .map(|(region, _)| region)
+            .collect();
         Ok(Checked {
             types,
             node_types: checker.node_types,
+            scalar_comparisons,
         })
     } else {
         Err(sorted(checker.errors))
@@ -1687,6 +1704,25 @@ impl Checker<'_> {
         )))
     }
 
+    /// Whether a variable resolved to `Int`, `Float`, `Char` or `String` —
+    /// the types JavaScript's own `<` orders the way `_Utils_cmp` does.
+    fn is_scalar(&mut self, var: Variable) -> bool {
+        let root = self.pool.find(var);
+        match self.pool.content(root) {
+            Content::Structure(FlatType::App(home, name, args)) => {
+                args.is_empty()
+                    && matches!(
+                        (home.as_str(), name.as_str()),
+                        ("Basics", "Int")
+                            | ("Basics", "Float")
+                            | ("Char", "Char")
+                            | ("String", "String")
+                    )
+            }
+            _ => false,
+        }
+    }
+
     // EXPRESSIONS
 
     fn infer_expr(&mut self, expr: &can::Expr) -> Infer<Variable> {
@@ -1798,6 +1834,9 @@ impl Checker<'_> {
                 let (left_param, rest) = self.peel_arrow(func_var);
                 let (right_param, result) = self.peel_arrow(rest);
                 let left_var = self.infer_expr(left)?;
+                if matches!(op.as_str(), "<" | ">" | "<=" | ">=") {
+                    self.comparisons.push((region, left_var));
+                }
                 self.unify_expr(
                     left_param,
                     left_var,

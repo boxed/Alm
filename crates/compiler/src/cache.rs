@@ -29,7 +29,7 @@ use crate::reporting::Report;
 
 /// Bump when anything about the format — or about what the fields *mean* —
 /// changes. Old entries then miss instead of being misread.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 4] = b"ALMC";
 
 /// The cache directory for a project. Versioned, so a format change starts a
@@ -82,7 +82,7 @@ pub fn hash_str(text: &str) -> u64 {
     h.finish()
 }
 
-fn hash_bytes(bytes: &[u8]) -> u64 {
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
@@ -123,10 +123,29 @@ impl LazyInterface {
     /// Decode it. Returns `None` if the bytes do not parse, which the caller
     /// must treat as a cache miss like any other.
     pub fn decode(&self) -> Option<Interface> {
-        let mut r = Reader { bytes: &self.bytes, at: 0 };
-        let interface = r.interface()?;
-        (r.at == self.bytes.len()).then_some(interface)
+        decode_interface(&self.bytes)
     }
+
+    /// The encoding itself, for handing to whoever will decode it.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// An interface as bytes. This is what a cache entry holds, what dependents
+/// hash, and — since an `Interface` is built on `Rc` and cannot leave the
+/// thread that made it — how one crosses to another thread.
+pub fn encode_interface(interface: &Interface) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.interface(interface);
+    w.bytes
+}
+
+/// The inverse of `encode_interface`; `None` if the bytes are not exactly one.
+pub fn decode_interface(bytes: &[u8]) -> Option<Interface> {
+    let mut r = Reader { bytes, at: 0 };
+    let interface = r.interface()?;
+    (r.at == bytes.len()).then_some(interface)
 }
 
 /// Where a module's entry lives. Keyed by the module's canonical *path*, not
@@ -165,9 +184,7 @@ pub fn load(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Entry> {
 /// Serialize an interface on its own, to hash it. Dependents record this hash,
 /// so it has to be exactly what `store` writes.
 pub fn interface_hash(interface: &Interface) -> u64 {
-    let mut w = Writer::default();
-    w.interface(interface);
-    hash_bytes(&w.bytes)
+    hash_bytes(&encode_interface(interface))
 }
 
 /// What `store` writes. Separate from `Entry` because a fresh build has a real
@@ -177,7 +194,9 @@ pub struct Stored<'a> {
     pub source_hash: u64,
     pub deps: &'a [(Name, u64)],
     pub interface_hash: u64,
-    pub interface: &'a Interface,
+    /// Already encoded (`encode_interface`): the caller needed the bytes for
+    /// the hash anyway.
+    pub interface: &'a [u8],
     pub javascript: &'a str,
     pub exports: &'a [Name],
     pub uses_debug: bool,
@@ -195,7 +214,7 @@ pub fn store(dir: &Path, module_path: &Path, fingerprint: u64, entry: &Stored) {
         w.u64(*hash);
     });
     w.u64(entry.interface_hash);
-    w.interface(entry.interface);
+    w.bytes.extend_from_slice(entry.interface);
     w.string(entry.javascript);
     w.vec(entry.exports, |w, name| w.name(name));
     w.u8(entry.uses_debug as u8);
@@ -747,6 +766,8 @@ pub struct CheckEntry {
     pub types: HashMap<Name, can::Type>,
     /// Every expression's type, keyed by source region.
     pub node_types: HashMap<Region, can::Type>,
+    /// `can::Module::scalar_comparisons`, which the checker also produces.
+    pub scalar_comparisons: HashSet<Region>,
 }
 
 pub struct CheckStored<'a> {
@@ -755,6 +776,7 @@ pub struct CheckStored<'a> {
     pub interface_hash: u64,
     pub types: &'a HashMap<Name, can::Type>,
     pub node_types: &'a HashMap<Region, can::Type>,
+    pub scalar_comparisons: &'a HashSet<Region>,
 }
 
 /// Types are written once each and referred to by index afterwards.
@@ -913,6 +935,7 @@ pub fn load_check(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Ch
         .into_iter()
         .map(|(region, i)| Some((region, built.get(i as usize)?.clone())))
         .collect::<Option<HashMap<_, _>>>()?;
+    let scalar_comparisons = r.vec(|r| r.region())?.into_iter().collect();
 
     (r.at == bytes.len()).then_some(CheckEntry {
         source_hash,
@@ -920,6 +943,7 @@ pub fn load_check(dir: &Path, module_path: &Path, fingerprint: u64) -> Option<Ch
         interface_hash,
         types,
         node_types,
+        scalar_comparisons,
     })
 }
 
@@ -1001,6 +1025,9 @@ pub fn store_check(dir: &Path, module_path: &Path, fingerprint: u64, entry: &Che
         w.region(region);
         w.u32(*at);
     });
+    let mut comparisons: Vec<&Region> = entry.scalar_comparisons.iter().collect();
+    comparisons.sort();
+    w.vec(&comparisons, |w, region| w.region(region));
 
     write_atomically(dir, &entry_path(dir, module_path), &w.bytes);
 }

@@ -11,7 +11,16 @@ fn main() {
     let path = Path::new(&entry);
     let wasm = std::env::var("ALM_PROFILE_TARGET").as_deref() == Ok("wasm-gc");
     let out = std::env::temp_dir().join("alm-profile-out.wasm");
+    // `ALM_PROFILE_EDIT=<file>` appends a comment to that file before each
+    // run, so with the cache on every run recompiles just that module: a way
+    // to put one slow module under the profiler without the rest of the build.
+    let edit = std::env::var_os("ALM_PROFILE_EDIT");
     for i in 0..runs {
+        if let Some(file) = &edit {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(file).expect("open the file to edit");
+            writeln!(f, "-- profile run {i}").unwrap();
+        }
         let result = if wasm {
             alm_compiler::project::compile_project_wasmgc(path, &out, false).map(|_| String::new())
         } else {

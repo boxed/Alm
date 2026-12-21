@@ -330,7 +330,8 @@ pub fn compile_project_uncached(
     optimize: bool,
 ) -> Result<(String, Vec<crate::lint::Warning>), Vec<BuildError>> {
     let dce = dce_wanted();
-    let checked = check_project_cached(entry, true, false)?;
+    // No per-expression types: only monomorphization reads those.
+    let checked = check_project_cached(entry, false, false)?;
     if optimize {
         let offenders = crate::debug_uses::modules_using_debug(&checked.modules);
         if !offenders.is_empty() {
@@ -344,7 +345,7 @@ pub fn compile_project_uncached(
     let warnings = timing::lint(|| crate::lint::lint(&checked.modules, &checked.sources));
     Ok((
         timing::generate(|| {
-            let js = generate::generate_project_typed(&checked.modules, checked.node_types, dce);
+            let js = generate::generate_project_typed(&checked.modules, dce);
             for_release(js, optimize)
         }),
         warnings,
@@ -410,11 +411,11 @@ pub fn compile_project_live(
             .map(|(name, (path, src))| (name.clone(), (path.display().to_string(), src.clone())))
             .collect();
         let (js, map) =
-            generate::generate_project_typed_mapped(&checked.modules, checked.node_types, &sources);
+            generate::generate_project_typed_mapped(&checked.modules, &sources);
         (js, Some(map))
     } else {
         let dce = std::env::var_os("ALM_NO_DCE").is_none();
-        let js = generate::generate_project_typed(&checked.modules, checked.node_types, dce);
+        let js = generate::generate_project_typed(&checked.modules, dce);
         (for_release(js, optimize), None)
     };
     Ok(LiveBuild { javascript, source_map, model_fingerprint, warnings })
@@ -520,7 +521,7 @@ pub fn compile_project_source_maps(
         .collect();
     let warnings = timing::lint(|| crate::lint::lint(&checked.modules, &checked.sources));
     let (js, map) =
-        generate::generate_project_typed_mapped(&checked.modules, checked.node_types, &sources);
+        generate::generate_project_typed_mapped(&checked.modules, &sources);
     Ok((js, map, warnings))
 }
 
@@ -832,149 +833,69 @@ pub fn compile_project_cached(
     // re-resolved. On a 360-module project that is most of what an incremental
     // build would otherwise spend its time on.
     let entries = cache::entries_dir(&dir, "js");
+    let started = std::time::Instant::now();
     let graph = timing::cache(|| cache::load_graph(&dir, cache::fingerprint(&[])));
     let Loaded { modules, order, unique_names, entry_key: _ } =
         load_and_order_with(entry, &scopes, graph.as_ref())?;
+    let loaded_at = started.elapsed();
 
-    let mut interfaces = Interfaces::new();
-    // Interfaces read from the cache, still encoded. They are only needed to
-    // check *other* modules against, so a build where nothing changed never
-    // decodes one; the first module that has to be re-checked drains these.
-    let mut pending: Vec<(Name, cache::LazyInterface)> = Vec::new();
-    let mut interface_hashes: HashMap<Name, u64> = HashMap::new();
+    // Every module is its own unit of work — look it up in the cache, or
+    // check and generate it — and depends only on the modules it imports, so
+    // they run on as many threads as the import graph allows.
+    let jobs = plan_jobs(&modules, &order, &unique_names, scopes.is_package);
+    // `None` is a cache entry that read cleanly and then would not decode,
+    // which should be impossible: do a full build rather than reason about a
+    // half-trusted cache.
+    let Some(finished) = run_jobs(&jobs, &entries, fingerprint) else {
+        return compile_project_uncached(entry, optimize);
+    };
+    let compiled_at = started.elapsed();
+    if timing::enabled() {
+        // The longest chain of modules that each had to wait for the one
+        // before: no number of threads gets a build under this.
+        let mut chain = vec![0u64; jobs.len()];
+        for (i, job) in jobs.iter().enumerate() {
+            let before = job.deps.iter().map(|&dep| chain[dep]).max().unwrap_or(0);
+            chain[i] = before + finished[i].nanos;
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        eprintln!(
+            "── alm build ── load {:.1} ms, modules {:.1} ms on {} threads \
+             (work {:.1} ms, longest chain {:.1} ms)",
+            ms(loaded_at.as_nanos() as u64),
+            ms((compiled_at - loaded_at).as_nanos() as u64),
+            job_threads(jobs.len()),
+            ms(finished.iter().map(|done| done.nanos).sum()),
+            ms(chain.iter().copied().max().unwrap_or(0)),
+        );
+        let mut slowest: Vec<(u64, &str)> =
+            jobs.iter().zip(&finished).map(|(job, done)| (done.nanos, job.name.as_str())).collect();
+        slowest.sort_unstable_by(|a, b| b.cmp(a));
+        for (nanos, name) in slowest.iter().take(8) {
+            eprintln!("  {:>7.1} ms  {name}", ms(*nanos));
+        }
+    }
+
+    // Put together in dependency order, whatever order the modules finished
+    // in, so the bundle and the reports do not depend on scheduling.
     let mut chunks: Vec<(Name, String, Vec<Name>)> = Vec::new();
     let mut warnings: Vec<crate::lint::Warning> = Vec::new();
     let mut debug_users: Vec<Name> = Vec::new();
     let mut build_errors: Vec<BuildError> = Vec::new();
-    let mut failed: HashSet<PathBuf> = HashSet::new();
     let mut reused = 0usize;
-
-    for path in &order {
-        let source_module = &modules[path];
-        if source_module.imports.iter().any(|(_, dep)| failed.contains(dep)) {
-            failed.insert(path.clone());
+    for (job, done) in jobs.iter().zip(finished) {
+        build_errors.extend(done.errors);
+        if done.failed {
             continue;
         }
-        let name = unique_names[path].clone();
-
-        // What this module was, or would be, compiled against. Sorted so the
-        // comparison does not depend on the order imports happen to be listed.
-        let mut deps: Vec<(Name, u64)> = source_module
-            .imports
-            .iter()
-            .filter_map(|(_, dep)| {
-                let dep_name = unique_names.get(dep)?;
-                Some((dep_name.clone(), *interface_hashes.get(dep_name)?))
-            })
-            .collect();
-        deps.sort();
-        deps.dedup();
-        let hit = timing::cache(|| cache::load(&entries, path, fingerprint));
-        // A module the graph cache vouched for was never read, so there is no
-        // text to hash: its timestamp and length already stood in for that.
-        // Hashing every source every build was itself a measurable cost.
-        let source_unchanged = match (&source_module.parsed, &hit) {
-            (None, Some(_)) => true,
-            (Some(parsed), Some(h)) => h.source_hash == cache::hash_str(&parsed.source),
-            _ => false,
-        };
-
-        if let Some(hit) = hit {
-            if source_unchanged && hit.deps == deps {
-                pending.push((name.clone(), hit.interface));
-                interface_hashes.insert(name.clone(), hit.interface_hash);
-                chunks.push((name.clone(), hit.javascript, hit.exports));
-                if hit.uses_debug {
-                    debug_users.push(name.clone());
-                }
-                warnings.extend(hit.warnings.into_iter().map(|report| crate::lint::Warning {
-                    path: source_module.path.clone(),
-                    source: source_module.source().to_string(),
-                    report,
-                }));
-                reused += 1;
-                continue;
-            }
-        }
-
-        // About to check a module, so the interfaces held back until now are
-        // needed. A decode failure here means an entry that read cleanly does
-        // not parse on second look, which should be impossible — fall back to a
-        // full build rather than reason about a half-trusted cache.
-        for (pending_name, lazy) in pending.drain(..) {
-            match lazy.decode() {
-                Some(interface) => {
-                    interfaces.insert(pending_name, interface);
-                }
-                None => return compile_project_uncached(entry, optimize),
-            }
-        }
-
-        // This module has to be recompiled. If the graph cache vouched for its
-        // text it was never read — unchanged text is not unchanged *meaning*,
-        // and a dependency moved under it — so read it now.
-        let materialized;
-        let source_module = match source_module.parsed {
-            Some(_) => source_module,
-            None => match read_and_parse(source_module, &scopes) {
-                Ok(loaded) => {
-                    materialized = loaded;
-                    &materialized
-                }
-                Err(error) => {
-                    build_errors.push(error.in_module(&name));
-                    failed.insert(path.clone());
-                    continue;
-                }
-            },
-        };
-        let source_hash = cache::hash_str(source_module.source());
-
-        let Some((canonical, interface, node_types)) =
-            check_one(source_module, &name, &unique_names, &interfaces, &mut build_errors)
-        else {
-            failed.insert(path.clone());
-            continue;
-        };
-
-        let module_warnings = timing::lint(|| {
-            crate::lint::lint(
-                std::slice::from_ref(&canonical),
-                &HashMap::from([(
-                    name.clone(),
-                    (source_module.path.clone(), source_module.source().to_string()),
-                )]),
-            )
-        });
-        let uses_debug = !crate::debug_uses::modules_using_debug(std::slice::from_ref(&canonical))
-            .is_empty();
-        let (javascript, exports) =
-            timing::generate(|| generate::module_chunk(&canonical, node_types));
-
-        let hash = cache::interface_hash(&interface);
-        timing::cache(|| cache::store(
-            &entries,
-            path,
-            fingerprint,
-            &cache::Stored {
-                source_hash,
-                deps: &deps,
-                interface_hash: hash,
-                interface: &interface,
-                javascript: &javascript,
-                exports: &exports,
-                uses_debug,
-                warnings: &module_warnings.iter().map(|w| w.report.clone()).collect::<Vec<_>>(),
-            },
-        ));
-
-        interfaces.insert(name.clone(), interface);
-        interface_hashes.insert(name.clone(), hash);
-        chunks.push((name.clone(), javascript, exports));
-        warnings.extend(module_warnings);
-        if uses_debug {
+        let name = Name::from(job.name.as_str());
+        let exports = done.exports.iter().map(|export| Name::from(export.as_str())).collect();
+        chunks.push((name.clone(), done.javascript, exports));
+        warnings.extend(done.warnings);
+        if done.uses_debug {
             debug_users.push(name);
         }
+        reused += done.reused as usize;
     }
 
     if !build_errors.is_empty() {
@@ -996,6 +917,433 @@ pub fn compile_project_cached(
     ))
 }
 
+// ------------------------------------------------------------ parallel build
+//
+// A module needs only the interfaces of what it imports, so modules that do not
+// depend on each other can be compiled at the same time. What makes that less
+// than obvious here is that nothing the compiler builds can cross a thread:
+// `Name` is an `Rc<str>`, and it is inside every AST, type and interface.
+//
+// So the threads share nothing. Each is handed plain data — a path, the source
+// text, names as strings — and builds its own AST from it; an interface crosses
+// as the bytes the cache already knows how to write, and each thread decodes
+// the ones it needs into its own copy. That costs a second parse and a decode
+// per thread, both small next to type checking, and in exchange no reference
+// count is ever touched by two threads: making `Name` atomic instead would have
+// every thread incrementing the same `"Basics"` and `"List"`, which is the
+// classic way to make eight cores run like two.
+
+/// One module's worth of work, as data a thread can be handed.
+struct Job {
+    path: PathBuf,
+    /// The project-unique name (`unique_names`), as the bundle spells it.
+    name: String,
+    declared_name: String,
+    /// Written import name and the file it resolved to.
+    imports: Vec<(String, PathBuf)>,
+    matched_dir: PathBuf,
+    /// The text, when the loader read it. Absent for a module the graph cache
+    /// vouched for, which is read only if it turns out to need recompiling.
+    source: Option<String>,
+    /// Bundled modules parse under package rules whatever the project is.
+    package_syntax: bool,
+    /// Imports, as indexes into the build order. Sorted, no repeats.
+    deps: Vec<usize>,
+    /// Everything reachable through imports: the interfaces it is checked
+    /// against. Exactly these, so what a module sees — and so what it compiles
+    /// to — cannot depend on which unrelated modules happened to finish first.
+    closure: Vec<usize>,
+    dependents: Vec<usize>,
+    /// How much work is queued behind this module: its own size plus the
+    /// heaviest chain of dependents. Ready modules run heaviest first, which
+    /// keeps the longest chain moving instead of leaving it for last.
+    weight: u64,
+}
+
+/// What a module came to. Plain data again: this is read by other threads.
+struct Finished {
+    /// Did not compile, or depends on something that did not.
+    failed: bool,
+    errors: Vec<BuildError>,
+    interface_hash: u64,
+    /// Encoded (`cache::encode_interface`).
+    interface: Vec<u8>,
+    javascript: String,
+    exports: Vec<String>,
+    uses_debug: bool,
+    warnings: Vec<crate::lint::Warning>,
+    /// Came out of the cache rather than being compiled.
+    reused: bool,
+    /// How long it took, for `ALM_TIMING`.
+    nanos: u64,
+}
+
+impl Finished {
+    fn failed(errors: Vec<BuildError>) -> Finished {
+        Finished {
+            failed: true,
+            errors,
+            interface_hash: 0,
+            interface: Vec::new(),
+            javascript: String::new(),
+            exports: Vec::new(),
+            uses_debug: false,
+            warnings: Vec::new(),
+            reused: false,
+            nanos: 0,
+        }
+    }
+}
+
+fn plan_jobs(
+    modules: &HashMap<PathBuf, LoadedModule>,
+    order: &[PathBuf],
+    unique_names: &HashMap<PathBuf, Name>,
+    is_package: bool,
+) -> Vec<Job> {
+    let index: HashMap<&PathBuf, usize> = order.iter().enumerate().map(|(i, p)| (p, i)).collect();
+    let words = order.len().div_ceil(64);
+    // reach[i]: the modules `i` can see, one bit each. `order` lists
+    // dependencies first, so every row a module needs is already there.
+    let mut reach: Vec<Vec<u64>> = Vec::with_capacity(order.len());
+    let mut jobs: Vec<Job> = Vec::with_capacity(order.len());
+    for (i, path) in order.iter().enumerate() {
+        let module = &modules[path];
+        let mut deps: Vec<usize> = module
+            .import_paths()
+            .filter_map(|import| index.get(import).copied())
+            .filter(|&dep| dep < i)
+            .collect();
+        deps.sort_unstable();
+        deps.dedup();
+        let mut bits = vec![0u64; words];
+        for &dep in &deps {
+            for (word, seen) in bits.iter_mut().zip(&reach[dep]) {
+                *word |= seen;
+            }
+            bits[dep / 64] |= 1 << (dep % 64);
+        }
+        let closure = (0..i).filter(|dep| bits[dep / 64] >> (dep % 64) & 1 == 1).collect();
+        reach.push(bits);
+        jobs.push(Job {
+            path: path.clone(),
+            name: unique_names[path].to_string(),
+            declared_name: module.declared_name.to_string(),
+            imports: module
+                .imports
+                .iter()
+                .map(|(written, file)| (written.to_string(), file.clone()))
+                .collect(),
+            matched_dir: module.matched_dir.clone(),
+            source: module.parsed.as_ref().map(|parsed| parsed.source.clone()),
+            package_syntax: is_package || bundled_key(path).is_some(),
+            deps,
+            closure,
+            dependents: Vec::new(),
+            // A module that was not read is one the cache will most likely
+            // answer for, which costs next to nothing.
+            weight: module.parsed.as_ref().map_or(1, |parsed| parsed.source.len() as u64 + 1),
+        });
+    }
+    for i in 0..jobs.len() {
+        for at in 0..jobs[i].deps.len() {
+            let dep = jobs[i].deps[at];
+            jobs[dep].dependents.push(i);
+        }
+    }
+    for i in (0..jobs.len()).rev() {
+        let behind = jobs[i].dependents.iter().map(|&d| jobs[d].weight).max().unwrap_or(0);
+        jobs[i].weight += behind;
+    }
+    jobs
+}
+
+/// How many threads to build on: every core by default, `ALM_JOBS` to say
+/// otherwise (`ALM_JOBS=1` builds on the calling thread alone).
+fn job_threads(jobs: usize) -> usize {
+    let wanted = std::env::var("ALM_JOBS")
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    wanted.min(jobs).max(1)
+}
+
+/// Run every job, each once all of its dependencies have finished. Returns
+/// what each came to, in job order, or `None` if a thread found a cache entry
+/// it could not trust.
+fn run_jobs(jobs: &[Job], entries: &Path, fingerprint: u64) -> Option<Vec<Finished>> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Queue {
+        /// Heaviest first; among equals, earliest in the build order.
+        ready: BinaryHeap<(u64, Reverse<usize>)>,
+        /// Per job, how many of its dependencies are still running.
+        waiting: Vec<usize>,
+        remaining: usize,
+    }
+
+    /// Tells the other threads to stop if this one unwinds: they would
+    /// otherwise wait forever for work that is never going to be handed out.
+    struct StopOnPanic<'a>(&'a AtomicBool, &'a Condvar);
+    impl Drop for StopOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(true, Ordering::SeqCst);
+                self.1.notify_all();
+            }
+        }
+    }
+
+    let finished: Vec<OnceLock<Finished>> = jobs.iter().map(|_| OnceLock::new()).collect();
+    let queue = Mutex::new(Queue {
+        ready: jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| job.deps.is_empty())
+            .map(|(i, job)| (job.weight, Reverse(i)))
+            .collect(),
+        waiting: jobs.iter().map(|job| job.deps.len()).collect(),
+        remaining: jobs.len(),
+    });
+    let wake = Condvar::new();
+    let stop = AtomicBool::new(false);
+
+    let work = || {
+        let _guard = StopOnPanic(&stop, &wake);
+        let mut worker = Worker::new(jobs, entries, fingerprint);
+        loop {
+            let index = {
+                let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if queue.remaining == 0 || stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some((_, Reverse(index))) = queue.ready.pop() {
+                        break index;
+                    }
+                    queue = wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let began = std::time::Instant::now();
+            let Some(mut done) = worker.run(index, &finished) else {
+                stop.store(true, Ordering::SeqCst);
+                wake.notify_all();
+                return;
+            };
+            done.nanos = began.elapsed().as_nanos() as u64;
+            let _ = finished[index].set(done);
+            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.remaining -= 1;
+            for &dependent in &jobs[index].dependents {
+                queue.waiting[dependent] -= 1;
+                if queue.waiting[dependent] == 0 {
+                    queue.ready.push((jobs[dependent].weight, Reverse(dependent)));
+                }
+            }
+            drop(queue);
+            wake.notify_all();
+        }
+    };
+
+    let threads = job_threads(jobs.len());
+    if threads <= 1 {
+        work();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                // The checker recurses as deep as the code it reads nests. A
+                // spawned thread's default stack is a quarter of the main
+                // thread's, and a module must not overflow on one and compile
+                // on the other.
+                std::thread::Builder::new()
+                    .stack_size(64 << 20)
+                    .spawn_scoped(scope, &work)
+                    .expect("spawn a build thread");
+            }
+            work();
+        });
+    }
+
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(
+        finished
+            .into_iter()
+            .map(|cell| cell.into_inner().expect("every job ran"))
+            .collect(),
+    )
+}
+
+/// One thread's side of the build: its own names, and its own copy of every
+/// interface it has needed so far.
+struct Worker<'a> {
+    jobs: &'a [Job],
+    entries: &'a Path,
+    fingerprint: u64,
+    names: Vec<Name>,
+    unique_names: HashMap<PathBuf, Name>,
+    decoded: Vec<Option<crate::interface::Interface>>,
+}
+
+impl<'a> Worker<'a> {
+    fn new(jobs: &'a [Job], entries: &'a Path, fingerprint: u64) -> Worker<'a> {
+        let names: Vec<Name> = jobs.iter().map(|job| Name::from(job.name.as_str())).collect();
+        Worker {
+            jobs,
+            entries,
+            fingerprint,
+            unique_names: jobs.iter().zip(&names).map(|(job, name)| (job.path.clone(), name.clone())).collect(),
+            names,
+            decoded: jobs.iter().map(|_| None).collect(),
+        }
+    }
+
+    /// Compile one module, or take it from the cache. `None` only for a cache
+    /// entry that will not decode.
+    fn run(
+        &mut self,
+        index: usize,
+        finished: &[std::sync::OnceLock<Finished>],
+    ) -> Option<Finished> {
+        let jobs = self.jobs;
+        let job = &jobs[index];
+        let done = |dep: usize| finished[dep].get().expect("a dependency finishes first");
+        if job.deps.iter().any(|&dep| done(dep).failed) {
+            return Some(Finished::failed(Vec::new()));
+        }
+        let name = self.names[index].clone();
+
+        // What this module was, or would be, compiled against. Sorted so the
+        // comparison does not depend on the order imports happen to be listed.
+        let mut deps: Vec<(Name, u64)> = job
+            .deps
+            .iter()
+            .map(|&dep| (self.names[dep].clone(), done(dep).interface_hash))
+            .collect();
+        deps.sort();
+
+        if let Some(hit) = timing::cache(|| cache::load(self.entries, &job.path, self.fingerprint)) {
+            // A module the graph cache vouched for was never read, so there is
+            // no text to hash: its timestamp and length already stood in for
+            // that. Hashing every source every build was itself a measurable
+            // cost.
+            let source_unchanged = match &job.source {
+                None => true,
+                Some(text) => hit.source_hash == cache::hash_str(text),
+            };
+            if source_unchanged && hit.deps == deps {
+                return Some(Finished {
+                    failed: false,
+                    errors: Vec::new(),
+                    interface_hash: hit.interface_hash,
+                    interface: hit.interface.into_bytes(),
+                    javascript: hit.javascript,
+                    exports: hit.exports.iter().map(|export| export.to_string()).collect(),
+                    uses_debug: hit.uses_debug,
+                    warnings: hit
+                        .warnings
+                        .into_iter()
+                        .map(|report| crate::lint::Warning {
+                            path: job.path.clone(),
+                            source: job.source.clone().unwrap_or_default(),
+                            report,
+                        })
+                        .collect(),
+                    reused: true,
+                    nanos: 0,
+                });
+            }
+        }
+
+        // This module has to be compiled, so this thread needs an AST of its
+        // own. If the graph cache vouched for the text it was never read —
+        // unchanged text is not unchanged *meaning*, and a dependency moved
+        // under it — so read it now.
+        let known = LoadedModule {
+            path: job.path.clone(),
+            declared_name: Name::from(job.declared_name.as_str()),
+            imports: job
+                .imports
+                .iter()
+                .map(|(written, file)| (Name::from(written.as_str()), file.clone()))
+                .collect(),
+            matched_dir: job.matched_dir.clone(),
+            parsed: None,
+        };
+        let loaded = match parse_for_job(known, job.source.as_deref(), job.package_syntax) {
+            Ok(loaded) => loaded,
+            Err(error) => return Some(Finished::failed(vec![error.in_module(&name)])),
+        };
+        let source_hash = cache::hash_str(loaded.source());
+
+        let mut interfaces = Interfaces::with_capacity(job.closure.len());
+        for &dep in &job.closure {
+            let interface = match self.decoded[dep].take() {
+                Some(interface) => interface,
+                None => timing::cache(|| cache::decode_interface(&done(dep).interface))?,
+            };
+            interfaces.insert(self.names[dep].clone(), interface);
+        }
+        let mut errors = Vec::new();
+        let checked = check_one(&loaded, &name, &self.unique_names, &interfaces, &mut errors);
+        for &dep in &job.closure {
+            self.decoded[dep] = interfaces.remove(&self.names[dep]);
+        }
+        let Some((canonical, interface)) = checked else {
+            return Some(Finished::failed(errors));
+        };
+
+        let warnings = timing::lint(|| {
+            crate::lint::lint(
+                std::slice::from_ref(&canonical),
+                &HashMap::from([(name.clone(), (loaded.path.clone(), loaded.source().to_string()))]),
+            )
+        });
+        let uses_debug = !crate::debug_uses::modules_using_debug(std::slice::from_ref(&canonical))
+            .is_empty();
+        let (javascript, exports) =
+            timing::generate(|| generate::module_chunk(&canonical));
+
+        let encoded = cache::encode_interface(&interface);
+        let interface_hash = cache::hash_bytes(&encoded);
+        timing::cache(|| {
+            cache::store(
+                self.entries,
+                &job.path,
+                self.fingerprint,
+                &cache::Stored {
+                    source_hash,
+                    deps: &deps,
+                    interface_hash,
+                    interface: &encoded,
+                    javascript: &javascript,
+                    exports: &exports,
+                    uses_debug,
+                    warnings: &warnings.iter().map(|w| w.report.clone()).collect::<Vec<_>>(),
+                },
+            )
+        });
+        self.decoded[index] = Some(interface);
+        Some(Finished {
+            failed: false,
+            errors: Vec::new(),
+            interface_hash,
+            interface: encoded,
+            javascript,
+            exports: exports.iter().map(|export| export.to_string()).collect(),
+            uses_debug,
+            warnings,
+            reused: false,
+            nanos: 0,
+        })
+    }
+}
+
 /// Either a real problem with the project, or a signal that the cached graph
 /// has moved on and the load should be redone without it.
 enum LoadError {
@@ -1015,16 +1363,36 @@ impl From<BuildError> for LoadError {
 /// vouches for a file whose timestamp and length match what it recorded, so the
 /// text it holds is the text those edges came from.
 fn read_and_parse(known: &LoadedModule, scopes: &Scopes) -> Result<LoadedModule, BuildError> {
-    let source = timing::read(|| std::fs::read_to_string(&known.path)).map_err(|err| {
-        BuildError::new(
-            known.path.clone(),
-            String::new(),
-            "FILE PROBLEM",
-            Region::ZERO,
-            format!("I could not read {}: {}", known.path.display(), err),
-        )
-    })?;
-    let module = timing::parse(|| parse::parse_module_typed(&source, scopes.is_package))
+    let known = LoadedModule {
+        path: known.path.clone(),
+        declared_name: known.declared_name.clone(),
+        imports: known.imports.clone(),
+        matched_dir: known.matched_dir.clone(),
+        parsed: None,
+    };
+    parse_for_job(known, None, scopes.is_package)
+}
+
+/// Give a module whose name and edges are known its AST: parse `text`, or the
+/// file when there is none in hand.
+fn parse_for_job(
+    known: LoadedModule,
+    text: Option<&str>,
+    package_syntax: bool,
+) -> Result<LoadedModule, BuildError> {
+    let source = match text {
+        Some(text) => text.to_string(),
+        None => timing::read(|| std::fs::read_to_string(&known.path)).map_err(|err| {
+            BuildError::new(
+                known.path.clone(),
+                String::new(),
+                "FILE PROBLEM",
+                Region::ZERO,
+                format!("I could not read {}: {}", known.path.display(), err),
+            )
+        })?,
+    };
+    let module = timing::parse(|| parse::parse_module_typed(&source, package_syntax))
         .map_err(|e| match e.syntax {
             Some(se) => BuildError::from_reports(
                 known.path.clone(),
@@ -1039,13 +1407,7 @@ fn read_and_parse(known: &LoadedModule, scopes: &Scopes) -> Result<LoadedModule,
                 e.message,
             ),
         })?;
-    Ok(LoadedModule {
-        path: known.path.clone(),
-        declared_name: known.declared_name.clone(),
-        imports: known.imports.clone(),
-        matched_dir: known.matched_dir.clone(),
-        parsed: Some(Parsed { source, module }),
-    })
+    Ok(LoadedModule { parsed: Some(Parsed { source, module }), ..known })
 }
 
 /// Canonicalize, type check and exhaustiveness check one module, returning
@@ -1058,7 +1420,7 @@ fn check_one(
     unique_names: &HashMap<PathBuf, Name>,
     interfaces: &Interfaces,
     build_errors: &mut Vec<BuildError>,
-) -> Option<(can::Module, crate::interface::Interface, HashMap<Region, can::Type>)> {
+) -> Option<(can::Module, crate::interface::Interface)> {
     let rewritten = rewrite_module(source_module, unique_names);
     let (mut canonical, mut interface) =
         match timing::canonicalize(|| canonicalize::canonicalize_module(&rewritten, interfaces)) {
@@ -1078,8 +1440,10 @@ fn check_one(
             }
         };
 
+    // Without the per-expression type table: this is a JavaScript build, and
+    // all that backend asks of the checker is `scalar_comparisons`.
     let checked = match timing::typecheck(|| {
-        typecheck::check_module_with(&canonical, interfaces, true)
+        typecheck::check_module_with(&canonical, interfaces, false)
     }) {
         Ok(checked) => checked,
         Err(errors) => {
@@ -1121,6 +1485,7 @@ fn check_one(
         return None;
     }
 
+    canonical.scalar_comparisons = checked.scalar_comparisons;
     timing::simplify(|| optimize::simplify_module(&mut canonical));
 
     for value in interface.value_names.clone() {
@@ -1131,7 +1496,7 @@ fn check_one(
     for def in interface.binops.values_mut() {
         def.tipe = checked.types.get(&def.function).cloned();
     }
-    Some((canonical, interface, checked.node_types))
+    Some((canonical, interface))
 }
 
 /// Run the whole front end — load, parse, canonicalize, type check, and
@@ -1253,6 +1618,7 @@ pub fn check_project_cached(
         // unchanged, so type checking would reach the same answer — and so
         // would the exhaustiveness check, which is why that is skipped too.
         if let Some(hit) = cached {
+            canonical.scalar_comparisons = hit.scalar_comparisons;
             timing::simplify(|| optimize::simplify_module(&mut canonical));
             for value in interface.value_names.clone() {
                 if let Some(tipe) = hit.types.get(&value) {
@@ -1303,6 +1669,7 @@ pub fn check_project_cached(
         };
         let types = checked.types;
         all_node_types.insert(name.clone(), checked.node_types);
+        canonical.scalar_comparisons = checked.scalar_comparisons;
 
         let nitpicked = timing::nitpick(|| nitpick::check(&canonical, &interfaces)).map_err(|errors| {
             errors
@@ -1350,6 +1717,7 @@ pub fn check_project_cached(
                         interface_hash: hash,
                         types: &types,
                         node_types: &all_node_types[&name],
+                        scalar_comparisons: &canonical.scalar_comparisons,
                     },
                 )
             });
@@ -2329,7 +2697,6 @@ pub fn compile_repl(
         crate::docs::render_type_for(&normalize_vars(tipe), &aliases, unqualified);
     Ok(Some(generate::generate_repl(
         &checked.modules,
-        checked.node_types,
         generate::ReplPrint {
             module: entry,
             value: Name::from(print),

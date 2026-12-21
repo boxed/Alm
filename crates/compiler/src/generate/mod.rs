@@ -54,7 +54,7 @@ pub fn generate(module: &can::Module) -> String {
 /// Generate a single JavaScript file from all the modules of a project,
 /// given in dependency order (dependencies first).
 pub fn generate_project(modules: &[can::Module]) -> String {
-    generate_project_typed(modules, HashMap::new(), true)
+    generate_project_typed(modules, true)
 }
 
 /// Like [`generate_project_typed`] but also builds a Source Map v3. Tree-shaking
@@ -63,11 +63,10 @@ pub fn generate_project(modules: &[can::Module]) -> String {
 /// `(javascript, source_map_json)`.
 pub fn generate_project_typed_mapped(
     modules: &[can::Module],
-    node_types: HashMap<Name, HashMap<Region, can::Type>>,
     sources: &HashMap<Name, (String, String)>,
 ) -> (String, String) {
     let dce = std::env::var_os("ALM_NO_DCE").is_none();
-    let (js, map) = gen_bundle(modules, node_types, dce, Some(sources), None);
+    let (js, map) = gen_bundle(modules, dce, Some(sources), None);
     (js, map.unwrap_or_default())
 }
 
@@ -75,18 +74,16 @@ pub fn generate_project_typed_mapped(
 /// kernel is emitted verbatim. Used by tests that reach into kernel internals
 /// the app itself never references (e.g. `Elm.Kernel.HtmlAsJson`).
 pub fn generate_no_dce(module: &can::Module) -> String {
-    generate_project_typed(std::slice::from_ref(module), HashMap::new(), false)
+    generate_project_typed(std::slice::from_ref(module), false)
 }
 
-/// Like `generate_project`, but with per-module expression types so comparison
-/// operators can inline to native JS operators on scalar comparables. `dce`
-/// tree-shakes unreachable definitions out of the bundle (see `tree_shake`).
-pub fn generate_project_typed(
-    modules: &[can::Module],
-    node_types: HashMap<Name, HashMap<Region, can::Type>>,
-    dce: bool,
-) -> String {
-    gen_bundle(modules, node_types, dce, None, None).0
+/// Like `generate_project`, but saying whether to tree-shake unreachable
+/// definitions out of the bundle (see `tree_shake`).
+///
+/// Comparison operators inline to native JS operators where the modules say
+/// their operands are scalars (`can::Module::scalar_comparisons`).
+pub fn generate_project_typed(modules: &[can::Module], dce: bool) -> String {
+    gen_bundle(modules, dce, None, None).0
 }
 
 /// What the REPL wants printed after the bundle runs: a top-level binding, and
@@ -102,12 +99,8 @@ pub struct ReplPrint {
 /// The bundle plus a statement that prints one value with its type — elm's
 /// `JS.generateForRepl`. The statement goes *inside* the bundle so it can see
 /// the value's mangled name and the runtime's printer directly.
-pub fn generate_repl(
-    modules: &[can::Module],
-    node_types: HashMap<Name, HashMap<Region, can::Type>>,
-    print: ReplPrint,
-) -> String {
-    gen_bundle(modules, node_types, false, None, Some(print)).0
+pub fn generate_repl(modules: &[can::Module], print: ReplPrint) -> String {
+    gen_bundle(modules, false, None, Some(print)).0
 }
 
 /// The bundle generator. With `sources` present, builds a source map alongside
@@ -115,7 +108,6 @@ pub fn generate_repl(
 /// positions the map records). Returns `(javascript, Option<source_map_json>)`.
 fn gen_bundle(
     modules: &[can::Module],
-    mut node_types: HashMap<Name, HashMap<Region, can::Type>>,
     dce: bool,
     sources: Option<&HashMap<Name, (String, String)>>,
     repl: Option<ReplPrint>,
@@ -125,7 +117,7 @@ fn gen_bundle(
         out: String::new(),
         module_name: None,
         temp_counter: 0,
-        node_types: HashMap::new(),
+        scalar_comparisons: HashSet::new(),
         cyclic_values: HashSet::new(),
         maps_on,
         sm: SourceMap::new(""),
@@ -139,11 +131,10 @@ fn gen_bundle(
 
     let mut all_exports: Vec<(Name, Vec<Name>)> = Vec::new();
     for module in modules {
-        let node_types = node_types.remove(&module.name).unwrap_or_default();
         let src_idx = sources
             .and_then(|s| s.get(&module.name))
             .map(|(path, content)| gen.sm.add_source(path, content));
-        let exports = gen.emit_module(module, node_types, src_idx);
+        let exports = gen.emit_module(module, src_idx);
         all_exports.push((module.name.clone(), exports));
     }
 
@@ -174,7 +165,7 @@ fn write_preamble(out: &mut String) {
         out: String::new(),
         module_name: None,
         temp_counter: 0,
-        node_types: HashMap::new(),
+        scalar_comparisons: HashSet::new(),
         cyclic_values: HashSet::new(),
         maps_on: false,
         sm: SourceMap::new(""),
@@ -394,15 +385,12 @@ pub fn assemble(chunks: &[(Name, String, Vec<Name>)], dce: bool) -> String {
 
 /// One module's slice of the bundle, generated on its own so it can be cached
 /// and concatenated later.
-pub fn module_chunk(
-    module: &can::Module,
-    node_types: HashMap<Region, can::Type>,
-) -> (String, Vec<Name>) {
+pub fn module_chunk(module: &can::Module) -> (String, Vec<Name>) {
     let mut gen = Generator {
         out: String::new(),
         module_name: None,
         temp_counter: 0,
-        node_types: HashMap::new(),
+        scalar_comparisons: HashSet::new(),
         cyclic_values: HashSet::new(),
         maps_on: false,
         sm: SourceMap::new(""),
@@ -411,7 +399,7 @@ pub fn module_chunk(
         scanned: 0,
         src_idx: None,
     };
-    let exports = gen.emit_module(module, node_types, None);
+    let exports = gen.emit_module(module, None);
     (gen.out, exports)
 }
 
@@ -697,11 +685,11 @@ struct Generator {
     /// definition is generated.
     module_name: Option<Name>,
     temp_counter: usize,
-    /// Inferred type of every expression in the current module, keyed by
-    /// region. Lets comparison operators inline to native JS `<` etc. when
-    /// the operands are scalar comparables (the common, hot case). Empty when
-    /// types are unavailable — then comparisons fall back to `_Utils_cmp`.
-    node_types: HashMap<Region, can::Type>,
+    /// The current module's `can::Module::scalar_comparisons`: the comparisons
+    /// that may inline to native JS `<` etc. because their operands are scalar
+    /// comparables (the common, hot case). Empty when the module was never
+    /// type checked — then every comparison falls back to `_Utils_cmp`.
+    scalar_comparisons: HashSet<Region>,
     /// Names of the *value* members of the cyclic top-level group currently
     /// being emitted. References to these are compiled to lazy thunk calls
     /// (`$Module$cyclic$x()`) because the value may not be initialized yet.
@@ -808,11 +796,10 @@ impl Generator {
     fn emit_module(
         &mut self,
         module: &can::Module,
-        node_types: HashMap<Region, can::Type>,
         src_idx: Option<u32>,
     ) -> Vec<Name> {
         self.module_name = Some(module.name.clone());
-        self.node_types = node_types;
+        self.scalar_comparisons = module.scalar_comparisons.clone();
         self.src_idx = src_idx;
         self.temp_counter = 0;
         self.out.push_str("\n// MODULE ");
@@ -1580,7 +1567,7 @@ impl Generator {
                 out
             }
             Binop(op, home, function, left, right) => {
-                self.binop(op, home, function, left, right)
+                self.binop(op, home, function, left, right, expr.region)
             }
             Lambda(args, body) => match record_ctor_fields(args, body) {
                 // A record type-alias constructor used as a value: emit a shared,
@@ -1718,26 +1705,6 @@ impl Generator {
         }
     }
 
-    /// Whether a comparison whose left operand is `left` can use native JS
-    /// comparison operators. True only when the operand's inferred type is a
-    /// scalar comparable (Int/Float/Char/String); native `<` on those matches
-    /// `_Utils_cmp`, but on lists/tuples it does not, so those must stay on the
-    /// kernel. Conservative: unknown/absent type => false.
-    fn is_scalar_comparison(&self, left: &can::Expr) -> bool {
-        matches!(
-            self.node_types.get(&left.region),
-            Some(can::Type::Type(module, name, args))
-                if args.is_empty()
-                    && matches!(
-                        (module.as_str(), name.as_str()),
-                        ("Basics", "Int")
-                            | ("Basics", "Float")
-                            | ("Char", "Char")
-                            | ("String", "String")
-                    )
-        )
-    }
-
     /// Inline the hot-path operators exactly like Generate/JavaScript does;
     /// fall back to the kernel functions otherwise.
     fn binop(
@@ -1747,6 +1714,7 @@ impl Generator {
         function: &Name,
         left: &can::Expr,
         right: &can::Expr,
+        region: Region,
     ) -> Mapped {
         let l = self.expr(left);
         let r = self.expr(right);
@@ -1763,7 +1731,9 @@ impl Generator {
         // are scalar comparables (Int/Float/Char/String) — the hot case. For
         // lists/tuples (or unknown types) fall back to `_Utils_cmp`, which is
         // the only correct choice there. Matches Elm's --optimize codegen.
-        let scalar = self.is_scalar_comparison(left);
+        // The type checker is who knows: native `<` on Int/Float/Char/String
+        // matches `_Utils_cmp`, and it recorded which comparisons are those.
+        let scalar = self.scalar_comparisons.contains(&region);
         match op.as_str() {
             "+" => bin("(", " + ", ")", l, r),
             "-" => bin("(", " - ", ")", l, r),

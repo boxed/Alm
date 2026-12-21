@@ -129,6 +129,17 @@ pub struct Module {
     /// function (`Basics.add`), which is all code generation wants; a type
     /// error still has to call it `(+)`, as elm's `Can.VarOperator` lets it.
     pub operator_refs: std::collections::HashMap<crate::reporting::annotation::Region, Name>,
+    /// The `<`, `>`, `<=` and `>=` applications, by their own region, whose
+    /// operands are `Int`, `Float`, `Char` or `String`: the ones the JavaScript
+    /// backend may compile to the native operator instead of `_Utils_cmp`.
+    /// Filled in once the module has been type checked, and empty until then
+    /// — which is always safe, since the kernel comparison is right for every
+    /// type.
+    ///
+    /// This is the one fact about expression types the JavaScript backend
+    /// wants. Handing it the type of *every* expression instead cost a quarter
+    /// of type checking to answer the same question.
+    pub scalar_comparisons: std::collections::HashSet<crate::reporting::annotation::Region>,
 }
 
 #[derive(Debug, Clone)]

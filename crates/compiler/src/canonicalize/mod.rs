@@ -536,6 +536,7 @@ pub fn canonicalize_module(
         ports,
         manager,
         operator_refs: std::mem::take(&mut env.operator_refs),
+        scalar_comparisons: HashSet::new(),
     };
     let interface = build_interface(&env, module, &canonical).map_err(|e| vec![e])?;
     Ok((canonical, interface))

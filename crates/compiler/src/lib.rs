@@ -89,7 +89,6 @@ pub fn compile_with_source_map(source: &str) -> Result<(String, String), Vec<Rep
     );
     Ok(generate::generate_project_typed_mapped(
         std::slice::from_ref(&module),
-        std::collections::HashMap::new(),
         &sources,
     ))
 }
