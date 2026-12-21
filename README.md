@@ -175,15 +175,16 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **116 ms** | 1293 ms |
-| incremental (one module edited) | 165 ms | **33 ms** | 1120 ms |
-| no-op (nothing changed at all) | 168 ms | 9 ms | **7 ms** |
+| full (build cache cleared) | 1507 ms | **106 ms** | 1314 ms |
+| incremental (one module edited) | 165 ms | **27 ms** | 1133 ms |
+| no-op (nothing changed at all) | 168 ms | **7 ms** | **7 ms** |
 
-A full JavaScript build is 13x faster than elm's, an incremental one 5.0x and a
-no-op 19x. Modules are compiled in parallel, each as soon as the ones it
-imports are done, on up to eight threads (`ALM_JOBS=n` to choose). That is not
-the whole of it: on a single thread (`ALM_JOBS=1`) the same full build takes
-320 ms, still 4.7x faster than elm's.
+A full JavaScript build is 14x faster than elm's, an incremental one 6.1x and a
+no-op 24x. Modules are compiled in parallel on up to eight threads (`ALM_JOBS=n`
+to choose), each starting as soon as the ones it imports have type checked,
+without waiting for their code to be generated. That is not the whole of it: on
+a single thread (`ALM_JOBS=1`) the same full build takes 330 ms, still 4.6x
+faster than elm's.
 
 The incremental figure tracks the size of what you edit and how much depends on
 it, so smaller projects go further:
@@ -193,7 +194,7 @@ it, so smaller projects go further:
 | terezka/elm-charts | 90 ms | **13 ms** | 6.9x |
 | ianmackenzie/elm-geometry | 102 ms | **20 ms** | 5.1x |
 | data-viz-lab/elm-chart-builder | 103 ms | **19 ms** | 5.4x |
-| exosphere (59k lines) | 170 ms | **33 ms** | 5.2x |
+| exosphere (59k lines) | 170 ms | **27 ms** | 6.3x |
 
 elm's no-op costs about what its incremental build does — 166 ms against 170 ms
 on exosphere — so with the official compiler a save that changed nothing pays
