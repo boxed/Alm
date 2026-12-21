@@ -599,3 +599,55 @@ fn dependency_sorting_walks_every_expression_shape() {
         "-42"
     );
 }
+
+#[test]
+fn sorting_numbers_the_engine_cannot_sort_for_us() {
+    // `List.sort` and `List.sortBy` hand numbers to the engine's typed-array
+    // sort, which orders -0 before 0 and puts NaN last. Elm's comparison says
+    // -0 and 0 are equal (so they stay in the order they came) and that NaN is
+    // greater than everything from either side, so lists holding either are
+    // sorted the way elm sorts them. The expected text is elm 0.19's output.
+    let out = run(
+        r#"inv : List Float -> String
+inv xs =
+    String.join "," (List.map (\x -> String.fromFloat (1 / x)) xs)
+
+
+show : List Float -> String
+show xs =
+    String.join "," (List.map String.fromFloat xs)
+
+
+main =
+    String.join "|"
+        [ inv (List.sort [ 0, negate 0, -1 ])
+        , inv (List.sort [ negate 0, 0, 1 ])
+        , show (List.sort [ 2, 0 / 0, 1, 3, 0 ])
+        , show (List.sort [ 0 / 0, 2, 1 ])
+        , inv (List.sortBy identity [ 0, negate 0, -1 ])
+        , inv (List.sortBy identity [ negate 0, 0, 1 ])
+        , show (List.sortBy identity [ 2, 0 / 0, 1, 3, 0 ])
+        , show (List.sortBy (\x -> x * 0.5) [ 0 / 0, 2, 1 ])
+        , show (List.sortBy negate [ 3, 1, 2, 1.5 ])
+        ]
+"#,
+    );
+    assert_eq!(
+        out,
+        "-1,Infinity,-Infinity|-Infinity,Infinity,1|2,NaN,0,1,3|NaN,1,2|-1,Infinity,-Infinity|-Infinity,Infinity,1|2,NaN,0,1,3|NaN,1,2|3,2,1.5,1"
+    );
+}
+
+#[test]
+fn concat_of_a_long_list() {
+    // `List.concat` passed each inner list to `push.apply`, as that many
+    // arguments: a few hundred thousand overflowed the stack.
+    let out = run(
+        r#"main =
+    String.fromInt (List.length (List.concat [ List.range 1 400000, [ 0 ], List.range 1 400000 ]))
+        ++ ","
+        ++ String.fromInt (List.sum (List.concatMap (\x -> List.range 1 x) [ 300000, 2 ]))
+"#,
+    );
+    assert_eq!(out, "800001,45000150003");
+}

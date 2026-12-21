@@ -373,8 +373,10 @@ var $List$foldl = F3(function (f, acc, xs) {
     return acc;
 });
 var $List$foldr = F3(function (f, acc, xs) {
-    var arr = _List_toArray(xs);
-    for (var i = arr.length; i--;) { acc = A2(f, arr[i], acc); }
+    if (xs.$ !== '::') { return acc; }
+    // One chunk is read backwards where it is; several are gathered first.
+    var arr = xs.b.$ === '[]' ? xs.d : _List_toArray(xs), lo = xs.b.$ === '[]' ? xs.o : 0;
+    for (var i = arr.length; i-- > lo;) { acc = A2(f, arr[i], acc); }
     return acc;
 });
 var $List$filter = F2(function (isGood, xs) {
@@ -437,7 +439,14 @@ var $List$product = function (xs) {
 var $List$append = F2(_Utils_ap);
 var $List$concat = function (xss) {
     var out = [];
-    for (; xss.$ === '::'; xss = xss.b) { var d = xss.d; for (var i = xss.o, n = d.length; i < n; i++) { out.push.apply(out, _List_toArray(d[i])); } }
+    for (; xss.$ === '::'; xss = xss.b) {
+        var d = xss.d;
+        for (var i = xss.o, n = d.length; i < n; i++) {
+            // Element by element: `push.apply` passes a list as that many
+            // arguments, and the stack holds only so many.
+            for (var xs = d[i]; xs.$ === '::'; xs = xs.b) { var e = xs.d; for (var j = xs.o, m = e.length; j < m; j++) { out.push(e[j]); } }
+        }
+    }
     return _List_fromArray(out);
 };
 var $List$concatMap = F2(function (f, xs) {
@@ -457,13 +466,107 @@ var $List$map2 = F3(function (f, xs, ys) {
     for (var i = 0; i < n; i++) { out[i] = A2(f, ax[i], ay[i]); }
     return _List_fromArray(out);
 });
+// What `_Utils_cmp` answers for two numbers or two strings, without the call
+// or the look at what it was given.
+function _List_cmpPrimitive(a, b) { return a === b ? 0 : a < b ? -1 : 1; }
+// `arr` sorted as numbers by the engine's own typed-array sort, which takes no
+// comparison function and is several times faster than one that does — or
+// `null` if that could be told apart from sorting with `_Utils_cmp`: a NaN
+// (which compares as greater than everything, from either side) or a -0
+// (which compares equal to 0, so the two keep the order they came in).
+// Equal numbers that are neither cannot be told apart, so where they land
+// among themselves does not matter. Small integers come back as small
+// integers, not as doubles.
+function _List_sortNumbers(arr) {
+    var n = arr.length, ints = true;
+    for (var i = 0; i < n; i++) {
+        var v = arr[i];
+        if (v !== v || (v === 0 && 1 / v < 0)) { return null; }
+        if ((v | 0) !== v) { ints = false; }
+    }
+    var typed = ints ? new Int32Array(arr) : new Float64Array(arr);
+    typed.sort();
+    var out = [];
+    for (var j = 0; j < n; j++) { out.push(typed[j]); }
+    return out;
+}
 var $List$sort = function (xs) {
-    return _List_fromArray(_List_toArray(xs).sort(_Utils_cmp));
+    if (xs.$ !== '::') { return xs; }
+    var arr = _List_toArray(xs), kind = typeof arr[0];
+    if (kind === 'number') {
+        var sorted = _List_sortNumbers(arr);
+        return _List_fromArray(sorted === null ? arr.sort(_List_cmpPrimitive) : sorted);
+    }
+    // Strings: the default order is by UTF-16 code unit, which is what `<` is.
+    return _List_fromArray(kind === 'string' ? arr.sort() : arr.sort(_Utils_cmp));
 };
+// The positions `0..n-1` in the order that sorts `keys`, which are all numbers
+// (none of them NaN) or all strings: a merge sort that compares with `<` where
+// it stands. `Array.prototype.sort` would call a function for every comparison,
+// some seventeen hundred thousand times for a hundred thousand elements, and
+// that call is most of what such a sort costs. Stable, as the built-in is.
+function _List_argsort(keys, n) {
+    var from = new Uint32Array(n), to = new Uint32Array(n);
+    var fromKeys = keys.slice(), toKeys = keys.slice();
+    for (var i = 0; i < n; i++) { from[i] = i; }
+    for (var width = 1; width < n; width *= 2) {
+        for (var lo = 0; lo < n; lo += 2 * width) {
+            var mid = lo + width < n ? lo + width : n, hi = lo + 2 * width < n ? lo + 2 * width : n;
+            var l = lo, r = mid, k = lo;
+            while (l < mid && r < hi) {
+                if (fromKeys[r] < fromKeys[l]) { toKeys[k] = fromKeys[r]; to[k++] = from[r++]; }
+                else { toKeys[k] = fromKeys[l]; to[k++] = from[l++]; }
+            }
+            while (l < mid) { toKeys[k] = fromKeys[l]; to[k++] = from[l++]; }
+            while (r < hi) { toKeys[k] = fromKeys[r]; to[k++] = from[r++]; }
+        }
+        var t = from; from = to; to = t;
+        t = fromKeys; fromKeys = toKeys; toKeys = t;
+    }
+    return from;
+}
 var $List$sortBy = F2(function (toComparable, xs) {
-    return _List_fromArray(_List_toArray(xs).sort(function (a, b) {
-        return _Utils_cmp(toComparable(a), toComparable(b));
-    }));
+    if (xs.$ !== '::') { return xs; }
+    // Each key is worked out once, and the elements are sorted through an
+    // array of their positions: asking for both keys in every comparison called
+    // `toComparable` some thirty times per element of a long list.
+    var arr = _List_toArray(xs), n = arr.length, keys = [], order;
+    for (var i = 0; i < n; i++) { keys.push(toComparable(arr[i])); }
+    var kind = typeof keys[0], small = n < 2097152, plain = true;
+    if (kind === 'number') {
+        for (var c = 0; c < n; c++) {
+            var key = keys[c];
+            // A NaN compares as greater than everything, from either side:
+            // only the built-in sort with that comparison can say where it
+            // ends up.
+            if (key !== key) { plain = false; }
+            if ((key | 0) !== key) { small = false; }
+        }
+    }
+    if (kind === 'number' && plain && small) {
+        // Keys that are 32-bit integers, and fewer than 2^21 of them: key and
+        // position fit one double exactly (32 + 21 bits), and sorting those as
+        // numbers sorts by key with ties in the order they came — the stable
+        // sort — by the engine's typed-array sort, which calls nothing.
+        var packed = new Float64Array(n);
+        for (var p = 0; p < n; p++) { packed[p] = keys[p] * 2097152 + p; }
+        packed.sort();
+        order = new Uint32Array(n);
+        for (var q = 0; q < n; q++) { var v = packed[q]; order[q] = v - Math.floor(v / 2097152) * 2097152; }
+    } else if (kind === 'number' && plain) {
+        order = _List_argsort(new Float64Array(keys), n);
+    } else if (kind === 'string') {
+        order = _List_argsort(keys, n);
+    } else {
+        order = [];
+        for (var o = 0; o < n; o++) { order.push(o); }
+        order.sort(kind !== 'object'
+            ? function (i, j) { var a = keys[i], b = keys[j]; return a === b ? 0 : a < b ? -1 : 1; }
+            : function (i, j) { return _Utils_cmp(keys[i], keys[j]); });
+    }
+    var out = [];
+    for (var k = 0; k < n; k++) { out.push(arr[order[k]]); }
+    return _List_fromArray(out);
 });
 var $List$isEmpty = function (xs) { return xs.$ === '[]'; };
 var $List$head = function (xs) {

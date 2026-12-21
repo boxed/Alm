@@ -4362,3 +4362,74 @@ main =
 "#,
     );
 }
+
+#[test]
+fn sorting_every_kind_of_key() {
+    // The JavaScript `List.sort` and `List.sortBy` pick a way to sort by what
+    // they are sorting: 32-bit integers, other numbers, strings, or anything
+    // else. Each is here, with ties that show whether the sort is stable.
+    assert_str_prog(
+        "sorting_keys",
+        r#"module Test exposing (main)
+
+
+ints : List Int -> String
+ints xs =
+    String.join "," (List.map String.fromInt xs)
+
+
+floats : List Float -> String
+floats xs =
+    String.join "," (List.map String.fromFloat xs)
+
+
+tagged : List ( Int, String ) -> String
+tagged xs =
+    String.join "," (List.map (\( k, v ) -> String.fromInt k ++ v) xs)
+
+
+scrambled : Int -> List Int
+scrambled n =
+    List.map (\i -> modBy 1009 (i * 7919) - 500) (List.range 1 n)
+
+
+main : String
+main =
+    let
+        pairs =
+            List.indexedMap (\i k -> ( k, String.fromInt i )) [ 3, 1, 2, 3, 1, 2, 3, -1, 0, -1 ]
+
+        big =
+            4294967296
+    in
+    String.join "|"
+        [ ints (List.sort [])
+        , ints (List.sort [ 5 ])
+        , ints (List.sort [ 3, -1, 2, 2147483647, -2147483648, 0, 2, -1 ])
+        , ints (List.sort [ 3 * big, 1, -2 * big, 2, big ])
+        , floats (List.sort [ 1.5, -0.25, 3, 1.5, -100.125, 1.0e21, 1.0e-7 ])
+        , String.join "," (List.sort [ "b", "", "a", "B", "ab", "é", "z", "a" ])
+        , tagged (List.sort [ ( 2, "b" ), ( 1, "z" ), ( 2, "a" ), ( 1, "a" ) ])
+        , String.fromList (List.sort [ 'z', 'a', 'M', '0', 'é' ])
+        , String.join ";" (List.map ints (List.sort [ [ 2, 1 ], [ 1, 5 ], [], [ 1 ], [ 2 ] ]))
+        , ints (List.take 12 (List.sort (scrambled 5000))) ++ ints (List.drop 4990 (List.sort (scrambled 5000)))
+        , tagged (List.sortBy Tuple.first pairs)
+        , tagged (List.sortBy (\( k, _ ) -> negate k) pairs)
+        , tagged (List.sortBy (\( k, _ ) -> toFloat k / 2) pairs)
+        , tagged (List.sortBy (\( k, _ ) -> k * big) pairs)
+        , tagged (List.sortBy (\( k, _ ) -> String.fromInt (modBy 2 k)) pairs)
+        , tagged (List.sortBy (\( k, _ ) -> ( modBy 2 k, k )) pairs)
+        , tagged (List.sortBy (\( k, _ ) -> [ modBy 3 k ]) pairs)
+        , tagged (List.sortBy (\( _, v ) -> v) pairs)
+        , tagged (List.sortBy (\( k, _ ) -> Char.fromCode (100 - k)) pairs)
+        , tagged (List.sortBy Tuple.first [])
+        , tagged (List.sortBy Tuple.first [ ( 1, "only" ) ])
+        , ints (List.take 12 (List.sortBy (\x -> modBy 7 x) (scrambled 5000)))
+        , ints (List.take 12 (List.sortBy (\x -> toFloat (modBy 7 x) + 0.5) (scrambled 5000)))
+        , ints (List.take 12 (List.sortBy (\x -> String.fromInt (modBy 7 x)) (scrambled 5000)))
+        , ints (List.sortWith (\a b -> compare (modBy 3 b) (modBy 3 a)) (List.range 1 12))
+        , ints (List.foldr (\x acc -> x :: acc) [] (List.concat [ List.range 1 3, [], List.range 7 9 ]))
+        ]
+"#,
+    );
+}
