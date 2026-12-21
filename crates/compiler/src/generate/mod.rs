@@ -369,6 +369,7 @@ fn write_tail(out: &mut String, all_exports: &[(Name, Vec<Name>)]) {
 pub fn assemble(chunks: &[(Name, String, Vec<Name>)], dce: bool) -> String {
     let mut out = String::new();
     write_preamble(&mut out);
+    out.reserve(chunks.iter().map(|(_, javascript, _)| javascript.len()).sum::<usize>() + 4096);
     for (_, javascript, _) in chunks {
         out.push_str(javascript);
     }
@@ -499,8 +500,8 @@ fn tree_shake(bundle: &str) -> (String, Vec<Option<u32>>) {
     }
 
     // Reference graph: which units each unit names in its body.
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); starts.len()];
-    for k in 0..starts.len() {
+    let references = |k: usize| -> Vec<usize> {
+        let mut found = Vec::new();
         let (s, e) = span(k);
         // Every identifier-shaped run of the unit's text, looked up as it
         // stands in the line: this loop reads the whole bundle on every
@@ -524,13 +525,45 @@ fn tree_shake(bundle: &str) -> (String, Vec<Option<u32>>) {
                     // The same name twice running is the common repeat, and
                     // not worth a second edge.
                     if t != k && t != last {
-                        adj[k].push(t);
+                        found.push(t);
                         last = t;
                     }
                 }
             }
         }
-    }
+        found
+    };
+    // A unit's references depend on nothing but its own text, so a bundle big
+    // enough to be worth the threads is read on several at once: runs of whole
+    // units, each about the same number of lines, joined back in order.
+    let threads = crate::project::job_threads(usize::MAX);
+    let adj: Vec<Vec<usize>> = if threads > 1 && bundle.len() > (256 << 10) {
+        let share = lines.len().div_ceil(threads);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut from = 0;
+        while from < starts.len() {
+            let limit = starts[from] + share;
+            let mut to = from + 1;
+            while to < starts.len() && starts[to] < limit {
+                to += 1;
+            }
+            runs.push((from, to));
+            from = to;
+        }
+        let references = &references;
+        std::thread::scope(|scope| {
+            let reading: Vec<_> = runs
+                .iter()
+                .map(|&(from, to)| scope.spawn(move || (from..to).map(references).collect::<Vec<_>>()))
+                .collect();
+            reading
+                .into_iter()
+                .flat_map(|run| run.join().expect("reading a run of the bundle"))
+                .collect()
+        })
+    } else {
+        (0..starts.len()).map(references).collect()
+    };
 
     // Reachability from `Elm` — the object the bundle exports and the loader
     // boots from (`Elm.Main.main.init(...)`).

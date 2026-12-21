@@ -1149,7 +1149,7 @@ fn plan_jobs(
 /// from there to fourteen the time stayed where it was while the kernel's
 /// share of it tripled, the threads having nothing left to do but contend for
 /// memory. The cores left alone are also somebody's editor.
-fn job_threads(jobs: usize) -> usize {
+pub(crate) fn job_threads(jobs: usize) -> usize {
     let wanted = std::env::var("ALM_JOBS")
         .ok()
         .and_then(|text| text.parse::<usize>().ok())
@@ -2493,7 +2493,13 @@ fn load_module_file(
     modules: &mut HashMap<PathBuf, LoadedModule>,
     graph: Option<&cache::Graph>,
 ) -> Result<PathBuf, LoadError> {
-    let key = scopes.canonical(path);
+    // A path the graph has as a key was made canonical by the build that
+    // recorded it, and asking the file system again costs more than the rest
+    // of loading an unchanged module put together.
+    let key = match graph {
+        Some(graph) if graph.modules.contains_key(path) => path.to_path_buf(),
+        _ => scopes.canonical(path),
+    };
     if modules.contains_key(&key) {
         return Ok(key);
     }

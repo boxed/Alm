@@ -175,11 +175,11 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **182 ms** | 1570 ms |
-| incremental (one module edited) | 165 ms | **40 ms** | 1188 ms |
+| full (build cache cleared) | 1507 ms | **180 ms** | 1557 ms |
+| incremental (one module edited) | 165 ms | **33 ms** | 1176 ms |
 | no-op (nothing changed at all) | 168 ms | **8 ms** | **8 ms** |
 
-A full JavaScript build is 8.3x faster than elm's, an incremental one 4.1x and a
+A full JavaScript build is 8.4x faster than elm's, an incremental one 5.0x and a
 no-op 21x. Modules are compiled in parallel, each as soon as the ones it
 imports are done, on up to eight threads (`ALM_JOBS=n` to choose). That is not
 the whole of it: on a single thread (`ALM_JOBS=1`) the same full build takes
@@ -193,7 +193,7 @@ it, so smaller projects go further:
 | terezka/elm-charts | 90 ms | **13 ms** | 6.9x |
 | ianmackenzie/elm-geometry | 102 ms | **20 ms** | 5.1x |
 | data-viz-lab/elm-chart-builder | 103 ms | **19 ms** | 5.4x |
-| exosphere (59k lines) | 170 ms | **40 ms** | 4.3x |
+| exosphere (59k lines) | 170 ms | **33 ms** | 5.2x |
 
 elm's no-op costs about what its incremental build does — 166 ms against 170 ms
 on exosphere — so with the official compiler a save that changed nothing pays
