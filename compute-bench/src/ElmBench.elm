@@ -11,9 +11,22 @@ import BinaryTrees
 import DictOps
 import Fib
 import FloatSum
+import ListAppend
+import ListChunks
+import ListCons
 import ListFilter
 import ListFold
+import ListFoldr
+import ListFunctions
 import ListMap
+import ListMaybe
+import ListNested
+import ListRecords
+import ListRecursive
+import ListSearch
+import ListSortBy
+import ListStrings
+import ListZip
 import Mandelbrot
 import Platform
 import Sort
@@ -54,6 +67,45 @@ run name size =
 
         "FloatSum" ->
             FloatSum.bench size
+
+        "ListCons" ->
+            ListCons.bench size
+
+        "ListRecursive" ->
+            ListRecursive.bench size
+
+        "ListAppend" ->
+            ListAppend.bench size
+
+        "ListRecords" ->
+            ListRecords.bench size
+
+        "ListStrings" ->
+            ListStrings.bench size
+
+        "ListFoldr" ->
+            ListFoldr.bench size
+
+        "ListZip" ->
+            ListZip.bench size
+
+        "ListSortBy" ->
+            ListSortBy.bench size
+
+        "ListSearch" ->
+            ListSearch.bench size
+
+        "ListChunks" ->
+            ListChunks.bench size
+
+        "ListFunctions" ->
+            ListFunctions.bench size
+
+        "ListMaybe" ->
+            ListMaybe.bench size
+
+        "ListNested" ->
+            ListNested.bench size
 
         _ ->
             0

@@ -31,7 +31,26 @@ const WORKLOADS = [
   { name: "mandelbrot 400²",     module: "Mandelbrot",   size: 400 },
   { name: "sort 100k ints",      module: "Sort",         size: 100000 },
   { name: "float-list sum 1M",   module: "FloatSum",     size: 1000000 },
+  // List, as programs use it rather than as a pipeline of three kernels.
+  { name: "list cons + match 500k",   module: "ListCons",      size: 500000 },
+  { name: "list recursion 1k×500",    module: "ListRecursive", size: 500 },
+  { name: "list append 300k",         module: "ListAppend",    size: 300000 },
+  { name: "list of records 300k",     module: "ListRecords",   size: 300000 },
+  { name: "list of strings 200k",     module: "ListStrings",   size: 200000 },
+  { name: "list foldr cons 500k",     module: "ListFoldr",     size: 500000 },
+  { name: "list zip/unzip 300k",      module: "ListZip",       size: 300000 },
+  { name: "list sortBy 100k",         module: "ListSortBy",    size: 100000 },
+  { name: "list search 1k×2000",      module: "ListSearch",    size: 2000 },
+  { name: "list take/drop 300k",      module: "ListChunks",    size: 300000 },
+  { name: "list named fns 500k",      module: "ListFunctions", size: 500000 },
+  { name: "list filterMap 500k",      module: "ListMaybe",     size: 500000 },
+  { name: "list of lists 500k",       module: "ListNested",    size: 500000 },
 ];
+
+// `node run.mjs <text>` runs the workloads whose module name contains the
+// text, and leaves results.json as it is: a part of the table is not a result.
+const only = process.argv[2];
+const selected = only ? WORKLOADS.filter((w) => w.module.includes(only)) : WORKLOADS;
 
 const NATIVE_RUNS = 12;
 const WARMUP = 10;
@@ -70,11 +89,16 @@ function timeCalls(fn, warmup, timed) {
   return median(ts);
 }
 
+// A native binary's first run is under a memory cap and a deadline
+// (caprun.py): a miscompiled one can allocate without bound, and has taken the
+// machine down before. Only a binary that came through that is run bare, for
+// the timing.
 function timeNative(bin, runs) {
   let best = Infinity, out = null;
+  execFileSync("python3", ["-I", path.join(dir, "caprun.py"), bin], { stdio: ["ignore", "pipe", "inherit"] });
   for (let i = 0; i < runs; i++) {
     const t = process.hrtime.bigint();
-    out = execFileSync(bin).toString().trim();
+    out = execFileSync(bin, { timeout: 20000 }).toString().trim();
     best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6);
   }
   return { ms: best, out };
@@ -105,7 +129,7 @@ function timeElm(name, size, warmup, timed) {
 const startupFloor = timeNative(path.join(build, "Noop.native"), NATIVE_RUNS).ms;
 
 const results = [];
-for (const w of WORKLOADS) {
+for (const w of selected) {
   // The bundle publishes itself as `Elm`, the same shape official elm emits.
   const js = require(path.join(build, w.module + ".js")).Elm[w.module];
   const jsBench = () => js.bench(w.size);
@@ -149,9 +173,9 @@ for (const r of results) {
     `   ${(r.elm / r.wasm).toFixed(2)}x`.padStart(14)
   );
 }
-fs.writeFileSync(path.join(dir, "results.json"), JSON.stringify(results, null, 2));
+if (!only) fs.writeFileSync(path.join(dir, "results.json"), JSON.stringify(results, null, 2));
 console.log(
-  "\nwrote results.json  (ms, lower is better; median of " + TIMED +
+  "\n" + (only ? "results.json left alone" : "wrote results.json") + "  (ms, lower is better; median of " + TIMED +
   " timed calls after " + WARMUP + " warmup; native = min of " + NATIVE_RUNS +
   " runs minus a " + startupFloor.toFixed(2) + " ms startup floor)"
 );

@@ -32,5 +32,12 @@ for f in src/*.elm; do
         *) sed '/^main :/,$d' "$f" > "elm-src/$m.elm" ;;
     esac
 done
-elm make elm-src/ElmBench.elm --optimize --output=build/ElmBench.js >/dev/null
+# Built with whichever elm is installed: the comparison is against the
+# official compiler, not against one release of it, and `elm make` refuses an
+# elm.json that names another version than its own. So the harness gets an
+# elm.json of its own, saying the version that is here.
+mkdir -p build/elm-harness
+sed "s/\"elm-version\": \"[^\"]*\"/\"elm-version\": \"$(elm --version)\"/; s#\"elm-src\"#\"../../elm-src\"#" \
+    elm.json > build/elm-harness/elm.json
+(cd build/elm-harness && elm make ../../elm-src/ElmBench.elm --optimize --output=../ElmBench.js >/dev/null)
 echo "done."
