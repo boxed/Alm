@@ -90,6 +90,20 @@ fn main() {
         .status()
         .unwrap_or_else(|e| panic!("compiling bytes_jmp.c: {e}"));
     assert!(status.success(), "compiling the bytes_jmp shim failed");
+
+    // One number for everything a native program is linked with. The compiler
+    // keeps those files between builds instead of writing them out each time,
+    // and this is how it knows the ones it finds are the ones it carries.
+    // FNV-1a: it has to be the same number on every run, which the standard
+    // library's hasher does not promise across versions.
+    let mut id: u64 = 0xcbf2_9ce4_8422_2325;
+    for name in ["libalm_runtime.a", "libalm_regex.o", "bytes_jmp.o", "immix_gc.o"] {
+        let bytes = std::fs::read(out_dir.join(name)).unwrap_or_else(|e| panic!("reading {name}: {e}"));
+        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(&bytes) {
+            id = (id ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    println!("cargo:rustc-env=ALM_LINK_INPUTS_ID={id:016x}");
 }
 
 fn build_regex_glue(out_dir: &PathBuf) {

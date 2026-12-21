@@ -263,6 +263,14 @@ fn write_atomically(dir: &Path, path: &Path, bytes: &[u8]) {
     let _ = std::fs::rename(&temporary, path);
 }
 
+/// Where a project keeps what a native build links every program with. Beside
+/// the versioned directories and not in one: those files change with the
+/// compiler's runtime, not with the cache format.
+pub fn link_inputs_dir(project_root: &Path) -> Option<PathBuf> {
+    let dir = project_root.join(".alm-stuff").join("native");
+    prepare(&dir).then_some(dir)
+}
+
 /// Create a cache directory, and tell git to leave the cache alone.
 fn prepare(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {

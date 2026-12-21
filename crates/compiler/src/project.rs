@@ -716,7 +716,11 @@ pub fn compile_project_native(
     let checked = check_project_cached(entry, true, use_cache)?;
     let warnings = timing::lint(|| crate::lint::lint(&checked.modules, &checked.sources));
     let program = timing::mono(|| crate::ir::lower::lower_project(&checked.modules));
-    let generated = timing::generate(|| generate::native::build(&program, output, opt));
+    // What every program is linked with is kept with the cache, so that it is
+    // written once and not on each build.
+    let kept = if use_cache { cache::link_inputs_dir(&project_root(entry)) } else { None };
+    let generated =
+        timing::generate(|| generate::native::build_keeping(&program, output, opt, kept.as_deref()));
     discard(program);
     discard(checked);
     generated

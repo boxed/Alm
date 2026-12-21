@@ -17,6 +17,7 @@ use std::process::Command;
 
 use inkwell::builder::Builder;
 use inkwell::context::Context;
+use inkwell::attributes::AttributeLoc;
 use inkwell::module::{Linkage, Module};
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target as LlvmTarget, TargetMachine,
@@ -73,15 +74,60 @@ impl OptLevel {
 
 /// Compile `program` into a native executable at `output`.
 pub fn build(program: &Program, output: &Path, opt: OptLevel) -> Result<(), String> {
+    build_keeping(program, output, opt, None)
+}
+
+/// `build`, with a directory that outlives the build for the files every
+/// program is linked with (see `link_inputs`).
+pub fn build_keeping(
+    program: &Program,
+    output: &Path,
+    opt: OptLevel,
+    kept: Option<&Path>,
+) -> Result<(), String> {
+    let mut stages = Stages::start();
     let context = Context::create();
     let mut cg = Codegen::new(&context);
     cg.emit_program(program);
+    stages.done("emit");
 
     cg.module
         .verify()
         .map_err(|e| format!("internal error: generated invalid LLVM IR:\n{}", e))?;
+    stages.done("verify");
 
-    finish(&cg.module, &context, output, opt)
+    finish(&cg.module, &context, output, opt, kept, &mut stages)
+}
+
+/// `ALM_TIMING`: how long each stage of a native build took. Nearly all of a
+/// native build is spent here rather than in the front end, so the one
+/// `generate` figure the front end's table has for it says very little.
+pub(crate) struct Stages {
+    since: std::time::Instant,
+    took: Vec<(&'static str, f64)>,
+}
+
+impl Stages {
+    pub(crate) fn start() -> Stages {
+        Stages { since: std::time::Instant::now(), took: Vec::new() }
+    }
+
+    /// The stage that just ended.
+    fn done(&mut self, stage: &'static str) {
+        let now = std::time::Instant::now();
+        self.took.push((stage, (now - self.since).as_secs_f64() * 1e3));
+        self.since = now;
+    }
+}
+
+impl Drop for Stages {
+    fn drop(&mut self) {
+        if crate::project::timing::enabled() && !self.took.is_empty() {
+            let stages: Vec<String> =
+                self.took.iter().map(|(stage, ms)| format!("{stage} {ms:.1} ms")).collect();
+            eprintln!("── alm native ── {}", stages.join(", "));
+        }
+    }
 }
 
 /// Shared back half of the native build: pick the host target machine, merge
@@ -92,33 +138,16 @@ pub(crate) fn finish<'ctx>(
     context: &'ctx Context,
     output: &Path,
     opt: OptLevel,
+    kept: Option<&Path>,
+    stages: &mut Stages,
 ) -> Result<(), String> {
-    let (triple, machine) = {
-        LlvmTarget::initialize_native(&InitializationConfig::default())?;
-        let triple = TargetMachine::get_default_triple();
-        let t = LlvmTarget::from_triple(&triple).map_err(|e| e.to_string())?;
-        // Host cpu/features so generated functions' target attributes match the
-        // runtime bitcode's (built with target-cpu=native), letting LLVM inline
-        // the runtime into generated code.
-        let cpu = TargetMachine::get_host_cpu_name();
-        let features = TargetMachine::get_host_cpu_features();
-        let m = t
-            .create_target_machine(
-                &triple,
-                cpu.to_str().unwrap(),
-                features.to_str().unwrap(),
-                opt.machine_level(),
-                RelocMode::PIC,
-                CodeModel::Default,
-            )
-            .ok_or("could not create target machine")?;
-        (triple, m)
-    };
+    LlvmTarget::initialize_native(&InitializationConfig::default())?;
+    let (triple, machine) = host_machine(opt)?;
     module.set_triple(&triple);
     module
         .set_data_layout(&machine.get_target_data().get_data_layout());
+    stages.done("target");
 
-    let (runtime_bc, runtime_lib) = (RUNTIME_BC, RUNTIME_LIB);
 
     let build_dir = output.with_extension("build");
     std::fs::create_dir_all(&build_dir)
@@ -149,8 +178,6 @@ pub(crate) fn finish<'ctx>(
     // `available_externally`: available for inlining but not emitted, so the
     // real symbols still resolve to the static library at link time (and no
     // symbol is duplicated).
-    let bc_path = build_dir.join("alm_runtime.bc");
-    std::fs::write(&bc_path, runtime_bc).map_err(|e| e.to_string())?;
     // The runtime-bitcode merge is DISABLED by default: re-optimizing the
     // runtime's GC-walking internals together with generated code produced
     // frames where a live object's last reference was invisible to the
@@ -167,7 +194,11 @@ pub(crate) fn finish<'ctx>(
     // build skips them entirely.
     let merge_runtime = std::env::var("ALM_MERGE_RUNTIME").is_ok();
     if merge_runtime {
-        let runtime_module = Module::parse_bitcode_from_path(&bc_path, context)
+        let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
+            RUNTIME_BC,
+            "alm_runtime",
+        );
+        let runtime_module = Module::parse_bitcode_from_buffer(&buffer, context)
             .map_err(|e| format!("could not parse runtime bitcode: {}", e))?;
         // The typed backend emits DWARF debug info (line tables mapping
         // generated code back to `.elm` source) and sets the "Debug Info
@@ -220,31 +251,19 @@ pub(crate) fn finish<'ctx>(
             inkwell::passes::PassBuilderOptions::create(),
         )
         .map_err(|e| e.to_string())?;
+    stages.done("optimize");
 
     if std::env::var("ALM_DUMP_IR").is_ok() {
         let _ = module.print_to_file(build_dir.join("program.ll"));
     }
 
-    let object = build_dir.join("program.o");
-    machine
-        .write_to_file(&module, FileType::Object, &object)
-        .map_err(|e| e.to_string())?;
-
-    let runtime = build_dir.join("runtime.a");
-    std::fs::write(&runtime, runtime_lib).map_err(|e| e.to_string())?;
+    let objects = emit_objects(module, &machine, opt, &build_dir)?;
+    stages.done("object");
 
     // The C compiler driver is used purely as a linker — no C is compiled.
-    // The regex glue object resolves the elm/regex kernels' engine.
-    let regex = build_dir.join("regex.o");
-    std::fs::write(&regex, REGEX_OBJ).map_err(|e| e.to_string())?;
-    let bytes_jmp = build_dir.join("bytes_jmp.o");
-    std::fs::write(&bytes_jmp, BYTES_JMP_OBJ).map_err(|e| e.to_string())?;
-    // The custom Immix-lite GC's register-spill trampoline; the runtime
-    // (immix_mark_and_sweep) does the collection. All allocation is the
-    // runtime's own immix heap — no external allocator to link.
-    let immix_gc = build_dir.join("immix_gc.o");
-    std::fs::write(&immix_gc, IMMIX_GC_OBJ).map_err(|e| e.to_string())?;
-    let mut args: Vec<&Path> = vec![&object, &runtime, &regex, &bytes_jmp, &immix_gc];
+    let inputs = link_inputs(&build_dir, kept)?;
+    let mut args: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
+    args.extend(inputs.iter().map(PathBuf::as_path));
     // macOS has all of these in libSystem, which `cc` always links. Elsewhere
     // they are separate libraries and the trigonometry in Basics (sin, atan2,
     // fma …) goes unresolved without them. Libraries come after the objects
@@ -253,7 +272,304 @@ pub(crate) fn finish<'ctx>(
         args.extend([Path::new("-lm"), Path::new("-lpthread"), Path::new("-ldl")]);
     }
     args.extend([Path::new("-o"), output]);
-    run_linker("cc", &args)
+    stages.done("write inputs");
+    let linked = run_linker("cc", &args);
+    stages.done("link");
+    linked
+}
+
+/// What every native program is linked with, and the name each goes by:
+/// - the runtime library;
+/// - the regex glue object, which resolves the elm/regex kernels' engine;
+/// - the setjmp/longjmp shim behind a failing `Bytes.Decode`;
+/// - the custom Immix-lite GC's register-spill trampoline (the runtime does
+///   the collection, and all allocation is its own immix heap — there is no
+///   external allocator to link).
+const LINK_INPUTS: [(&str, &[u8]); 4] = [
+    ("runtime.a", RUNTIME_LIB),
+    ("regex.o", REGEX_OBJ),
+    ("bytes_jmp.o", BYTES_JMP_OBJ),
+    ("immix_gc.o", IMMIX_GC_OBJ),
+];
+
+/// Put the `LINK_INPUTS` where the linker can read them, and say where.
+///
+/// They are 23 MB that are the same for every program this compiler builds, so
+/// given somewhere that outlives the build (`kept`: the project's cache) they
+/// are written there once, under the number the build script gave their
+/// contents — a compiler with another runtime looks under another number, and
+/// clears away what an earlier one left. Without `kept`, or if anything about
+/// it fails, they go in the build directory and are removed with it.
+fn link_inputs(build_dir: &Path, kept: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    if let Some(kept) = kept {
+        if let Some(paths) = kept_link_inputs(kept) {
+            return Ok(paths);
+        }
+    }
+    LINK_INPUTS
+        .iter()
+        .map(|(name, bytes)| {
+            let path = build_dir.join(name);
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            Ok(path)
+        })
+        .collect()
+}
+
+fn kept_link_inputs(kept: &Path) -> Option<Vec<PathBuf>> {
+    let id = env!("ALM_LINK_INPUTS_ID");
+    let dir = kept.join(id);
+    let paths: Vec<PathBuf> = LINK_INPUTS.iter().map(|(name, _)| dir.join(name)).collect();
+    // A file is only ever moved into place whole (below), so one that is
+    // there, under this number, with the right length, is the right file.
+    let whole = |path: &PathBuf, bytes: &[u8]| {
+        std::fs::metadata(path).is_ok_and(|found| found.len() == bytes.len() as u64)
+    };
+    if paths.iter().zip(&LINK_INPUTS).all(|(path, (_, bytes))| whole(path, bytes)) {
+        return Some(paths);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    for (path, (name, bytes)) in paths.iter().zip(&LINK_INPUTS) {
+        if whole(path, bytes) {
+            continue;
+        }
+        // Written under a name of this process's own and then renamed: another
+        // build of the same project may be doing the same thing right now.
+        let temporary = dir.join(format!("{name}.{}.tmp", std::process::id()));
+        if std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path)).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return None;
+        }
+    }
+    // What another compiler's runtime left here is of no use to this one.
+    if let Ok(entries) = std::fs::read_dir(kept) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && entry.file_name() != std::ffi::OsStr::new(id) {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+    Some(paths)
+}
+
+/// The machine this build is for: the one it is running on. Host cpu and
+/// features, so that generated functions' target attributes match the runtime
+/// bitcode's (built with target-cpu=native) and LLVM can inline one into the
+/// other.
+fn host_machine(opt: OptLevel) -> Result<(inkwell::targets::TargetTriple, TargetMachine), String> {
+    let triple = TargetMachine::get_default_triple();
+    let target = LlvmTarget::from_triple(&triple).map_err(|e| e.to_string())?;
+    let cpu = TargetMachine::get_host_cpu_name();
+    let features = TargetMachine::get_host_cpu_features();
+    let machine = target
+        .create_target_machine(
+            &triple,
+            cpu.to_str().unwrap(),
+            features.to_str().unwrap(),
+            opt.machine_level(),
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .ok_or("could not create target machine")?;
+    Ok((triple, machine))
+}
+
+/// How many instructions a module needs before it is worth giving part of it
+/// to another thread: below this, reading the module in again costs a thread
+/// more than the instructions it then has to select.
+const UNIT_FLOOR: usize = 4_000;
+
+/// The most threads that are given a share. A fifth finishes no sooner (see
+/// `emit_objects` on the lock they all wait for) and costs processor time
+/// that something else on the machine could have had: measured on two
+/// libraries, 8 threads took the same wall time as 4 and 20% more CPU.
+const UNIT_THREADS: usize = 4;
+
+/// Turn the optimized module into object files, and say where they are.
+///
+/// Instruction selection is the larger half of a native build and it takes
+/// one function at a time, looking at nothing else — so a module of any size
+/// is shared out between threads. LLVM keeps a module and everything in it
+/// to one thread, so each thread reads its own copy from bitcode and takes
+/// out of it every definition that is not its to emit, leaving a declaration:
+/// a reference to it is then a reference to the object that does emit it.
+///
+/// What each function compiles to is the same as from one module: this is
+/// after the optimizer, and the instructions selected for a function depend on
+/// that function alone. The one thing that has to change first is that a
+/// definition local to the module (`internal`, `private`) must become visible
+/// to the other objects — hidden, so no further than that.
+///
+/// It does not scale with the threads, and will not from in here: half of
+/// what a thread then spends is still the pass manager taking LLVM's one
+/// `PassRegistry` lock per pass per function. Four threads are about 2.7 times
+/// one. Separate processes would not share the lock.
+///
+/// `ALM_NATIVE_UNITS` sets the number of objects (`1`: the module as it is).
+fn emit_objects(
+    module: &Module,
+    machine: &TargetMachine,
+    opt: OptLevel,
+    build_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    // Every function with a body, and how many instructions it has.
+    let mut sizes: Vec<(Vec<u8>, usize)> = Vec::new();
+    // With the runtime's bitcode merged in (`ALM_MERGE_RUNTIME`) the module
+    // holds bodies that are there to be inlined and not emitted, and local
+    // definitions with the names the runtime library has for its own. That
+    // module stays whole.
+    let mut whole = false;
+    for function in module.get_functions() {
+        if function.count_basic_blocks() == 0 {
+            continue;
+        }
+        whole |= function.get_linkage() == Linkage::AvailableExternally;
+        let mut size = 0;
+        for block in function.get_basic_blocks() {
+            let mut next = block.get_first_instruction();
+            while let Some(instruction) = next {
+                size += 1;
+                next = instruction.get_next_instruction();
+            }
+        }
+        sizes.push((function.get_name().to_bytes().to_vec(), size));
+    }
+    let total: usize = sizes.iter().map(|(_, size)| size).sum();
+    let units = std::env::var("ALM_NATIVE_UNITS")
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| crate::project::job_threads(total / UNIT_FLOOR).min(UNIT_THREADS))
+        .min(sizes.len().max(1));
+    if units <= 1 || whole {
+        let object = build_dir.join("program.o");
+        machine
+            .write_to_file(module, FileType::Object, &object)
+            .map_err(|e| e.to_string())?;
+        return Ok(vec![object]);
+    }
+
+    // What was local to the module is now shared between objects.
+    let local = |linkage: Linkage| matches!(linkage, Linkage::Internal | Linkage::Private);
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 && local(function.get_linkage()) {
+            function.set_linkage(Linkage::External);
+            function.as_global_value().set_visibility(inkwell::GlobalVisibility::Hidden);
+        }
+    }
+    for (at, global) in module.get_globals().enumerate() {
+        if global.is_declaration() || !local(global.get_linkage()) {
+            continue;
+        }
+        // A private global's name was never a symbol, and it may have none.
+        if global.get_linkage() == Linkage::Private {
+            global.set_name(&format!("alm.local.{at}"));
+        }
+        global.set_linkage(Linkage::External);
+        global.set_visibility(inkwell::GlobalVisibility::Hidden);
+    }
+
+    // Functions in the order the module has them, a run of them to each
+    // object, the runs about the same size.
+    let share = total / units + 1;
+    let mut owner: std::collections::HashMap<Vec<u8>, usize> =
+        std::collections::HashMap::with_capacity(sizes.len());
+    let (mut unit, mut filled) = (0, 0);
+    for (name, size) in sizes {
+        if filled >= share && unit + 1 < units {
+            unit += 1;
+            filled = 0;
+        }
+        filled += size;
+        owner.insert(name, unit);
+    }
+    let units = unit + 1;
+
+    let bitcode = module.write_bitcode_to_memory();
+    let bitcode: &[u8] = bitcode.as_slice();
+    let objects: Vec<PathBuf> =
+        (0..units).map(|unit| build_dir.join(format!("program.{unit}.o"))).collect();
+    let owner = &owner;
+    let emitted: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = objects
+            .iter()
+            .enumerate()
+            .map(|(unit, object)| scope.spawn(move || emit_unit(bitcode, unit, owner, opt, object)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or_else(|_| Err("a code generation thread panicked".to_string())))
+            .collect()
+    });
+    for result in emitted {
+        result?;
+    }
+    Ok(objects)
+}
+
+/// One thread's share of `emit_objects`: the object for the functions `owner`
+/// gives to `unit`. Everything that is not a function — the globals — goes in
+/// the first.
+fn emit_unit(
+    bitcode: &[u8],
+    unit: usize,
+    owner: &std::collections::HashMap<Vec<u8>, usize>,
+    opt: OptLevel,
+    object: &Path,
+) -> Result<(), String> {
+    let context = Context::create();
+    let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(bitcode, "unit");
+    let module = Module::parse_bitcode_from_buffer(&buffer, &context)
+        .map_err(|e| format!("could not read the module back: {e}"))?;
+    // A function that is another object's to emit is reduced to its
+    // declaration. Marking it `available_externally` would be enough to keep
+    // it out of the object, but not out of the way: the pass manager still
+    // walks every function that has a body through every pass, and each step
+    // of that takes a lock all of LLVM shares (`PassRegistry`, for the pass's
+    // name). Eight threads each doing that for the whole module spent most
+    // of their time waiting for one another.
+    let others: Vec<FunctionValue> = module
+        .get_functions()
+        .filter(|function| {
+            function.count_basic_blocks() > 0
+                && owner.get(function.get_name().to_bytes()) != Some(&unit)
+        })
+        .collect();
+    for function in others {
+        let name = function.get_name().to_string_lossy().into_owned();
+        let declared = module.add_function("alm.declared", function.get_type(), Some(Linkage::External));
+        declared.set_call_conventions(function.get_call_conventions());
+        // What the optimizer worked out about the function is what a call to
+        // it is compiled against, in this object as in the one that emits it.
+        let places = [AttributeLoc::Function, AttributeLoc::Return]
+            .into_iter()
+            .chain((0..function.count_params()).map(AttributeLoc::Param));
+        for place in places {
+            for attribute in function.attributes(place) {
+                declared.add_attribute(place, attribute);
+            }
+        }
+        declared
+            .as_global_value()
+            .set_visibility(function.as_global_value().get_visibility());
+        function.replace_all_uses_with(declared);
+        // SAFETY: nothing refers to `function` any more — every use was just
+        // moved to `declared` — and it is not used again here.
+        unsafe { function.delete() };
+        declared.as_global_value().set_name(&name);
+    }
+    if unit != 0 {
+        for global in module.get_globals() {
+            if !global.is_declaration() {
+                global.set_linkage(Linkage::AvailableExternally);
+            }
+        }
+    }
+    let (_, machine) = host_machine(opt)?;
+    machine
+        .write_to_file(&module, FileType::Object, object)
+        .map_err(|e| e.to_string())
 }
 
 /// Removes the transient build dir when the build ends (success or error),
