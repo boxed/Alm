@@ -81,7 +81,7 @@ fn question() -> String {
         sentence(
             [
                 words("Check out"),
-                vec![cyan("<https://elm-lang.org/0.19.1/init>")],
+                vec![cyan("<https://elm-lang.org/0.19.3/init>")],
                 words("for all the answers!"),
             ]
             .concat(),
@@ -102,7 +102,7 @@ fn already_exists(color: bool) -> String {
         sentence(
             [
                 words("Maybe"),
-                vec![cyan("<https://elm-lang.org/0.19.1/init>")],
+                vec![cyan("<https://elm-lang.org/0.19.3/init>")],
                 words("can help you figure out what to do next?"),
             ]
             .concat(),
@@ -187,7 +187,7 @@ fn outline(solution: &BTreeMap<String, Version>) -> String {
     "source-directories": [
         "src"
     ],
-    "elm-version": "0.19.1",
+    "elm-version": "{}",
     "dependencies": {{
         "direct": {},
         "indirect": {}
@@ -198,6 +198,7 @@ fn outline(solution: &BTreeMap<String, Version>) -> String {
     }}
 }}
 "#,
+        packages::ELM_VERSION,
         block(direct),
         block(indirect)
     )
@@ -232,7 +233,7 @@ mod tests {
     "source-directories": [
         "src"
     ],
-    "elm-version": "0.19.1",
+    "elm-version": "0.19.3",
     "dependencies": {
         "direct": {
             "elm/browser": "1.0.2",
@@ -267,7 +268,7 @@ mod tests {
     fn the_question_reads_like_elms() {
         let text = question();
         assert!(text.starts_with("Hello! Elm projects always start with an elm.json file."));
-        assert!(text.contains("Check out <https://elm-lang.org/0.19.1/init> for all the answers!"));
+        assert!(text.contains("Check out <https://elm-lang.org/0.19.3/init> for all the answers!"));
         assert!(text.ends_with("create an elm.json file now? [Y/n]: "));
         for line in text.lines() {
             assert!(line.chars().count() <= 80, "line wider than 80 columns: {line:?}");

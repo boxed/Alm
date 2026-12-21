@@ -1,8 +1,9 @@
 //! Differential test for the *colored* rendering of syntax errors.
 //!
 //! `parse_error_test` pins the plain text; this pins the ANSI a terminal gets.
-//! Each `parse_errors_ansi/<name>.txt` is `elm make` 0.19.1's exact terminal
-//! output for the matching `parse_errors/<name>.elm`, captured under a pty.
+//! Each `parse_errors_ansi/<name>.txt` is `elm make`'s exact terminal output
+//! for the matching `parse_errors/<name>.elm`, captured under a pty — from elm
+//! 0.19.1, with the links moved to 0.19.3 as `parse_error_test` describes.
 //!
 //! Besides the shared chrome — dull-cyan header bar, vivid-red carets and `>`
 //! markers, underlined `Hint`/`Note` labels — elm colors words inside the

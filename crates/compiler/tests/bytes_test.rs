@@ -519,7 +519,7 @@ main =
 fn write_project(main: &str) -> common::TestDir {
     let dir = common::test_dir("alm-bytes", "t");
     let src = dir.join("src");
-    let pkg = dir.join("elm-home/0.19.1/packages/elm/bytes/1.0.8/src");
+    let pkg = dir.join("elm-home/0.19.3/packages/elm/bytes/1.0.8/src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::create_dir_all(pkg.join("Bytes")).unwrap();
     std::fs::write(dir.join("elm.json"), r#"{ "type": "application", "source-directories": ["src"], "dependencies": { "direct": { "elm/bytes": "1.0.8" }, "indirect": {} }, "test-dependencies": { "direct": {}, "indirect": {} } }"#).unwrap();

@@ -4,7 +4,7 @@ A keyed [js-framework-benchmark](https://github.com/krausest/js-framework-benchm
 app (create / append / update / swap / select / remove / clear rows) implemented
 five ways and timed in a real headless Chrome:
 
-- **elm** — official 0.19.1 compiler
+- **elm** — official 0.19.3 compiler
 - **alm-js** — `alm make --target=js`
 - **alm-wasm** — `alm make --target=wasm-gc`, run through the DOM-host JS shim (`shim.js`)
 - **react** — React 18, keyed, `createRoot`

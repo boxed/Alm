@@ -1,6 +1,6 @@
 port module Main exposing (main)
 
-{-| Browser runtime stress test. Compiled with both alm and elm 0.19.1;
+{-| Browser runtime stress test. Compiled with both alm and elm 0.19.3;
 the same in-page harness drives both and the results must agree.
 -}
 

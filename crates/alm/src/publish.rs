@@ -231,10 +231,7 @@ fn verify_version(
 }
 
 fn published_docs(name: &str, version: Version) -> Option<Documentation> {
-    let path = packages::packages_root()
-        .join(name.replace('/', std::path::MAIN_SEPARATOR_STR))
-        .join(version.to_string())
-        .join("docs.json");
+    let path = packages::cached_path(name, &version.to_string(), "docs.json").unwrap_or_default();
     docs_json::parse(&std::fs::read_to_string(path).ok()?, Names::Short)
 }
 

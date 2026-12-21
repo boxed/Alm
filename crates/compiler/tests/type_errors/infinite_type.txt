@@ -17,7 +17,7 @@ can flow through, but your code is saying it specifically wants a function.
 Maybe change your type annotation to be more specific? Maybe change the code to
 be more general?
 
-Read <https://elm-lang.org/0.19.1/type-annotations> for more advice!
+Read <https://elm-lang.org/0.19.3/type-annotations> for more advice!
 
 -- INFINITE TYPE -------------------------------------------------- src/Main.elm
 
@@ -31,5 +31,5 @@ type that repeat something already printed out infinitely.
     ∞ -> a
 
 Staring at this type is usually not so helpful, so I recommend reading the hints
-at <https://elm-lang.org/0.19.1/infinite-type> to get unstuck!
+at <https://elm-lang.org/0.19.3/infinite-type> to get unstuck!
 

@@ -87,6 +87,8 @@ pub struct Checker<'a> {
     unions: HashMap<(Name, Name), UnionInfo>,
     interfaces: &'a Interfaces,
     module_name: Name,
+    /// Which variable references were written as `(op)`, by region.
+    operator_refs: &'a HashMap<Region, Name>,
     /// Rigid type variables introduced by enclosing annotations; inner
     /// annotations reuse them so `a` means the same thing throughout.
     rigid_scope: Vec<HashMap<Name, Variable>>,
@@ -212,6 +214,7 @@ pub fn check_module_with(
         unions,
         interfaces,
         module_name: module.name.clone(),
+        operator_refs: &module.operator_refs,
         rigid_scope: Vec::new(),
         zonk_name_counter: 0,
         let_depth: 0,
@@ -1147,6 +1150,10 @@ impl Checker<'_> {
 
     /// `Reporting.Error.Type.Category` — what kind of thing an expression is,
     /// which decides how a report describes the type it found.
+    fn func_name(&self, func: &can::Expr) -> TMaybeName {
+        func_name(func, self.operator_refs)
+    }
+
     fn category_of(&self, expr: &can::Expr) -> TCategory {
         use can::Expr_::*;
         match &expr.value {
@@ -1163,10 +1170,13 @@ impl Checker<'_> {
             Case(..) => TCategory::Case,
             Accessor(field) => TCategory::Accessor(field.to_string()),
             Access(_, field) => TCategory::Access(field.value.to_string()),
+            VarTopLevel(_) | VarForeign(..) if self.operator_refs.contains_key(&expr.region) => {
+                TCategory::Operator(self.operator_refs[&expr.region].to_string())
+            }
             VarLocal(name) | VarTopLevel(name) => TCategory::Local(name.to_string()),
             VarForeign(_, name) => TCategory::Foreign(name.to_string()),
             VarCtor(_, _, ctor) => TCategory::Foreign(ctor.name.to_string()),
-            Call(func, _) => TCategory::CallResult(func_name(func)),
+            Call(func, _) => TCategory::CallResult(self.func_name(func)),
             Binop(op, ..) => TCategory::CallResult(TMaybeName::OpName(op.to_string())),
             Negate(_) => TCategory::Number,
             Let(_, body) => self.category_of(body),
@@ -1791,7 +1801,7 @@ impl Checker<'_> {
                 // parameter types, as elm does, so a failure can name which
                 // argument is wrong instead of blaming the whole call.
                 let func_var = self.infer_expr(func)?;
-                let name = func_name(func);
+                let name = self.func_name(func);
                 let arity = self.arrow_arity(func_var);
                 if arity < args.len() && self.is_known_function(func_var) {
                     let mut names = types::ErrorTypeNames::new();
@@ -2116,9 +2126,13 @@ impl GeneralizeState {
 }
 
 /// `Reporting.Error.Type.MaybeName` for the function in a call.
-fn func_name(func: &can::Expr) -> TMaybeName {
+fn func_name(func: &can::Expr, operator_refs: &HashMap<Region, Name>) -> TMaybeName {
     use can::Expr_::*;
     match &func.value {
+        // `(+) 1 2`: elm names the operator, not the function behind it.
+        VarTopLevel(_) | VarForeign(..) if operator_refs.contains_key(&func.region) => {
+            TMaybeName::OpName(operator_refs[&func.region].to_string())
+        }
         VarLocal(name) | VarTopLevel(name) | VarForeign(_, name) => {
             TMaybeName::FuncName(name.to_string())
         }

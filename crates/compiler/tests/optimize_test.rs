@@ -29,7 +29,7 @@ fn write_project(source: &str) -> common::TestDir {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(
         dir.join("elm.json"),
-        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.1",
+        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.3",
              "dependencies": { "direct": { "elm/core": "1.0.5" }, "indirect": {} },
              "test-dependencies": { "direct": {}, "indirect": {} } }"#,
     )
@@ -96,7 +96,7 @@ fn only_modules_that_use_debug_are_named() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(
         dir.join("elm.json"),
-        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.1",
+        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.3",
              "dependencies": { "direct": { "elm/core": "1.0.5" }, "indirect": {} },
              "test-dependencies": { "direct": {}, "indirect": {} } }"#,
     )

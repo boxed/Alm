@@ -76,7 +76,7 @@ fn project_with(dir: &Path, label: &str) {
     std::fs::create_dir_all(&src).expect("create src");
     std::fs::write(
         dir.join("elm.json"),
-        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.1",
+        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.3",
             "dependencies": { "direct": { "elm/core": "1.0.5" }, "indirect": {} },
             "test-dependencies": { "direct": {}, "indirect": {} } }"#,
     )
@@ -296,7 +296,7 @@ fn moving_a_module_between_source_dirs_is_picked_up() {
     std::fs::write(
         dir.join("elm.json"),
         r#"{ "type": "application", "source-directories": ["src", "vendor"],
-            "elm-version": "0.19.1",
+            "elm-version": "0.19.3",
             "dependencies": { "direct": { "elm/core": "1.0.5" }, "indirect": {} },
             "test-dependencies": { "direct": {}, "indirect": {} } }"#,
     )

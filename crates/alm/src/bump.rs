@@ -194,10 +194,7 @@ fn replace_version(outline: &str, target: Version) -> Option<String> {
 }
 
 fn published_docs(name: &str, version: Version, color: bool) -> Result<Documentation, String> {
-    let path = packages::packages_root()
-        .join(name.replace('/', std::path::MAIN_SEPARATOR_STR))
-        .join(version.to_string())
-        .join("docs.json");
+    let path = packages::cached_path(name, &version.to_string(), "docs.json").unwrap_or_default();
     let text = std::fs::read_to_string(&path).map_err(|_| missing_docs(name, version, color))?;
     docs_json::parse(&text, Names::Short).ok_or_else(|| missing_docs(name, version, color))
 }

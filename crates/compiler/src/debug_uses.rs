@@ -96,7 +96,7 @@ pub fn debug_remnants_report(modules: &[Name]) -> crate::reporting::Report {
                     4,
                     Doc::reflow(
                         "(1) It shortens record field names. This makes the generated JavaScript \
-                         is smaller, but `Debug.toString` cannot know the real field names \
+                         smaller, but `Debug.toString` cannot know the real field names \
                          anymore.",
                     ),
                 )),

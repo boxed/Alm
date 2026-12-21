@@ -124,6 +124,11 @@ pub struct Module {
     /// `effect module` manager, if this is an effect module. The home is
     /// `Module.name`.
     pub manager: Option<Manager>,
+    /// Where an operator was written as a value, `(+)`, and which one. Such a
+    /// reference is canonicalized to a plain variable naming the operator's
+    /// function (`Basics.add`), which is all code generation wants; a type
+    /// error still has to call it `(+)`, as elm's `Can.VarOperator` lets it.
+    pub operator_refs: std::collections::HashMap<crate::reporting::annotation::Region, Name>,
 }
 
 #[derive(Debug, Clone)]

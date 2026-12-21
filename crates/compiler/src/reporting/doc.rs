@@ -465,7 +465,7 @@ mod fill_tests {
         let samples = [
             "Hint: Everything in a list must be the same type of value. This way, we never \
              run into unexpected values partway through a List.map, List.foldl, etc. Read \
-             <https://elm-lang.org/0.19.1/custom-types> to learn how to “mix” types.",
+             <https://elm-lang.org/0.19.3/custom-types> to learn how to “mix” types.",
             "short",
             "",
             "exactly eighty columns of text here to check the boundary case works right ok",

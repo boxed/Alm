@@ -537,6 +537,9 @@ pub enum Category {
     Unit,
     Local(String),
     Foreign(String),
+    /// An operator written as a value, `(+)`. New in elm 0.19.3, which used
+    /// to report these as `Foreign`.
+    Operator(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -614,6 +617,7 @@ fn args_word(n: usize) -> String {
 fn add_category(this_is: &str, category: &Category) -> String {
     match category {
         Category::Local(name) | Category::Foreign(name) => format!("This `{name}` value is a:"),
+        Category::Operator(op) => format!("This ({op}) operator is a:"),
         Category::Access(field) => format!("The value at .{field} is a:"),
         Category::Accessor(field) => format!("This .{field} field access function has type:"),
         Category::If => "This `if` expression produces:".to_string(),
@@ -2250,7 +2254,7 @@ pub fn to_pattern_report(
                         add_pattern_category(&format!("The {ith} pattern is trying to match"), category),
                         "But all the previous patterns match:".to_string(),
                         vec![Section::para(
-                            "Note: A `case` expression can only handle one type of value, so you                              may want to use <https://elm-lang.org/0.19.1/custom-types> to handle                              “mixing” types."
+                            "Note: A `case` expression can only handle one type of value, so you                              may want to use <https://elm-lang.org/0.19.3/custom-types> to handle                              “mixing” types."
                                 .to_string(),
                         )],
                     )
@@ -2271,7 +2275,7 @@ pub fn to_pattern_report(
                         add_pattern_category(&format!("The {ith} pattern is trying to match"), category),
                         "But all the previous patterns in the list are:".to_string(),
                         vec![Section::para(
-                            "Hint: Everything in a list must be the same type of value. This way,                              we never run into unexpected values partway through a List.map,                              List.foldl, etc. Read <https://elm-lang.org/0.19.1/custom-types> to                              learn how to “mix” types."
+                            "Hint: Everything in a list must be the same type of value. This way,                              we never run into unexpected values partway through a List.map,                              List.foldl, etc. Read <https://elm-lang.org/0.19.3/custom-types> to                              learn how to “mix” types."
                                 .to_string(),
                         )],
                     )

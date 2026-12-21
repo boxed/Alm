@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build all five keyed-table apps into build/. Requires: elm 0.19.1, node (with
+# Build all five keyed-table apps into build/. Requires: elm 0.19.3, node (with
 # `npm install` already run here), and alm's release binary. React & Svelte need
 # node_modules (npm install).
 set -e

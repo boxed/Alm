@@ -13,7 +13,7 @@ use alm_compiler::{generate, ir, project};
 const ELM_JSON: &str = r#"{
     "type": "application",
     "source-directories": ["src"],
-    "elm-version": "0.19.1",
+    "elm-version": "0.19.3",
     "dependencies": {
         "direct": { "elm/core": "1.0.5", "elm/time": "1.0.0" },
         "indirect": {}

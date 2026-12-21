@@ -252,6 +252,7 @@ fn canonicalize_expr(env: &mut Env, expr: &src::Expr) -> CResult<can::Expr> {
             let entry = env.binops.get(op).ok_or_else(|| {
                 Error::new(format!("I do not recognize the `{}` operator.", op), region)
             })?;
+            env.operator_refs.insert(region, op.clone());
             if entry.home == env.module_name {
                 can::Expr_::VarTopLevel(entry.function.clone())
             } else {

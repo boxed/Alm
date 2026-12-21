@@ -362,7 +362,7 @@ fn alm_diff(dir: &Path, home: &Path, args: &[&str]) -> (bool, String, String) {
 /// Put a package version into a fake cache: an outline, a `src` and the
 /// `docs.json` a diff reads.
 fn cache_package(home: &Path, name: &str, version: &str, docs: &str) -> PathBuf {
-    let dir = home.join("0.19.1/packages").join(name).join(version);
+    let dir = home.join("0.19.3/packages").join(name).join(version);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
         dir.join("elm.json"),
@@ -580,7 +580,7 @@ fn bump_refuses_a_version_nothing_could_depend_on() {
 fn bump_explains_versioning_for_an_unpublished_package() {
     let dir = temp_dir();
     let home = dir.join("elm-home");
-    std::fs::create_dir_all(home.join("0.19.1/packages")).unwrap();
+    std::fs::create_dir_all(home.join("0.19.3/packages")).unwrap();
     let project = work_dir(&dir, "1.0.0", "");
 
     let (ok, stdout, stderr) = alm_bump(&project, &home, "");

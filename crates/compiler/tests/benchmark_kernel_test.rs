@@ -51,12 +51,12 @@ fn run(main: &str) -> String {
     let _guard = ELM_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = common::test_dir("alm-benchmark", "run");
     let src = dir.join("src");
-    let pkg = dir.join("elm-home/0.19.1/packages/elm-explorations/benchmark/1.0.2");
+    let pkg = dir.join("elm-home/0.19.3/packages/elm-explorations/benchmark/1.0.2");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::create_dir_all(pkg.join("src/Benchmark")).unwrap();
     std::fs::write(
         dir.join("elm.json"),
-        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.1",
+        r#"{ "type": "application", "source-directories": ["src"], "elm-version": "0.19.3",
              "dependencies": { "direct": { "elm-explorations/benchmark": "1.0.2" }, "indirect": {} },
              "test-dependencies": { "direct": {}, "indirect": {} } }"#,
     )

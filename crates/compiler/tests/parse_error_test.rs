@@ -1,7 +1,12 @@
 //! Differential parse-error tests: each `parse_errors/<name>.elm` fixture must
 //! produce a diagnostic byte-identical to `parse_errors/<name>.txt`, which is
-//! the exact stderr of `elm make` 0.19.1 on the same source. This pins alm's
+//! the exact stderr of `elm make` on the same source. This pins alm's
 //! syntax errors to the official compiler's (`Reporting.Error.Syntax`).
+//!
+//! The captures were taken from elm 0.19.1. For 0.19.3 only their documentation
+//! links were rewritten (`elm-lang.org/0.19.1/…` → `0.19.3`): comparing the two
+//! releases' reporting sources shows no other change to these reports. They
+//! have not been re-captured from a 0.19.3 binary.
 
 use std::fs;
 use std::path::Path;

@@ -83,7 +83,8 @@ rebuild-and-write but leaves the page alone, for apps with their own reloader.
 - **Exhaustiveness checking** (Maranget's algorithm) — missing branches are
   errors listing example patterns; redundant branches are rejected.
 - **Byte-exact parse errors** — 89 differential fixtures against `elm make`
-  0.19.1, matching in plain text, in color, and as `--report=json`. The one
+  (captured from 0.19.1; 0.19.3 changes only the links in them), matching in
+  plain text, in color, and as `--report=json`. The one
   deviation is malformed GLSL: alm reports `SHADER PROBLEM` too, but through a
   different third-party parser, so the embedded message differs.
 - **Byte-exact type errors** — elm's pretty-printer ported, so the found and

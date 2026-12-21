@@ -9,5 +9,5 @@ Here are some examples of valid `port module` declarations:
     port module WebSockets exposing (send, listen, keepAlive)
     port module Maps exposing (Location, goto)
 
-Note: Read <https://elm-lang.org/0.19.1/ports> for more help.
+Note: Read <https://elm-lang.org/0.19.3/ports> for more help.
 

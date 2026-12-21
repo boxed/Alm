@@ -204,7 +204,7 @@ pub fn code_block(lines: Vec<Doc>) -> Section {
 
 /// `D.makeLink`.
 pub fn link(page: &str) -> Doc {
-    Doc::text(format!("<https://elm-lang.org/0.19.1/{page}>"))
+    Doc::text(format!("<https://elm-lang.org/{}/{page}>", crate::packages::ELM_VERSION))
 }
 
 const WIDTH: usize = 80;

@@ -563,7 +563,7 @@ fn welcome(color: bool) -> String {
     let dashes = "-".repeat(74usize.saturating_sub(title.chars().count()));
     let doc = Doc::vcat(vec![
         // The spaces around the title sit outside the colored runs, as elm's
-        // do — `<grey>----</grey> <cyan>alm 0.19.1.1</cyan> <grey>---…</grey>`.
+        // do — `<grey>----</grey> <cyan>alm 0.19.3.1</cyan> <grey>---…</grey>`.
         Doc::concat(vec![
             Doc::color(Color::BlackVivid, Doc::text("----")),
             Doc::text(" "),
@@ -632,9 +632,10 @@ fn default_outline() -> String {
         .map(|name| format!("            \"{name}\": \"{}\"", versions(name)))
         .collect::<Vec<_>>()
         .join(",\n");
+    let elm = alm_compiler::packages::ELM_VERSION;
     format!(
         "{{\n    \"type\": \"application\",\n    \"source-directories\": [\n        \"src\"\n    ],\n\
-         \x20   \"elm-version\": \"0.19.1\",\n    \"dependencies\": {{\n        \"direct\": {{\n{direct}\n        }},\n\
+         \x20   \"elm-version\": \"{elm}\",\n    \"dependencies\": {{\n        \"direct\": {{\n{direct}\n        }},\n\
          \x20       \"indirect\": {{}}\n    }},\n    \"test-dependencies\": {{\n        \"direct\": {{}},\n\
          \x20       \"indirect\": {{}}\n    }}\n}}\n"
     )

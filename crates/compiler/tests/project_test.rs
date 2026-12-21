@@ -740,7 +740,7 @@ fn packages_resolve_from_elm_home() {
     let dir = common::test_dir("alm-pkg", "t");
     let src = dir.join("src");
     let pkg_src = dir
-        .join("elm-home/0.19.1/packages/acme/tools/1.0.0/src");
+        .join("elm-home/0.19.3/packages/acme/tools/1.0.0/src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::create_dir_all(&pkg_src).unwrap();
     std::fs::write(
@@ -773,6 +773,54 @@ fn packages_resolve_from_elm_home() {
     assert_eq!(result.unwrap(), "PKG!");
 }
 
+/// alm cannot download, so a package the 0.19.3 cache lacks is taken from the
+/// cache an older elm release left behind — and the 0.19.3 copy wins when both
+/// have it.
+#[test]
+fn packages_fall_back_to_an_older_releases_cache() {
+    let dir = common::test_dir("alm-pkg-fallback", "t");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let package = |release: &str, name: &str, body: &str| {
+        let pkg_src = dir.join(format!("elm-home/{release}/packages/acme/{name}/1.0.0/src"));
+        std::fs::create_dir_all(&pkg_src).unwrap();
+        let module = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+        std::fs::write(
+            pkg_src.join(format!("{module}.elm")),
+            format!("module {module} exposing (word)\n\nword : String\nword = \"{body}\"\n"),
+        )
+        .unwrap();
+    };
+    package("0.19.1", "old", "from 0.19.1");
+    package("0.19.2", "mid", "from 0.19.2");
+    package("0.19.1", "both", "stale");
+    package("0.19.3", "both", "from 0.19.3");
+    std::fs::write(
+        dir.join("elm.json"),
+        r#"{
+    "type": "application",
+    "source-directories": ["src"],
+    "dependencies": {
+        "direct": { "acme/old": "1.0.0", "acme/mid": "1.0.0", "acme/both": "1.0.0" },
+        "indirect": {}
+    }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("Main.elm"),
+        "module Main exposing (main)\n\nimport Both\nimport Mid\nimport Old\n\n\
+         main = String.join \", \" [ Old.word, Mid.word, Both.word ]\n",
+    )
+    .unwrap();
+
+    let _guard = ELM_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("ELM_HOME", dir.join("elm-home"));
+    let result = compile_and_run(&src.join("Main.elm"));
+    std::env::remove_var("ELM_HOME");
+    assert_eq!(result.unwrap(), "from 0.19.1, from 0.19.2, from 0.19.3");
+}
+
 #[test]
 fn duplicate_module_names_resolve_per_package() {
     // Two different packages each define a module named `Bar`. Elm scopes each
@@ -783,7 +831,7 @@ fn duplicate_module_names_resolve_per_package() {
     // elm-community/html-extra and arowM/html-extra expose `Html.Extra`.
     let dir = common::test_dir("alm-dupmod", "t");
     let src = dir.join("src");
-    let pkgs = dir.join("elm-home/0.19.1/packages");
+    let pkgs = dir.join("elm-home/0.19.3/packages");
     let one = pkgs.join("pp/one/1.0.0");
     let two = pkgs.join("qq/two/1.0.0");
     std::fs::create_dir_all(&src).unwrap();
@@ -904,7 +952,7 @@ fn qualified_foreign_constructors_and_alias_ctors() {
 fn elm_bytes_encode_decode_roundtrip() {
     let dir = common::test_dir("alm-bytes", "t");
     let src = dir.join("src");
-    let pkg_src = dir.join("elm-home/0.19.1/packages/elm/bytes/1.0.8/src");
+    let pkg_src = dir.join("elm-home/0.19.3/packages/elm/bytes/1.0.8/src");
     std::fs::create_dir_all(src.join("")).unwrap();
     std::fs::create_dir_all(pkg_src.join("Bytes")).unwrap();
     std::fs::write(
@@ -1409,7 +1457,7 @@ fn a_package_project_resolves_its_own_version_ranges() {
     // MODULE NOT FOUND.
     let dir = common::test_dir("alm-pkgranges", "t");
     let src = dir.join("src");
-    let pkgs = dir.join("elm-home/0.19.1/packages");
+    let pkgs = dir.join("elm-home/0.19.3/packages");
     let dep = pkgs.join("acme/tools/1.2.0");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::create_dir_all(dep.join("src")).unwrap();

@@ -99,10 +99,7 @@ fn published(name: &str, version: Version, color: bool) -> Result<Documentation,
     if !known.contains(&version) {
         return Err(unknown_version(name, version, &known, color));
     }
-    let path = packages::packages_root()
-        .join(name.replace('/', std::path::MAIN_SEPARATOR_STR))
-        .join(version.to_string())
-        .join("docs.json");
+    let path = packages::cached_path(name, &version.to_string(), "docs.json").unwrap_or_default();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Err(no_docs(name, version, color));
     };

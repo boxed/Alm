@@ -4,8 +4,9 @@
 //! In a terminal elm also emits ANSI escapes — a dull-cyan header bar, vivid-red
 //! carets, dull-yellow for the types at fault, vivid green for the thing it
 //! suggests you use instead, and an underlined `Hint`/`Note` label. Each
-//! `type_errors_ansi/<name>.txt` is `elm make` 0.19.1's exact terminal output
-//! for the matching `type_errors/<name>.elm`, captured under a pty.
+//! `type_errors_ansi/<name>.txt` is `elm make`'s exact terminal output for the
+//! matching `type_errors/<name>.elm`, captured under a pty — from elm 0.19.1,
+//! with the links moved to 0.19.3 as `type_error_test` describes.
 //!
 //! Fixtures listed in `KNOWN_DIFFERENT` here are the ones whose *plain* text
 //! already differs (see `type_error_test`), so their colors cannot match

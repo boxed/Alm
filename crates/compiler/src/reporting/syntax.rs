@@ -615,7 +615,7 @@ impl SyntaxError {
                             .to_string(),
                     ),
                     Section::para(
-                        "Read <https://elm-lang.org/0.19.1/imports> to learn more.".to_string(),
+                        "Read <https://elm-lang.org/0.19.3/imports> to learn more.".to_string(),
                     ),
                 ],
             ),
@@ -658,7 +658,7 @@ impl SyntaxError {
                 vec![note(words(
                     "Ports are not a traditional FFI for calling JS functions directly. \
                      They need a different mindset! Read \
-                     <https://elm-lang.org/0.19.1/ports> to learn the syntax and how to use \
+                     <https://elm-lang.org/0.19.3/ports> to learn the syntax and how to use \
                      it effectively."
                         ,
                 ))],
@@ -970,7 +970,7 @@ impl SyntaxError {
                             .to_string(),
                     ),
                     Section::para(
-                        "Read <https://elm-lang.org/0.19.1/imports> to learn more.".to_string(),
+                        "Read <https://elm-lang.org/0.19.3/imports> to learn more.".to_string(),
                     ),
                 ],
             ),
@@ -991,7 +991,7 @@ impl SyntaxError {
                             .to_string(),
                     ),
                     Section::para(
-                        "Read <https://elm-lang.org/0.19.1/imports> to learn more.".to_string(),
+                        "Read <https://elm-lang.org/0.19.3/imports> to learn more.".to_string(),
                     ),
                 ],
             ),
@@ -1046,7 +1046,7 @@ impl SyntaxError {
                             .to_string(),
                     ),
                     note(words(
-                        "Read <https://elm-lang.org/0.19.1/ports> for more help."
+                        "Read <https://elm-lang.org/0.19.3/ports> for more help."
                             ,
                     )),
                 ],

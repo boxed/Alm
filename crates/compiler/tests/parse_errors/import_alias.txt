@@ -12,5 +12,5 @@ I was expecting to see an alias next, like in these examples:
 
 Notice that the alias always starts with a capital letter. That is required!
 
-Read <https://elm-lang.org/0.19.1/imports> to learn more.
+Read <https://elm-lang.org/0.19.3/imports> to learn more.
 

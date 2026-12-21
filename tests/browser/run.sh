@@ -1,7 +1,7 @@
 #!/bin/sh
 # Real-browser validation: compiles the test apps with alm AND the official
 # elm compiler, runs the identical harness in headless Chrome, and prints
-# both result sets. Requires: elm 0.19.1, Google Chrome, node.
+# both result sets. Requires: elm 0.19.3, Google Chrome, node.
 set -e
 cd "$(dirname "$0")"
 ALM=${ALM:-../../target/release/alm}

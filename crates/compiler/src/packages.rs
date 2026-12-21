@@ -1,13 +1,25 @@
-//! Reading the local package cache (`~/.elm/0.19.1/packages`).
+//! Reading the local package cache (`~/.elm/0.19.3/packages`).
 //!
 //! alm never goes to the network: everything it knows about a package comes
 //! from what `elm` has already downloaded. That is enough to resolve a
 //! dependency set — each cached package carries its own `elm.json` with its
 //! constraints — and it keeps `alm init`/`install` usable offline, at the cost
 //! of only ever choosing among versions already on the machine.
+//!
+//! elm keeps one cache per compiler release and fills a new one from the
+//! registry. alm cannot do that, so besides the cache of the release it tracks
+//! it also reads the ones older 0.19 releases left behind: a published package
+//! version is the same source whichever release downloaded it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// The elm release alm implements: the directory it looks for under
+/// `ELM_HOME`, the `elm-version` it writes, the release its links point at.
+pub const ELM_VERSION: &str = "0.19.3";
+
+/// Releases whose package caches alm reads, in the order it prefers them.
+const CACHE_VERSIONS: [&str; 3] = [ELM_VERSION, "0.19.2", "0.19.1"];
 
 /// A package version, ordered the way Elm orders them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,12 +103,35 @@ impl std::fmt::Display for Constraint {
     }
 }
 
-/// The cache directory holding `<author>/<name>/<version>`.
-pub fn packages_root() -> PathBuf {
-    let home = std::env::var("ELM_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+/// `ELM_HOME`, or `~/.elm` when it is not set.
+fn elm_home() -> PathBuf {
+    std::env::var("ELM_HOME").map(PathBuf::from).unwrap_or_else(|_| {
         PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".elm")
-    });
-    home.join("0.19.1").join("packages")
+    })
+}
+
+/// The cache directory holding `<author>/<name>/<version>` for the release alm
+/// tracks — where elm itself would look.
+pub fn packages_root() -> PathBuf {
+    elm_home().join(ELM_VERSION).join("packages")
+}
+
+/// Every cache directory alm reads, most preferred first.
+pub fn packages_roots() -> Vec<PathBuf> {
+    let home = elm_home();
+    CACHE_VERSIONS.iter().map(|release| home.join(release).join("packages")).collect()
+}
+
+/// Where `relative` (`"src"`, `"elm.json"`, `"docs.json"`) of a cached package
+/// version is, in the first cache that has it. Asking per file rather than per
+/// package matters for `docs.json`, which elm fetches separately and only for
+/// the packages it has been asked to diff.
+pub fn cached_path(package: &str, version: &str, relative: &str) -> Option<PathBuf> {
+    let (author, name) = package.split_once('/')?;
+    packages_roots()
+        .into_iter()
+        .map(|root| root.join(author).join(name).join(version).join(relative))
+        .find(|path| path.exists())
 }
 
 /// Every version of `author/name` on this machine, ascending. A directory
@@ -105,26 +140,25 @@ pub fn cached_versions(package: &str) -> Vec<Version> {
     let Some((author, name)) = package.split_once('/') else {
         return Vec::new();
     };
-    let dir = packages_root().join(author).join(name);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut versions: Vec<Version> = entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            entry.path().join("elm.json").is_file().then_some(())?;
-            Version::parse(entry.file_name().to_str()?)
+    let mut versions: Vec<Version> = packages_roots()
+        .into_iter()
+        .filter_map(|root| std::fs::read_dir(root.join(author).join(name)).ok())
+        .flat_map(|entries| {
+            entries.filter_map(|entry| {
+                let entry = entry.ok()?;
+                entry.path().join("elm.json").is_file().then_some(())?;
+                Version::parse(entry.file_name().to_str()?)
+            })
         })
         .collect();
     versions.sort();
+    versions.dedup();
     versions
 }
 
 /// A cached package's own `elm.json`.
 pub fn read_manifest(package: &str, version: Version) -> Option<String> {
-    let (author, name) = package.split_once('/')?;
-    let path = packages_root().join(author).join(name).join(version.to_string()).join("elm.json");
-    std::fs::read_to_string(path).ok()
+    std::fs::read_to_string(cached_path(package, &version.to_string(), "elm.json")?).ok()
 }
 
 /// The `"dependencies"` a cached package declares: name to constraint.
@@ -283,6 +317,14 @@ pub fn pairs(block: &str) -> Vec<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The crate version is the elm release plus alm's own revision, so the
+    /// two cannot drift apart when one of them is bumped.
+    #[test]
+    fn the_crate_version_names_the_elm_release() {
+        assert_eq!(env!("CARGO_PKG_VERSION").split('+').next(), Some(ELM_VERSION));
+        assert_eq!(CACHE_VERSIONS[0], ELM_VERSION);
+    }
 
     #[test]
     fn versions_order_numerically_not_lexically() {

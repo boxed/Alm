@@ -1698,22 +1698,10 @@ fn build_scopes(project_dir: &Path, elm_json: &str) -> Scopes {
     }
 }
 
-/// The ELM_HOME packages directory (~/.elm/0.19.1/packages).
-fn packages_root() -> PathBuf {
-    let home = std::env::var("ELM_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let user = std::env::var("HOME").unwrap_or_default();
-            PathBuf::from(user).join(".elm")
-        });
-    home.join("0.19.1").join("packages")
-}
-
 /// Map every `"author/name": "1.2.3"` pinned in elm.json to its `src` dir on
 /// disk, plus — for a package outline, which pins nothing — the versions its
 /// ranges resolve to in the local cache.
 fn installed_packages(elm_json: &str) -> HashMap<String, PathBuf> {
-    let packages = packages_root();
     let mut installed = HashMap::new();
     for (key, version) in quoted_pairs(elm_json) {
         if !key.contains('/') {
@@ -1722,9 +1710,7 @@ fn installed_packages(elm_json: &str) -> HashMap<String, PathBuf> {
         if !version.chars().all(|c| c.is_ascii_digit() || c == '.') || version.is_empty() {
             continue;
         }
-        let (author, name) = key.split_once('/').unwrap();
-        let src = packages.join(author).join(name).join(version).join("src");
-        if src.is_dir() {
+        if let Some(src) = crate::packages::cached_path(key, version, "src") {
             installed.insert(key.to_string(), src);
         }
     }
@@ -1745,10 +1731,8 @@ fn installed_packages(elm_json: &str) -> HashMap<String, PathBuf> {
                     .collect();
             if let Ok(solution) = crate::packages::solve(&roots) {
                 for (key, version) in solution {
-                    let Some((author, name)) = key.split_once('/') else { continue };
-                    let src =
-                        packages.join(author).join(name).join(version.to_string()).join("src");
-                    if src.is_dir() {
+                    let version = version.to_string();
+                    if let Some(src) = crate::packages::cached_path(&key, &version, "src") {
                         installed.insert(key.clone(), src);
                     }
                 }
@@ -1914,14 +1898,10 @@ fn bundled_source(name: &str) -> Option<&'static str> {
 /// elm/core + elm/http, bundled modules resolve elm/bytes from the cache
 /// unconditionally rather than from the app's declared dependencies.
 fn elm_bytes_src() -> Option<PathBuf> {
-    let dir = packages_root().join("elm").join("bytes");
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.join("src").is_dir())
-        .collect();
-    versions.sort();
-    versions.pop().map(|p| p.join("src"))
+    crate::packages::cached_versions("elm/bytes")
+        .into_iter()
+        .rev()
+        .find_map(|version| crate::packages::cached_path("elm/bytes", &version.to_string(), "src"))
 }
 
 /// The module name behind a bundled module's synthetic key, if that is what this

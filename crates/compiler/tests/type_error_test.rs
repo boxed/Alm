@@ -1,8 +1,13 @@
 //! Differential type-error tests: each `type_errors/<name>.elm` fixture must
 //! produce diagnostics byte-identical to `type_errors/<name>.txt`, which is the
-//! exact stderr of `elm make` 0.19.1 on the same source. This pins alm's type
+//! exact stderr of `elm make` on the same source. This pins alm's type
 //! errors to the official compiler's (`Reporting.Error.Type`), the way
 //! `parse_error_test` pins its syntax errors.
+//!
+//! The captures were taken from elm 0.19.1. For 0.19.3 only their documentation
+//! links were rewritten (`elm-lang.org/0.19.1/…` → `0.19.3`): comparing the two
+//! releases' reporting sources shows no other change to these reports. They
+//! have not been re-captured from a 0.19.3 binary.
 //!
 //! Fixtures still known to differ are listed in `KNOWN_DIFFERENT`; the test
 //! fails if one of those starts matching (delete it from the list) as well as

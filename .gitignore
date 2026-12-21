@@ -19,3 +19,6 @@ __pycache__/
 tests/browser/hot-reload/work/
 tests/browser/sourcemap-breakpoints/work/
 .turbokod
+
+# scratch: upstream checkouts, experiments
+tmp/

@@ -81,6 +81,20 @@ fn unknown_names() {
     );
 }
 
+/// An operator written as a value keeps its symbol in a type error. elm 0.19.3
+/// gave these their own category ("This (+) operator is a:"); before that they
+/// were reported like any imported value.
+#[test]
+fn operators_as_values_are_named_by_their_symbol() {
+    expect("bad : Int\nbad =\n    (+)\n", "This (+) operator is a:");
+    expect("bad : String\nbad =\n    (++)\n", "This (++) operator is a:");
+    expect("bad : Int\nbad =\n    (+) 1 2 3\n", "The (+) operator expects 2 arguments, but it got 3 instead.");
+    expect(
+        "bad : Int\nbad =\n    (+) 1 \"two\"\n",
+        "The 2nd argument to (+) is not what I expect:",
+    );
+}
+
 /// A `number` (or `comparable`, `appendable`) result can never be a function,
 /// so applying one is an error even though the variable is still unresolved.
 /// These used to compile, and then crash at run time calling a number.

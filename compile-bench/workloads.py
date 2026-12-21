@@ -15,7 +15,7 @@ import pathlib
 import shutil
 
 PACKAGES = (
-    pathlib.Path.home() / ".elm" / "0.19.1" / "packages"
+    pathlib.Path.home() / ".elm" / "0.19.3" / "packages"
 )
 
 # The application needs these whatever the package under test pulls in:
@@ -183,7 +183,7 @@ def wrap(package, into):
     (directory / "elm.json").write_text(json.dumps({
         "type": "application",
         "source-directories": ["src"],
-        "elm-version": "0.19.1",
+        "elm-version": "0.19.3",
         # Everything direct: the wrapper imports the package under test, and
         # the rest has to be present for the solution to be complete.
         "dependencies": {"direct": dict(sorted(solution.items())), "indirect": {}},

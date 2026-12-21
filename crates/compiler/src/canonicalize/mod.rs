@@ -85,6 +85,8 @@ struct Env<'a> {
     /// and locally defined ones.
     binops: HashMap<Name, BinopEntry>,
     scopes: Vec<HashSet<Name>>,
+    /// Every `(op)` written as a value so far: see `can::Module::operator_refs`.
+    operator_refs: HashMap<Region, Name>,
 }
 
 #[derive(Clone)]
@@ -471,6 +473,7 @@ pub fn canonicalize_module(
         interfaces,
         binops,
         scopes: vec![],
+        operator_refs: HashMap::new(),
     };
 
     // Canonicalize unions.
@@ -532,6 +535,7 @@ pub fn canonicalize_module(
         unions,
         ports,
         manager,
+        operator_refs: std::mem::take(&mut env.operator_refs),
     };
     let interface = build_interface(&env, module, &canonical).map_err(|e| vec![e])?;
     Ok((canonical, interface))

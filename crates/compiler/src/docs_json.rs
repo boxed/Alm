@@ -458,10 +458,15 @@ mod tests {
     /// spurious changes. Skipped when there is no cache to read.
     #[test]
     fn every_cached_docs_json_parses() {
-        let root = crate::packages::packages_root();
-        let Ok(authors) = std::fs::read_dir(&root) else { return };
         let mut checked = 0;
-        for author in authors.flatten() {
+        let roots: Vec<_> = crate::packages::packages_roots()
+            .into_iter()
+            .filter_map(|root| std::fs::read_dir(root).ok())
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        for author in roots.into_iter().flatten().flatten() {
             let Ok(names) = std::fs::read_dir(author.path()) else { continue };
             for name in names.flatten() {
                 let Ok(versions) = std::fs::read_dir(name.path()) else { continue };
@@ -490,7 +495,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 0, "no cached docs.json found under {}", root.display());
+        assert!(checked > 0, "no cached docs.json found in any package cache");
     }
 
     fn unparsed() -> Type {

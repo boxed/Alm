@@ -13,5 +13,5 @@ I was expecting to see a module name next, like in these examples:
 
 Notice that the module names all start with capital letters. That is required!
 
-Read <https://elm-lang.org/0.19.1/imports> to learn more.
+Read <https://elm-lang.org/0.19.3/imports> to learn more.
 
