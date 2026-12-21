@@ -13,10 +13,26 @@ Everything is resolved from `~/.elm`; nothing is downloaded.
 import json
 import pathlib
 import shutil
+import subprocess
 
-PACKAGES = (
-    pathlib.Path.home() / ".elm" / "0.19.3" / "packages"
-)
+
+def installed_elm():
+    """The version of the `elm` on the PATH.
+
+    The harness follows it rather than naming a release: elm reads only its own
+    release's package cache, and refuses an application whose `elm-version` is
+    not exactly its own, so a workload staged for any other release would have
+    elm downloading packages inside a timed run or not building at all.
+    """
+    try:
+        found = subprocess.run(["elm", "--version"], capture_output=True, text=True)
+    except OSError:
+        return "0.19.3"
+    return found.stdout.strip() or "0.19.3"
+
+
+ELM_VERSION = installed_elm()
+PACKAGES = pathlib.Path.home() / ".elm" / ELM_VERSION / "packages"
 
 # The application needs these whatever the package under test pulls in:
 # `Platform.worker` for a `main`, and elm/json because the compiler requires it
@@ -183,7 +199,7 @@ def wrap(package, into):
     (directory / "elm.json").write_text(json.dumps({
         "type": "application",
         "source-directories": ["src"],
-        "elm-version": "0.19.3",
+        "elm-version": ELM_VERSION,
         # Everything direct: the wrapper imports the package under test, and
         # the rest has to be present for the solution to be complete.
         "dependencies": {"direct": dict(sorted(solution.items())), "indirect": {}},

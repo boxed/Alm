@@ -227,6 +227,9 @@ def stage(app, scratch):
         return None
     if added:
         print(f"  {app['name']}: completed the dependency set with {', '.join(added)}")
+    # The checkout names whichever release its maintainers build with; elm
+    # accepts only its own.
+    outline["elm-version"] = workloads.ELM_VERSION
 
     directory = scratch / "apps" / app["name"].replace("/", "-")
     shutil.rmtree(directory, ignore_errors=True)

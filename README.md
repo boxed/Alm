@@ -55,6 +55,22 @@ var app = Elm.Main.init({ node: mountPoint, flags: {...} });
 app.ports.somePort.subscribe(function (value) { ... });
 ```
 
+### Elm version
+
+alm tracks **Elm 0.19.3**: that is the `elm-version` `alm init` writes and the
+release its error messages link to. Three things differ from the official
+compiler on purpose:
+
+- **Older package caches still count.** alm never downloads, so besides
+  `~/.elm/0.19.3/packages` it reads the caches 0.19.2 and 0.19.1 left behind,
+  preferring the newest release that has a given package version. A project
+  keeps building right after an upgrade, before elm 0.19.3 has fetched
+  anything.
+- **`elm-version` is not enforced.** elm refuses an application whose
+  `elm-version` is not exactly its own; alm builds it whichever 0.19 release it
+  names.
+- **Elm 0.19.4 is a beta** and is not tracked.
+
 ### Live reload
 
 `--live` serves the program, rebuilds on every source change, and swaps the new
@@ -82,16 +98,19 @@ rebuild-and-write but leaves the page alone, for apps with their own reloader.
   `number`/`comparable`/`appendable`.
 - **Exhaustiveness checking** (Maranget's algorithm) — missing branches are
   errors listing example patterns; redundant branches are rejected.
-- **Byte-exact parse errors** — 89 differential fixtures against `elm make`
-  (captured from 0.19.1; 0.19.3 changes only the links in them), matching in
-  plain text, in color, and as `--report=json`. The one
-  deviation is malformed GLSL: alm reports `SHADER PROBLEM` too, but through a
-  different third-party parser, so the embedded message differs.
+- **Byte-exact parse errors** — 89 differential fixtures against `elm make`,
+  matching in plain text, in color, and as `--report=json`. The one deviation
+  is malformed GLSL: alm reports `SHADER PROBLEM` too, but through a different
+  third-party parser, so the embedded message differs. The fixtures were
+  captured from elm 0.19.1 and carry 0.19.3's links; going by the two releases'
+  sources that is all 0.19.3 changed in them, but they have not been captured
+  again from a 0.19.3 binary.
 - **Byte-exact type errors** — elm's pretty-printer ported, so the found and
   wanted types are laid out the same, differing parts marked, hint chosen from
   *how* they differ and wording from where the mismatch is. 41 of 42 fixtures
   match; the exception is the self-referential type, where alm blames the
-  unification and elm reports `INFINITE TYPE` against the binding.
+  unification and elm reports `INFINITE TYPE` against the binding. An operator
+  used as a value is reported the 0.19.3 way, as `This (+) operator is a:`.
 - **elm's color rules** — same palette, and piped output stays plain under the
   same "is stderr a terminal" test. `NO_COLOR`/`CLICOLOR_FORCE` are honored too,
   which elm does not do.
@@ -150,7 +169,9 @@ Dropping a `Time.every` subscription or cancelling a tracked request
 Compile speed for the JavaScript target, measured by `compile-bench/run.py` on
 Apple Silicon, median of 5 runs. Every workload is public and pinned:
 [exosphere](https://gitlab.com/exosphere/exosphere) at `be3d7114` is 59k lines
-over 212 modules and 58 packages.
+over 212 modules and 58 packages. The elm column is 0.19.1, the release these
+were measured against; 0.19.2 and 0.19.3 both changed elm's build speed, so it
+is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
