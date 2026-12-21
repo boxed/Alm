@@ -232,8 +232,21 @@ pub fn store(dir: &Path, module_path: &Path, fingerprint: u64, entry: &Stored) {
 /// behind — a torn entry would be rejected on read, but only after the partial
 /// file had displaced a good one.
 fn write_atomically(dir: &Path, path: &Path, bytes: &[u8]) {
+    let temporary = path.with_extension("tmp");
+    // Straight to the write: the directory is there for every entry but the
+    // first, and asking each time cost a build more than the writing did.
+    if std::fs::write(&temporary, bytes).is_err() {
+        if !prepare(dir) || std::fs::write(&temporary, bytes).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::rename(&temporary, path);
+}
+
+/// Create a cache directory, and tell git to leave the cache alone.
+fn prepare(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
-        return;
+        return false;
     }
     // The cache ignores itself, so nobody has to remember to ignore it and no
     // project ends up with build output committed. Cargo does the same for
@@ -250,10 +263,7 @@ fn write_atomically(dir: &Path, path: &Path, bytes: &[u8]) {
     if !ignore.exists() {
         let _ = std::fs::write(&ignore, "# Created by alm. Build cache; safe to delete.\n*\n");
     }
-    let temporary = path.with_extension("tmp");
-    if std::fs::write(&temporary, bytes).is_ok() {
-        let _ = std::fs::rename(&temporary, path);
-    }
+    true
 }
 
 // ------------------------------------------------------------------ writing

@@ -16,6 +16,7 @@ use crate::data::fxhash::{FxHashMap, FxHashSet};
 use crate::data::Name;
 use crate::interface::Interfaces;
 use crate::reporting::Region;
+pub use types::ClosedTypes;
 use types::{Content, FlatType, Pool, Super, Variable};
 
 #[derive(Debug, Clone)]
@@ -84,7 +85,11 @@ pub struct Checker<'a> {
     pool: Pool,
     globals: HashMap<Name, Binding>,
     scopes: Vec<HashMap<Name, Binding>>,
+    /// The unions a constructor has been looked up in so far, by home and
+    /// name: see `union_info`.
     unions: HashMap<(Name, Name), UnionInfo>,
+    /// The unions this module declares.
+    own_unions: &'a [can::Union],
     interfaces: &'a Interfaces,
     module_name: Name,
     /// Which variable references were written as `(op)`, by region.
@@ -165,59 +170,29 @@ pub fn check_module_with(
     interfaces: &Interfaces,
     want_node_types: bool,
 ) -> Result<Checked, Vec<Error>> {
-    let mut unions = HashMap::new();
-    for union in &module.unions {
-        unions.insert(
-            (module.name.clone(), union.name.clone()),
-            UnionInfo {
-                vars: union.vars.clone(),
-                ctor_args: union
-                    .ctors
-                    .iter()
-                    .map(|c| (c.name.clone(), c.args.clone()))
-                    .collect(),
-            },
-        );
-    }
-    for (module_name, interface) in interfaces {
-        for union in interface.unions.values() {
-            unions.insert(
-                (module_name.clone(), union.name.clone()),
-                UnionInfo {
-                    vars: union.vars.clone(),
-                    ctor_args: union
-                        .ctors
-                        .iter()
-                        .map(|c| (c.name.clone(), c.args.clone()))
-                        .collect(),
-                },
-            );
-        }
-    }
-    for union in builtins::UNIONS {
-        unions.insert(
-            (Name::from(union.module), Name::from(union.name)),
-            UnionInfo {
-                vars: union.vars.iter().map(|v| Name::from(*v)).collect(),
-                ctor_args: union
-                    .ctors
-                    .iter()
-                    .map(|(name, args)| {
-                        (
-                            Name::from(*name),
-                            args.iter().map(|a| builtins::parse_signature(a)).collect(),
-                        )
-                    })
-                    .collect(),
-            },
-        );
-    }
+    check_module_in(module, interfaces, want_node_types, &mut ClosedTypes::default())
+}
 
+/// As `check_module_with`, keeping what it learns about variable-free types
+/// in `closed` for the next module.
+///
+/// A project's modules are checked against the same interfaces, and mostly
+/// mention the same types: the application's model, its messages. Whoever
+/// checks many modules in a row hands each the same table, so the model is
+/// taken in once rather than once per module that mentions it. Nothing about
+/// a module's result depends on what the table already held.
+pub fn check_module_in(
+    module: &can::Module,
+    interfaces: &Interfaces,
+    want_node_types: bool,
+    closed: &mut ClosedTypes,
+) -> Result<Checked, Vec<Error>> {
     let mut checker = Checker {
-        pool: Pool::new(),
+        pool: Pool::new(std::mem::take(closed)),
         globals: HashMap::new(),
         scopes: Vec::new(),
-        unions,
+        unions: HashMap::new(),
+        own_unions: &module.unions,
         interfaces,
         module_name: module.name.clone(),
         operator_refs: &module.operator_refs,
@@ -301,12 +276,14 @@ pub fn check_module_with(
             .filter(|&(_, operand)| checker.is_scalar(operand))
             .map(|(region, _)| region)
             .collect();
+        *closed = std::mem::take(&mut checker.pool.closed);
         Ok(Checked {
             types,
             node_types: checker.node_types,
             scalar_comparisons,
         })
     } else {
+        *closed = std::mem::take(&mut checker.pool.closed);
         Err(sorted(checker.errors))
     }
 }
@@ -1653,6 +1630,44 @@ impl Checker<'_> {
         }
     }
 
+    /// A union's parameters and constructors, wherever it is declared: built
+    /// in, in this module, or in one it can see — in that order, so a builtin
+    /// stands in for its own source.
+    ///
+    /// Found on first use and kept. Copying every union out of every
+    /// interface before checking anything cost each module the whole
+    /// project's worth of unions to use a handful.
+    fn union_info(&mut self, home: &Name, union_name: &Name) -> Option<&UnionInfo> {
+        let key = (home.clone(), union_name.clone());
+        if !self.unions.contains_key(&key) {
+            let from = |union: &can::Union| UnionInfo {
+                vars: union.vars.clone(),
+                ctor_args: union.ctors.iter().map(|c| (c.name.clone(), c.args.clone())).collect(),
+            };
+            let info = match builtins::lookup_ctor_by_union(home.as_str(), union_name.as_str()) {
+                Some(union) => UnionInfo {
+                    vars: union.vars.iter().map(|v| Name::from(*v)).collect(),
+                    ctor_args: union
+                        .ctors
+                        .iter()
+                        .map(|(name, args)| {
+                            (
+                                Name::from(*name),
+                                args.iter().map(|a| builtins::parse_signature(a)).collect(),
+                            )
+                        })
+                        .collect(),
+                },
+                None if *home == self.module_name => {
+                    from(self.own_unions.iter().find(|union| union.name == *union_name)?)
+                }
+                None => from(self.interfaces.get(home)?.unions.get(union_name)?),
+            };
+            self.unions.insert(key.clone(), info);
+        }
+        self.unions.get(&key)
+    }
+
     /// Instantiate a constructor: returns (result type, argument types).
     fn instantiate_ctor(
         &mut self,
@@ -1661,14 +1676,11 @@ impl Checker<'_> {
         ctor_name: &Name,
         region: Region,
     ) -> Infer<(Variable, Vec<Variable>)> {
-        let info = self
-            .unions
-            .get(&(home.clone(), union_name.clone()))
-            .ok_or_else(|| Error {
-                message: format!("I cannot find the `{}` type.", union_name),
-                region,
-                report: None,
-            })?;
+        let info = self.union_info(home, union_name).ok_or_else(|| Error {
+            message: format!("I cannot find the `{}` type.", union_name),
+            region,
+            report: None,
+        })?;
         let vars = info.vars.clone();
         let arg_types = info.ctor_args.get(ctor_name).cloned().ok_or_else(|| Error {
             message: format!("The `{}` type has no `{}` constructor.", union_name, ctor_name),

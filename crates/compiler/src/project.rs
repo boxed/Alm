@@ -470,7 +470,7 @@ pub fn generate_docs(entry: &Path) -> Result<String, Vec<BuildError>> {
     let scopes = resolve_scopes(entry);
     let mut roots: Vec<PathBuf> = Vec::new();
     for name in &exposed {
-        if let Some((path, _)) = find_module_file(name, &scopes.app_search) {
+        if let Some((path, _)) = find_module_file(name, &scopes.app_search, &scopes) {
             roots.push(path);
         }
     }
@@ -1188,6 +1188,9 @@ struct Worker<'a> {
     names: Vec<Name>,
     unique_names: HashMap<PathBuf, Name>,
     decoded: Vec<Option<crate::interface::Interface>>,
+    /// What this thread's checker knows about variable-free types, carried
+    /// from one module to the next.
+    closed: typecheck::ClosedTypes,
 }
 
 impl<'a> Worker<'a> {
@@ -1200,6 +1203,7 @@ impl<'a> Worker<'a> {
             unique_names: jobs.iter().zip(&names).map(|(job, name)| (job.path.clone(), name.clone())).collect(),
             names,
             decoded: jobs.iter().map(|_| None).collect(),
+            closed: typecheck::ClosedTypes::default(),
         }
     }
 
@@ -1290,7 +1294,14 @@ impl<'a> Worker<'a> {
             interfaces.insert(self.names[dep].clone(), interface);
         }
         let mut errors = Vec::new();
-        let checked = check_one(&loaded, &name, &self.unique_names, &interfaces, &mut errors);
+        let checked = check_one(
+            &loaded,
+            &name,
+            &self.unique_names,
+            &interfaces,
+            &mut self.closed,
+            &mut errors,
+        );
         for &dep in &job.closure {
             self.decoded[dep] = interfaces.remove(&self.names[dep]);
         }
@@ -1419,6 +1430,7 @@ fn check_one(
     name: &Name,
     unique_names: &HashMap<PathBuf, Name>,
     interfaces: &Interfaces,
+    closed: &mut typecheck::ClosedTypes,
     build_errors: &mut Vec<BuildError>,
 ) -> Option<(can::Module, crate::interface::Interface)> {
     let rewritten = rewrite_module(source_module, unique_names);
@@ -1443,7 +1455,7 @@ fn check_one(
     // Without the per-expression type table: this is a JavaScript build, and
     // all that backend asks of the checker is `scalar_comparisons`.
     let checked = match timing::typecheck(|| {
-        typecheck::check_module_with(&canonical, interfaces, false)
+        typecheck::check_module_in(&canonical, interfaces, false, closed)
     }) {
         Ok(checked) => checked,
         Err(errors) => {
@@ -1547,6 +1559,7 @@ pub fn check_project_cached(
 
     // Compile each module against the interfaces of its dependencies.
     let mut interfaces = Interfaces::new();
+    let mut closed = typecheck::ClosedTypes::default();
     let mut canonical_modules = Vec::new();
     let mut all_node_types: HashMap<Name, HashMap<Region, can::Type>> = HashMap::new();
     let mut all_types: HashMap<Name, HashMap<Name, can::Type>> = HashMap::new();
@@ -1637,7 +1650,7 @@ pub fn check_project_cached(
         }
 
         let type_checked = timing::typecheck(|| {
-            typecheck::check_module_with(&canonical, &interfaces, want_node_types)
+            typecheck::check_module_in(&canonical, &interfaces, want_node_types, &mut closed)
         })
         .map_err(|errors| {
             // All of a module's type errors belong to one report block.
@@ -1857,9 +1870,34 @@ struct Scopes {
     /// Whether the project's `elm.json` declares `"type": "package"`. Packages
     /// may not declare ports.
     is_package: bool,
+    /// What the file system has already said, for this load. A module is
+    /// reached once per import of it, and every time meant a `stat` in each
+    /// search directory until it turned up and then a `realpath` — which on a
+    /// 360-module project cost as much as parsing all of it.
+    files: std::cell::RefCell<HashMap<PathBuf, bool>>,
+    canonical: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
 }
 
 impl Scopes {
+    fn is_file(&self, path: &Path) -> bool {
+        if let Some(known) = self.files.borrow().get(path) {
+            return *known;
+        }
+        let found = path.is_file();
+        self.files.borrow_mut().insert(path.to_path_buf(), found);
+        found
+    }
+
+    /// The path a module is keyed by.
+    fn canonical(&self, path: &Path) -> PathBuf {
+        if let Some(known) = self.canonical.borrow().get(path) {
+            return known.clone();
+        }
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.canonical.borrow_mut().insert(path.to_path_buf(), key.clone());
+        key
+    }
+
     /// Search dirs for imports appearing in a module found in `dir`.
     fn search_for(&self, dir: &Path) -> &[PathBuf] {
         self.dir_search
@@ -1946,6 +1984,8 @@ fn single_dir_scope(source: PathBuf) -> Scopes {
         dir_search,
         bundled_search,
         is_package: false,
+        files: Default::default(),
+        canonical: Default::default(),
     }
 }
 
@@ -2063,6 +2103,8 @@ fn build_scopes(project_dir: &Path, elm_json: &str) -> Scopes {
         dir_search,
         bundled_search,
         is_package: is_package_project(elm_json),
+        files: Default::default(),
+        canonical: Default::default(),
     }
 }
 
@@ -2324,7 +2366,7 @@ fn load_bundled_module(
             resolved.push((import, child));
         } else {
             let (import_path, matched_dir) =
-                find_module_file(&import, &bundled_import_search).ok_or_else(|| {
+                find_module_file(&import, &bundled_import_search, scopes).ok_or_else(|| {
                     BuildError::new(
                         key.clone(),
                         source.to_string(),
@@ -2352,7 +2394,7 @@ fn load_module_file(
     modules: &mut HashMap<PathBuf, LoadedModule>,
     graph: Option<&cache::Graph>,
 ) -> Result<PathBuf, LoadError> {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = scopes.canonical(path);
     if modules.contains_key(&key) {
         return Ok(key);
     }
@@ -2451,7 +2493,7 @@ fn load_module_file(
             continue;
         }
         let (import_path, matched_dir) =
-            find_module_file(&import, search_dirs).ok_or_else(|| {
+            find_module_file(&import, search_dirs, scopes).ok_or_else(|| {
                 BuildError::new(
                     path.to_path_buf(),
                     source.clone(),
@@ -2527,11 +2569,15 @@ fn entry_name_mismatch(m: &LoadedModule, search_dirs: &[PathBuf]) -> Option<Buil
     ))
 }
 
-fn find_module_file(name: &Name, search_dirs: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+fn find_module_file(
+    name: &Name,
+    search_dirs: &[PathBuf],
+    scopes: &Scopes,
+) -> Option<(PathBuf, PathBuf)> {
     let relative = module_file_name(name);
     for dir in search_dirs {
         let path = dir.join(&relative);
-        if path.is_file() {
+        if scopes.is_file(&path) {
             return Some((path, dir.clone()));
         }
     }

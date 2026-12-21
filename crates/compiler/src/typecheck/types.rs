@@ -291,10 +291,10 @@ pub struct UnifyError {
 type Unify = Result<(), UnifyError>;
 
 impl Pool {
-    pub fn new() -> Pool {
+    pub fn new(closed: ClosedTypes) -> Pool {
         Pool {
             descriptors: Vec::new(),
-            closed: ClosedTypes::default(),
+            closed,
             occurs_stack: Vec::new(),
             occurs_seen: Default::default(),
         }
