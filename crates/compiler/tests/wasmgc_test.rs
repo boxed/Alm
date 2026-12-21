@@ -4143,3 +4143,125 @@ fn lists_keep_their_representation_across_kernels() {
     // traps if the list came back in the wrong form. A third of them did.
     assert_str_prog("list_boundary", include_str!("fixtures/ListBoundary.elm"));
 }
+
+#[test]
+fn list_kernels_on_chunked_lists() {
+    // A list built by consing is several chunks. Every kernel that walks one
+    // is run over such a list — of Ints, which wasm-gc keeps unboxed, and of
+    // Strings, which it does not — with callbacks that allocate, so a
+    // collection can fall anywhere in the walk.
+    assert_str_prog(
+        "list_kernels_chunked",
+        r#"module Test exposing (main)
+
+
+build : Int -> List Int -> List Int
+build n acc =
+    if n <= 0 then
+        acc
+
+    else
+        build (n - 1) (n :: acc)
+
+
+names : Int -> List String -> List String
+names n acc =
+    if n <= 0 then
+        acc
+
+    else
+        names (n - 1) (("n" ++ String.fromInt n) :: acc)
+
+
+digest : List Int -> String
+digest xs =
+    String.fromInt (List.length xs)
+        ++ ":"
+        ++ String.fromInt (List.foldl (\x acc -> modBy 1000003 (acc * 31 + x)) 7 xs)
+
+
+words : List String -> String
+words ws =
+    String.fromInt (List.length ws)
+        ++ ":"
+        ++ String.fromInt (List.foldl (\w acc -> modBy 1000003 (acc * 31 + String.length w)) 7 ws)
+        ++ ":"
+        ++ String.concat (List.take 3 ws)
+
+
+maybe : Maybe Int -> String
+maybe m =
+    case m of
+        Just x ->
+            String.fromInt x
+
+        Nothing ->
+            "-"
+
+
+flag : Bool -> String
+flag b =
+    if b then
+        "T"
+
+    else
+        "F"
+
+
+main : String
+main =
+    let
+        xs =
+            build 20000 []
+
+        ws =
+            names 20000 []
+
+        halves =
+            List.map (\x -> toFloat x / 2) xs
+    in
+    String.join "|"
+        [ digest (List.map (\x -> x * 3 + 1) xs)
+        , words (List.map (\w -> w ++ "!") ws)
+        , digest (List.indexedMap (\i x -> i * x) xs)
+        , words (List.indexedMap (\i w -> String.fromInt i ++ w) ws)
+        , digest (List.filter (\x -> modBy 3 x == 1) xs)
+        , words (List.filter (\w -> String.endsWith "7" w) ws)
+        , digest (List.filterMap (\x -> if modBy 7 x == 0 then Just (x // 7) else Nothing) xs)
+        , words (List.filterMap (\w -> if String.length w == 4 then Just (String.reverse w) else Nothing) ws)
+        , String.fromInt (List.foldr (\x acc -> modBy 1000003 (acc * 31 + x)) 7 xs)
+        , String.fromInt (List.foldr (\w acc -> modBy 1000003 (acc * 31 + String.length (w ++ "x"))) 7 ws)
+        , digest (List.reverse xs)
+        , words (List.reverse ws)
+        , flag (List.member 19999 xs) ++ flag (List.member 20001 xs) ++ flag (List.member "n77" ws) ++ flag (List.member "x" ws)
+        , flag (List.any (\x -> x > 19999) xs) ++ flag (List.any (\x -> x < 0) xs) ++ flag (List.all (\x -> x > 0) xs) ++ flag (List.all (\x -> x < 20000) xs)
+        , flag (List.any (\w -> w == "n20000") ws) ++ flag (List.all (\w -> String.startsWith "n" w) ws)
+        , maybe (List.maximum xs) ++ maybe (List.minimum xs) ++ maybe (List.maximum []) ++ Maybe.withDefault "-" (List.maximum ws) ++ Maybe.withDefault "-" (List.minimum ws)
+        , String.fromInt (List.sum xs) ++ "," ++ String.fromInt (List.product (List.take 12 xs)) ++ "," ++ String.fromFloat (List.sum halves) ++ "," ++ String.fromFloat (List.product (List.take 9 halves))
+        , digest (List.concat [ xs, [], List.take 3 xs, xs ])
+        , words (List.concat [ ws, [], List.take 3 ws ])
+        , digest (List.concatMap (\x -> [ x, x + 1 ]) xs)
+        , digest (List.intersperse 0 xs)
+        , words (List.intersperse "," ws)
+        , digest (List.sort (List.map (\x -> modBy 977 (x * 7919)) xs))
+        , words (List.sort ws)
+        , digest (List.sortBy (\x -> modBy 977 (x * 7919)) xs)
+        , words (List.sortBy String.length ws)
+        , digest (List.sortWith (\a b -> compare (modBy 13 b) (modBy 13 a)) xs)
+        , digest (List.map2 (\a b -> a - 2 * b) xs (List.reverse xs))
+        , digest (List.range -5 20000) ++ digest (List.range 3 2) ++ digest (List.repeat 9000 4)
+        , digest (xs ++ xs) ++ digest ([] ++ xs) ++ digest (xs ++ []) ++ words (ws ++ [ "a" ] ++ ws)
+        , digest (List.drop 8190 xs) ++ digest (List.take 8190 xs) ++ digest (List.drop 19999 xs) ++ digest (List.drop 20000 xs)
+        , maybe (List.head xs) ++ maybe (List.head (List.drop 20000 xs)) ++ maybe (Maybe.map List.length (List.tail xs))
+        , (case List.partition (\x -> modBy 2 x == 0) xs of
+            ( a, b ) ->
+                digest a ++ digest b
+          )
+        , (case List.unzip (List.map (\x -> ( x, String.fromInt x )) xs) of
+            ( a, b ) ->
+                digest a ++ words b
+          )
+        ]
+"#,
+    );
+}

@@ -1175,9 +1175,33 @@ unsafe fn cons(head: u64, tail: u64) -> u64 {
     alloc(Value::List { data, off: (cap - 1) as u32, len: 1, next: tail })
 }
 
-/// Elm-order elements (head first).
-unsafe fn to_vec(xs: u64) -> Vec<u64> {
-    let mut out = Vec::new();
+/// Calls `visit` on each element of `xs`, head first, until it answers
+/// `false`. `true` when it never did. Copies nothing.
+///
+/// `visit` may allocate, and so collect. Nothing is borrowed from the list
+/// across a call to it: each element is read through its chunk's backing
+/// object, which `data` keeps alive — the collector takes a pointer to the
+/// start of an object as a root, and a reference into the backing's buffer is
+/// not one. Nothing moves, so the index stays good.
+#[inline(always)]
+unsafe fn list_each(xs: u64, mut visit: impl FnMut(u64) -> bool) -> bool {
+    let mut cur = xs;
+    while let Value::List { data, off, len, next } = deref(cur) {
+        let (data, off, len, next) = (*data, *off as usize, *len as usize, *next);
+        for i in off..off + len {
+            let Value::LBack { buf, .. } = deref(data) else { break };
+            if !visit(buf[i]) {
+                return false;
+            }
+        }
+        cur = next;
+    }
+    true
+}
+
+/// Appends the elements of `xs` to `out`, head first. Allocates only if `out`
+/// has to grow, so reserve first.
+unsafe fn list_extend(out: &mut Vec<u64>, xs: u64) {
     let mut cur = xs;
     while let Value::List { data, off, len, next } = deref(cur) {
         if let Value::LBack { buf, .. } = deref(*data) {
@@ -1185,14 +1209,25 @@ unsafe fn to_vec(xs: u64) -> Vec<u64> {
         }
         cur = *next;
     }
+}
+
+/// Elm-order elements (head first), in a `Vec` of exactly their number.
+unsafe fn to_vec(xs: u64) -> Vec<u64> {
+    // Reserved before anything is borrowed from the list (see `list_each`).
+    let mut out = Vec::with_capacity(list_len(xs));
+    list_extend(&mut out, xs);
     out
 }
 
 /// `list_from_slice` for elements that are already in a `Vec` of their own:
 /// the `Vec` becomes the backing, and they are not copied a second time.
-unsafe fn list_from_vec(items: Vec<u64>) -> u64 {
+unsafe fn list_from_vec(mut items: Vec<u64>) -> u64 {
     if items.is_empty() {
         return nil();
+    }
+    // A `Vec` grown by pushing can be half empty, and the list may live long.
+    if items.capacity() > items.len() + items.len() / 2 + 8 {
+        items.shrink_to_fit();
     }
     let len = items.len() as u32;
     let data = alloc(Value::LBack { hd: 0, buf: items });
@@ -1201,12 +1236,7 @@ unsafe fn list_from_vec(items: Vec<u64>) -> u64 {
 
 /// Build a list from elements in Elm order (head first) as one dense chunk.
 unsafe fn list_from_slice(items: &[u64]) -> u64 {
-    if items.is_empty() {
-        return nil();
-    }
-    let len = items.len() as u32;
-    let data = alloc(Value::LBack { hd: 0, buf: items.to_vec() });
-    alloc(Value::List { data, off: 0, len, next: nil() })
+    list_from_vec(items.to_vec())
 }
 
 unsafe fn collect(args: *const u64, n: i32) -> Vec<u64> {
@@ -2234,15 +2264,7 @@ pub unsafe extern "C" fn rt_append(a: u64, b: u64) -> u64 {
             }
         }
         Value::Nil => b,
-        Value::List { .. } => {
-            // a ++ b: re-cons a's elements onto b (which is shared, not
-            // copied — the JS backend does the same).
-            let mut out = b;
-            for &x in to_vec(a).iter().rev() {
-                out = cons(x, out);
-            }
-            out
-        }
+        Value::List { .. } => list_append(a, b),
         _ => {
             eprintln!("alm: ++ on a non-appendable, found {}", variant_name(a));
             if std::env::var("ALM_CRASH_BT").is_ok() {
@@ -2482,55 +2504,102 @@ unsafe extern "C" fn basics_never(_n: u64) -> u64 {
 
 // LIST
 
+/// The most room `++` leaves free in front of a new chunk.
+const APPEND_SLACK: usize = 64;
+
+/// `a ++ b` for a non-empty `a`: `b` is shared, never copied, and `a`'s
+/// elements are copied once, as a block.
+///
+/// They go into the unused front of `b`'s backing when `b` owns that front and
+/// there is room — the rule by which `cons` extends a list in place — and into
+/// a new chunk that links to `b` otherwise. The room left in front of a new
+/// chunk doubles with the chunk it is put before, up to `APPEND_SLACK`, so a
+/// list built a piece at a time comes out in chunks of about that size. This
+/// consed `a`'s elements onto `b` one by one: an allocation for each.
+unsafe fn list_append(a: u64, b: u64) -> u64 {
+    let Value::List { data, off, len, next } = deref(b) else { return a };
+    let (data, off, len, next) = (*data, *off as usize, *len as usize, *next);
+    let n = list_len(a);
+    let fits = matches!(deref(data), Value::LBack { hd, .. } if *hd as usize == off && off >= n);
+    if fits {
+        // Raw pointers: `a` may be a view of this very backing.
+        let Value::LBack { hd, buf } = deref_mut(data) else { return a };
+        let mut dst = buf.as_mut_ptr().add(off - n);
+        let mut cur = a;
+        while let Value::List { data: from, off: from_off, len: from_len, next: from_next } = deref(cur) {
+            if let Value::LBack { buf: from_buf, .. } = deref(*from) {
+                std::ptr::copy(from_buf.as_ptr().add(*from_off as usize), dst, *from_len as usize);
+                dst = dst.add(*from_len as usize);
+            }
+            cur = *from_next;
+        }
+        *hd = (off - n) as u32;
+        return alloc(Value::List { data, off: (off - n) as u32, len: (len + n) as u32, next });
+    }
+    let slack = (len * 2).min(APPEND_SLACK);
+    // Reserved before anything is borrowed from `a` (see `list_each`).
+    let mut buf: Vec<u64> = Vec::with_capacity(slack + n);
+    buf.resize(slack, 0);
+    list_extend(&mut buf, a);
+    let chunk = alloc(Value::LBack { hd: slack as u32, buf });
+    alloc(Value::List { data: chunk, off: slack as u32, len: n as u32, next: b })
+}
+
 unsafe extern "C" fn list_singleton(x: u64) -> u64 {
-    cons(x, nil())
+    list_from_vec(vec![x])
 }
 #[export_name = "rtb$List$repeat"]
 unsafe extern "C" fn list_repeat(n: u64, x: u64) -> u64 {
-    let n = as_int(n).max(0) as usize;
-    let mut out = nil();
-    for _ in 0..n {
-        out = cons(x, out);
-    }
-    out
+    list_from_vec(vec![x; as_int(n).max(0) as usize])
 }
 #[export_name = "rtb$List$range"]
 unsafe extern "C" fn list_range(lo: u64, hi: u64) -> u64 {
     let (lo, hi) = (as_int(lo), as_int(hi));
-    let mut out = nil();
-    let mut h = hi;
-    while h >= lo {
-        out = cons(mk_int(h), out);
-        h -= 1;
+    if hi < lo {
+        return nil();
     }
-    out
+    list_from_vec((lo..=hi).map(mk_int).collect())
 }
 #[export_name = "rtb$List$map"]
 unsafe extern "C" fn list_map(f: u64, xs: u64) -> u64 {
-    let mut out: Vec<u64> = to_vec(xs);
-    for x in out.iter_mut() {
-        *x = ap1(f, *x);
-    }
-    list_from_slice(&out)
+    let mut out: Vec<u64> = Vec::with_capacity(list_len(xs));
+    list_each(xs, |x| {
+        out.push(ap1(f, x));
+        true
+    });
+    list_from_vec(out)
 }
 #[export_name = "rtb$List$indexedMap"]
 unsafe extern "C" fn list_indexed_map(f: u64, xs: u64) -> u64 {
-    let mut out: Vec<u64> = to_vec(xs);
-    for (elm_i, x) in out.iter_mut().enumerate() {
-        *x = ap2(f, mk_int(elm_i as i64), *x);
-    }
-    list_from_slice(&out)
+    let mut out: Vec<u64> = Vec::with_capacity(list_len(xs));
+    list_each(xs, |x| {
+        out.push(ap2(f, mk_int(out.len() as i64), x));
+        true
+    });
+    list_from_vec(out)
 }
 #[export_name = "rtb$List$foldl"]
 unsafe extern "C" fn list_foldl(f: u64, mut acc: u64, xs: u64) -> u64 {
-    for x in to_vec(xs) {
+    list_each(xs, |x| {
         acc = ap2(f, x, acc);
-    }
+        true
+    });
     acc
 }
 #[export_name = "rtb$List$foldr"]
 unsafe extern "C" fn list_foldr(f: u64, mut acc: u64, xs: u64) -> u64 {
-    // Right fold visits last-to-first.
+    // Right fold visits last-to-first. One chunk is read where it is (see
+    // `list_each` for why through `data` each time); several are gathered.
+    if let Value::List { data, off, len, next } = deref(xs) {
+        if rt_is_nil(*next) {
+            let (data, off, len) = (*data, *off as usize, *len as usize);
+            for i in (off..off + len).rev() {
+                let Value::LBack { buf, .. } = deref(data) else { break };
+                acc = ap2(f, buf[i], acc);
+            }
+            return acc;
+        }
+    }
     for &x in to_vec(xs).iter().rev() {
         acc = ap2(f, x, acc);
     }
@@ -2538,22 +2607,26 @@ unsafe extern "C" fn list_foldr(f: u64, mut acc: u64, xs: u64) -> u64 {
 }
 #[export_name = "rtb$List$filter"]
 unsafe extern "C" fn list_filter(is_good: u64, xs: u64) -> u64 {
-    let data: Vec<u64> = to_vec(xs)
-        .into_iter()
-        .filter(|&x| rt_is_true(ap1(is_good, x)))
-        .collect();
-    list_from_slice(&data)
+    let mut out: Vec<u64> = Vec::new();
+    list_each(xs, |x| {
+        if rt_is_true(ap1(is_good, x)) {
+            out.push(x);
+        }
+        true
+    });
+    list_from_vec(out)
 }
 #[export_name = "rtb$List$filterMap"]
 unsafe extern "C" fn list_filter_map(f: u64, xs: u64) -> u64 {
-    let mut data = Vec::new();
-    for x in to_vec(xs) {
+    let mut out: Vec<u64> = Vec::new();
+    list_each(xs, |x| {
         let m = ap1(f, x);
         if is_ctor0(m) {
-            data.push(rt_ctor_arg(m, 0));
+            out.push(rt_ctor_arg(m, 0));
         }
-    }
-    list_from_slice(&data)
+        true
+    });
+    list_from_vec(out)
 }
 #[export_name = "rtb$List$length"]
 unsafe extern "C" fn list_length(xs: u64) -> u64 {
@@ -2563,87 +2636,103 @@ unsafe extern "C" fn list_length(xs: u64) -> u64 {
 unsafe extern "C" fn list_reverse(xs: u64) -> u64 {
     let mut v = to_vec(xs);
     v.reverse();
-    list_from_slice(&v)
+    list_from_vec(v)
 }
 #[export_name = "rtb$List$member"]
 unsafe extern "C" fn list_member(y: u64, xs: u64) -> u64 {
-    rt_bool(to_vec(xs).into_iter().any(|x| value_eq(y, x)))
+    rt_bool(!list_each(xs, |x| !value_eq(y, x)))
 }
 unsafe extern "C" fn list_all(is_good: u64, xs: u64) -> u64 {
-    rt_bool(to_vec(xs).into_iter().all(|x| rt_is_true(ap1(is_good, x))))
+    rt_bool(list_each(xs, |x| rt_is_true(ap1(is_good, x))))
 }
 unsafe extern "C" fn list_any(is_good: u64, xs: u64) -> u64 {
-    rt_bool(to_vec(xs).into_iter().any(|x| rt_is_true(ap1(is_good, x))))
+    rt_bool(!list_each(xs, |x| !rt_is_true(ap1(is_good, x))))
+}
+/// The element that `keep(candidate, best)` holds on to, or `Nothing`.
+#[inline(always)]
+unsafe fn list_best(xs: u64, keep: impl Fn(u64, u64) -> bool) -> u64 {
+    let mut best: Option<u64> = None;
+    list_each(xs, |x| {
+        if best.map_or(true, |b| keep(x, b)) {
+            best = Some(x);
+        }
+        true
+    });
+    match best {
+        Some(b) => just(b),
+        None => nothing(),
+    }
 }
 unsafe extern "C" fn list_maximum(xs: u64) -> u64 {
-    let items = to_vec(xs);
-    match items.split_first() {
-        None => nothing(),
-        Some((&first, rest)) => {
-            let mut best = first;
-            for &x in rest {
-                if value_cmp(x, best) > 0 {
-                    best = x;
-                }
-            }
-            just(best)
-        }
-    }
+    list_best(xs, |x, best| value_cmp(x, best) > 0)
 }
 unsafe extern "C" fn list_minimum(xs: u64) -> u64 {
-    let items = to_vec(xs);
-    match items.split_first() {
-        None => nothing(),
-        Some((&first, rest)) => {
-            let mut best = first;
-            for &x in rest {
-                if value_cmp(x, best) < 0 {
-                    best = x;
-                }
-            }
-            just(best)
-        }
-    }
+    list_best(xs, |x, best| value_cmp(x, best) < 0)
 }
 #[export_name = "rtb$List$sum"]
 unsafe extern "C" fn list_sum(xs: u64) -> u64 {
-    let items = to_vec(xs);
-    if items.iter().any(|&x| is_float(x)) {
-        rt_float(items.iter().map(|&x| num(x)).sum())
+    if !list_each(xs, |x| !is_float(x)) {
+        let mut total = 0.0;
+        list_each(xs, |x| {
+            total += num(x);
+            true
+        });
+        rt_float(total)
     } else {
-        rt_int(items.iter().map(|&x| as_int(x)).sum())
+        let mut total: i64 = 0;
+        list_each(xs, |x| {
+            total = total.wrapping_add(as_int(x));
+            true
+        });
+        rt_int(total)
     }
 }
 #[export_name = "rtb$List$product"]
 unsafe extern "C" fn list_product(xs: u64) -> u64 {
-    let items = to_vec(xs);
-    if items.iter().any(|&x| is_float(x)) {
-        rt_float(items.iter().map(|&x| num(x)).product())
+    if !list_each(xs, |x| !is_float(x)) {
+        let mut total = 1.0;
+        list_each(xs, |x| {
+            total *= num(x);
+            true
+        });
+        rt_float(total)
     } else {
-        rt_int(items.iter().map(|&x| as_int(x)).product())
+        let mut total: i64 = 1;
+        list_each(xs, |x| {
+            total = total.wrapping_mul(as_int(x));
+            true
+        });
+        rt_int(total)
     }
 }
 #[export_name = "rtb$List$concat"]
 unsafe extern "C" fn list_concat(xss: u64) -> u64 {
-    let mut out = Vec::new();
-    for xs in to_vec(xss) {
-        out.extend(to_vec(xs));
-    }
-    list_from_slice(&out)
+    let mut total = 0;
+    list_each(xss, |xs| {
+        total += list_len(xs);
+        true
+    });
+    // All of it reserved at once, so nothing below allocates.
+    let mut out: Vec<u64> = Vec::with_capacity(total);
+    list_each(xss, |xs| {
+        list_extend(&mut out, xs);
+        true
+    });
+    list_from_vec(out)
 }
 unsafe extern "C" fn list_concat_map(f: u64, xs: u64) -> u64 {
     list_concat(list_map(f, xs))
 }
 unsafe extern "C" fn list_intersperse(sep: u64, xs: u64) -> u64 {
-    let items = to_vec(xs);
-    let mut out = Vec::new();
-    for (i, &x) in items.iter().enumerate() {
-        if i > 0 {
+    let mut out: Vec<u64> = Vec::with_capacity((list_len(xs) * 2).saturating_sub(1));
+    list_each(xs, |x| {
+        if !out.is_empty() {
             out.push(sep);
         }
         out.push(x);
-    }
-    list_from_slice(&out)
+        true
+    });
+    list_from_vec(out)
 }
 // List.mapN family: zip N lists to the shortest length, applying `f`.
 macro_rules! list_mapn {
@@ -2653,7 +2742,7 @@ macro_rules! list_mapn {
             $(let $arg = to_vec($arg);)+
             let n = [$($arg.len()),+].into_iter().min().unwrap();
             let out: Vec<u64> = (0..n).map(|i| $ap(f, $($arg[i]),+)).collect();
-            list_from_slice(&out)
+            list_from_vec(out)
         }
     };
 }
@@ -2731,34 +2820,49 @@ unsafe extern "C" fn list_drop(n: u64, xs: u64) -> u64 {
     cur
 }
 unsafe extern "C" fn list_partition(is_good: u64, xs: u64) -> u64 {
-    let (mut yes, mut no) = (Vec::new(), Vec::new());
-    for x in to_vec(xs) {
+    let (mut yes, mut no): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+    list_each(xs, |x| {
         if rt_is_true(ap1(is_good, x)) {
             yes.push(x);
         } else {
             no.push(x);
         }
-    }
-    pair(list_from_slice(&yes), list_from_slice(&no))
+        true
+    });
+    let yes = list_from_vec(yes);
+    pair(yes, list_from_vec(no))
 }
 unsafe extern "C" fn list_unzip(pairs: u64) -> u64 {
-    let (mut xs, mut ys) = (Vec::new(), Vec::new());
-    for p in to_vec(pairs) {
+    let n = list_len(pairs);
+    let (mut xs, mut ys): (Vec<u64>, Vec<u64>) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    list_each(pairs, |p| {
         if let Value::Tuple(items) = deref(p) {
             xs.push(items[0]);
             ys.push(items[1]);
         }
-    }
-    pair(list_from_slice(&xs), list_from_slice(&ys))
+        true
+    });
+    let xs = list_from_vec(xs);
+    pair(xs, list_from_vec(ys))
 }
 
 /// Sort modes: 0 = plain, 1 = by key, 2 = by an Order-returning function.
 unsafe fn sort_list(xs: u64, mode: u8, f: u64) -> u64 {
+    if mode == 1 {
+        // Each key is worked out once: asking for both keys in every
+        // comparison called `f` a couple of dozen times per element.
+        let mut keyed: Vec<(u64, u64)> = Vec::with_capacity(list_len(xs));
+        list_each(xs, |x| {
+            keyed.push((ap1(f, x), x));
+            true
+        });
+        keyed.sort_by(|a, b| value_cmp(a.0, b.0).cmp(&0));
+        return list_from_vec(keyed.into_iter().map(|(_, x)| x).collect());
+    }
     let mut items = to_vec(xs);
     items.sort_by(|&a, &b| {
         let c = match mode {
             0 => value_cmp(a, b),
-            1 => value_cmp(ap1(f, a), ap1(f, b)),
             _ => match deref(ap2(f, a, b)) {
                 Value::Ctor { index: 0, .. } => -1,
                 Value::Ctor { index: 1, .. } => 0,
@@ -2767,7 +2871,7 @@ unsafe fn sort_list(xs: u64, mode: u8, f: u64) -> u64 {
         };
         c.cmp(&0)
     });
-    list_from_slice(&items)
+    list_from_vec(items)
 }
 unsafe extern "C" fn list_sort(xs: u64) -> u64 {
     sort_list(xs, 0, 0u64)
