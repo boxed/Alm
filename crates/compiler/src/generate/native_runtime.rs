@@ -734,11 +734,12 @@ pub enum Value {
     /// A set: the root of a persistent weight-balanced tree (0 = empty); the
     /// node's value slot is unused.
     Set(u64),
-    /// A persistent array: the root of a positional weight-balanced tree
-    /// (0 = empty), in-order = index order. get/set/push are O(log n) with
-    /// structural sharing, so `Array.set`/`push` in a loop no longer copies an
-    /// O(n) backing each time.
-    Array(u64),
+    /// A persistent array, the shape Elm's own has: the elements that fill
+    /// whole leaves of 32 in a 32-way tree (`tree`, 0 if there are none; its
+    /// root is `shift` bits above the leaves' elements), and the rest in
+    /// `tail` (0 if there are none). A read is one step for each level, and
+    /// `set` and `push` copy one node of each. See `anode_new`.
+    Array { len: u32, shift: u32, tree: u64, tail: u64 },
     /// A double-ended queue (robinheghan/elm-deque): elements front-to-back.
     /// The library implements a chunked finger-tree whose TYPE is non-regular
     /// (`Deque a` recurses at `Deque (Buffer a)`), which monomorphization
@@ -1285,7 +1286,7 @@ unsafe fn variant_name(w: u64) -> &'static str {
         Value::Tuple(_) => "Tuple",
         Value::Dict(_) => "Dict",
         Value::Set(_) => "Set",
-        Value::Array(_) => "Array",
+        Value::Array { .. } => "Array",
         Value::Deque(_) => "Deque",
         Value::Bytes(_) => "Bytes",
         Value::Floats(_) => "Floats",
@@ -2805,13 +2806,11 @@ unsafe fn value_eq(a: u64, b: u64) -> bool {
             tcollect(*y, &mut py);
             px.iter().zip(&py).all(|((k1, _), (k2, _))| value_eq(*k1, *k2))
         }
-        (Value::Array(x), Value::Array(y)) => {
-            if tsize(*x) != tsize(*y) {
+        (Value::Array { len: lx, .. }, Value::Array { len: ly, .. }) => {
+            if lx != ly {
                 return false;
             }
-            let (mut px, mut py) = (Vec::new(), Vec::new());
-            tcollect_vals(*x, &mut px);
-            tcollect_vals(*y, &mut py);
+            let (px, py) = (arr_elems(a), arr_elems(b));
             px.iter().zip(&py).all(|(&p, &q)| value_eq(p, q))
         }
         (Value::Deque(x), Value::Deque(y)) => {
@@ -4268,9 +4267,8 @@ unsafe fn debug_fmt(out: &mut String, v: u64) {
             }
             out.push(']');
         }
-        Value::Array(root) => {
-            let mut els = Vec::new();
-            tcollect_vals(*root, &mut els);
+        Value::Array { len, shift, tree, tail } => {
+            let els = arr_elems_of(*len, *shift, *tree, *tail);
             out.push_str("Array.fromList [");
             for (i, &x) in els.iter().enumerate() {
                 if i > 0 {
@@ -5077,7 +5075,7 @@ pub unsafe extern "C" fn set_partition(f: u64, s: u64) -> u64 {
 pub unsafe extern "C" fn array_append(a: u64, b: u64) -> u64 {
     let mut els = arr_elems(a);
     els.extend(arr_elems(b));
-    mk_array(tbuild_vals(&els))
+    arr_from_slice(&els)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_to_indexed_list(a: u64) -> u64 {
@@ -5324,75 +5322,154 @@ unsafe fn mk_set(root: u64) -> u64 {
     alloc(Value::Set(root))
 }
 
-// Array = a positional weight-balanced tree (same nodes as Dict/Set, but keyed
-// by in-order rank rather than `value_cmp`; the `key` slot is unused). Reuses
-// `tbalance`/`tnode`/`tsize` — WBT rotations preserve in-order order, so they
-// rebalance a positional tree correctly.
-unsafe fn tget_rank(n: u64, mut i: u32) -> u64 {
-    let mut cur = n;
+// Array = Elm's own: a 32-way tree of the elements that fill whole leaves,
+// and a tail of the ones left over (fewer than 32). A node — of the tree, a
+// leaf, the tail — is a count and then that many words, allocated as it is:
+// the collector reads it a word at a time like anything else.
+const ARR_WIDTH: usize = 32;
+
+/// A node with room for `n` words, none of them written yet: the caller
+/// writes them all before anything else can allocate.
+#[inline(always)]
+unsafe fn anode_new(n: usize) -> *mut u64 {
+    let node = immix_alloc((n + 1) * 8, 8) as *mut u64;
+    *node = n as u64;
+    node
+}
+#[inline(always)]
+unsafe fn anode_len(node: u64) -> usize {
+    if node == 0 {
+        0
+    } else {
+        *(node as *const u64) as usize
+    }
+}
+#[inline(always)]
+unsafe fn anode_at(node: u64, i: usize) -> u64 {
+    *(node as *const u64).add(1 + i)
+}
+unsafe fn anode_items<'a>(node: u64) -> &'a [u64] {
+    if node == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts((node as *const u64).add(1), anode_len(node))
+    }
+}
+unsafe fn anode_of(items: &[u64]) -> u64 {
+    let node = anode_new(items.len());
+    std::ptr::copy_nonoverlapping(items.as_ptr(), node.add(1), items.len());
+    node as u64
+}
+/// A copy of `node` with room for `extra` more words after its own, which
+/// the caller writes.
+unsafe fn anode_copy(node: u64, extra: usize) -> *mut u64 {
+    let n = anode_len(node);
+    let copy = anode_new(n + extra);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping((node as *const u64).add(1), copy.add(1), n);
+    }
+    copy
+}
+
+#[inline(always)]
+unsafe fn arr_parts(v: u64) -> (u32, u32, u64, u64) {
+    match deref(v) {
+        Value::Array { len, shift, tree, tail } => (*len, *shift, *tree, *tail),
+        _ => (0, 5, 0, 0),
+    }
+}
+#[inline]
+unsafe fn mk_array(len: u32, shift: u32, tree: u64, tail: u64) -> u64 {
+    alloc(Value::Array { len, shift, tree, tail })
+}
+/// Where the tail starts: the elements before it fill whole leaves.
+#[inline(always)]
+fn arr_tail_start(len: u32) -> u32 {
+    (len >> 5) << 5
+}
+unsafe fn arr_from_slice(items: &[u64]) -> u64 {
+    let len = items.len();
+    let start = (len >> 5) << 5;
+    let tail = if start < len { anode_of(&items[start..]) } else { 0 };
+    if start == 0 {
+        return mk_array(len as u32, 5, 0, tail);
+    }
+    // The leaves, then the nodes over them, level by level until there is
+    // one: the root. `shift` is that of the level being made.
+    let mut level: Vec<u64> = items[..start].chunks(ARR_WIDTH).map(|chunk| anode_of(chunk)).collect();
+    let mut shift = 5;
     loop {
-        let nd = tref(cur);
-        let ls = tsize(nd.left);
-        if i < ls {
-            cur = nd.left;
-        } else if i == ls {
-            return nd.val;
-        } else {
-            i -= ls + 1;
-            cur = nd.right;
+        let over: Vec<u64> = level.chunks(ARR_WIDTH).map(|chunk| anode_of(chunk)).collect();
+        if over.len() == 1 {
+            return mk_array(len as u32, shift, over[0], tail);
+        }
+        level = over;
+        shift += 5;
+    }
+}
+unsafe fn arr_collect(node: u64, shift: u32, out: &mut Vec<u64>) {
+    let items = anode_items(node);
+    if shift == 0 {
+        out.extend_from_slice(items);
+    } else {
+        for &child in items {
+            arr_collect(child, shift - 5, out);
         }
     }
 }
-unsafe fn tset_rank(n: u64, i: u32, v: u64) -> u64 {
-    let nd = tref(n);
-    let ls = tsize(nd.left);
-    if i < ls {
-        tnode(0, nd.val, tset_rank(nd.left, i, v), nd.right)
-    } else if i == ls {
-        tnode(0, v, nd.left, nd.right)
-    } else {
-        tnode(0, nd.val, nd.left, tset_rank(nd.right, i - ls - 1, v))
+unsafe fn arr_elems_of(len: u32, shift: u32, tree: u64, tail: u64) -> Vec<u64> {
+    let mut out = Vec::with_capacity(len as usize);
+    if tree != 0 {
+        arr_collect(tree, shift, &mut out);
     }
-}
-unsafe fn tpush_right(n: u64, v: u64) -> u64 {
-    if n == 0 {
-        return tnode(0, v, 0, 0);
-    }
-    let nd = tref(n);
-    tbalance(0, nd.val, nd.left, tpush_right(nd.right, v))
-}
-unsafe fn tcollect_vals(n: u64, out: &mut Vec<u64>) {
-    if n == 0 {
-        return;
-    }
-    let nd = tref(n);
-    tcollect_vals(nd.left, out);
-    out.push(nd.val);
-    tcollect_vals(nd.right, out);
-}
-unsafe fn tbuild_vals(items: &[u64]) -> u64 {
-    if items.is_empty() {
-        return 0;
-    }
-    let mid = items.len() / 2;
-    tnode(0, items[mid], tbuild_vals(&items[..mid]), tbuild_vals(&items[mid + 1..]))
-}
-#[inline]
-unsafe fn arr_root(v: u64) -> u64 {
-    match deref(v) {
-        Value::Array(r) => *r,
-        _ => 0,
-    }
-}
-unsafe fn arr_elems(v: u64) -> Vec<u64> {
-    let root = arr_root(v);
-    let mut out = Vec::with_capacity(tsize(root) as usize);
-    tcollect_vals(root, &mut out);
+    out.extend_from_slice(anode_items(tail));
     out
 }
-#[inline]
-unsafe fn mk_array(root: u64) -> u64 {
-    alloc(Value::Array(root))
+unsafe fn arr_elems(v: u64) -> Vec<u64> {
+    let (len, shift, tree, tail) = arr_parts(v);
+    arr_elems_of(len, shift, tree, tail)
+}
+/// The node `node` with element `i` under it replaced: a copy of it, and of
+/// the one node on the way down at each level below.
+unsafe fn arr_set_under(node: u64, shift: u32, i: u32, v: u64) -> u64 {
+    let copy = anode_copy(node, 0);
+    if shift == 0 {
+        *copy.add(1 + (i & 31) as usize) = v;
+    } else {
+        let at = ((i >> shift) & 31) as usize;
+        *copy.add(1 + at) = arr_set_under(anode_at(node, at), shift - 5, i, v);
+    }
+    copy as u64
+}
+/// The nodes from one at `shift` down to `leaf`, each with one child.
+unsafe fn arr_path(shift: u32, leaf: u64) -> u64 {
+    if shift == 5 {
+        anode_of(&[leaf])
+    } else {
+        let below = arr_path(shift - 5, leaf);
+        anode_of(&[below])
+    }
+}
+/// The node `node` (at `shift`) with `leaf` added as leaf number `index` of
+/// the tree: the next one, so it goes at the right-hand edge.
+unsafe fn arr_add_leaf(node: u64, shift: u32, index: u32, leaf: u64) -> u64 {
+    let n = anode_len(node);
+    if shift == 5 {
+        let copy = anode_copy(node, 1);
+        *copy.add(1 + n) = leaf;
+        return copy as u64;
+    }
+    let at = ((index >> (shift - 5)) & 31) as usize;
+    if at < n {
+        let copy = anode_copy(node, 0);
+        *copy.add(1 + at) = arr_add_leaf(anode_at(node, at), shift - 5, index, leaf);
+        copy as u64
+    } else {
+        let below = arr_path(shift - 5, leaf);
+        let copy = anode_copy(node, 1);
+        *copy.add(1 + n) = below;
+        copy as u64
+    }
 }
 unsafe fn ap3(f: u64, a: u64, b: u64, c: u64) -> u64 {
     let args = [a, b, c];
@@ -5703,27 +5780,27 @@ pub unsafe extern "C" fn set_filter(f: u64, s: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn array_is_empty(a: u64) -> u64 {
-    rt_bool(arr_root(a) == 0)
+    rt_bool(arr_parts(a).0 == 0)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_length(a: u64) -> u64 {
-    mk_int(tsize(arr_root(a)) as i64)
+    mk_int(arr_parts(a).0 as i64)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_initialize(n: u64, f: u64) -> u64 {
     let n = int_val(n).max(0);
     let els: Vec<u64> = (0..n).map(|i| ap1(f, mk_int(i))).collect();
-    mk_array(tbuild_vals(&els))
+    arr_from_slice(&els)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_repeat(n: u64, x: u64) -> u64 {
     let n = int_val(n).max(0) as usize;
-    mk_array(tbuild_vals(&vec![x; n]))
+    arr_from_slice(&vec![x; n])
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_from_list(list: u64) -> u64 {
     let els: Vec<u64> = to_vec(list);
-    mk_array(tbuild_vals(&els))
+    arr_from_slice(&els)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_to_list(a: u64) -> u64 {
@@ -5731,27 +5808,65 @@ pub unsafe extern "C" fn array_to_list(a: u64) -> u64 {
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_get(i: u64, a: u64) -> u64 {
-    let root = arr_root(a);
+    let (len, shift, tree, tail) = arr_parts(a);
     let i = int_val(i);
-    if i >= 0 && (i as u32 as i64) == i && (i as u32) < tsize(root) {
-        just(tget_rank(root, i as u32))
-    } else {
-        nothing()
+    if i < 0 || i >= len as i64 {
+        return nothing();
     }
+    let i = i as u32;
+    let start = arr_tail_start(len);
+    if i >= start {
+        return just(anode_at(tail, (i - start) as usize));
+    }
+    let mut node = tree;
+    let mut at = shift;
+    while at > 0 {
+        node = anode_at(node, ((i >> at) & 31) as usize);
+        at -= 5;
+    }
+    just(anode_at(node, (i & 31) as usize))
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_set(i: u64, v: u64, a: u64) -> u64 {
-    let root = arr_root(a);
+    let (len, shift, tree, tail) = arr_parts(a);
     let i = int_val(i);
-    if i >= 0 && (i as u32 as i64) == i && (i as u32) < tsize(root) {
-        mk_array(tset_rank(root, i as u32, v))
-    } else {
-        mk_array(root)
+    if i < 0 || i >= len as i64 {
+        return a;
     }
+    let i = i as u32;
+    let start = arr_tail_start(len);
+    if i >= start {
+        let copy = anode_copy(tail, 0);
+        *copy.add(1 + (i - start) as usize) = v;
+        return mk_array(len, shift, tree, copy as u64);
+    }
+    let tree = arr_set_under(tree, shift, i, v);
+    mk_array(len, shift, tree, tail)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_push(v: u64, a: u64) -> u64 {
-    mk_array(tpush_right(arr_root(a), v))
+    let (len, shift, tree, tail) = arr_parts(a);
+    let n = anode_len(tail);
+    let grown = anode_copy(tail, 1);
+    *grown.add(1 + n) = v;
+    if n + 1 < ARR_WIDTH {
+        return mk_array(len + 1, shift, tree, grown as u64);
+    }
+    // The tail is a whole leaf now, and goes into the tree: as its next
+    // leaf, under a new root if the tree is full.
+    let leaf = grown as u64;
+    let index = len >> 5;
+    if tree == 0 {
+        let root = anode_of(&[leaf]);
+        return mk_array(len + 1, 5, root, 0);
+    }
+    if index >= 1u32 << shift {
+        let beside = arr_path(shift, leaf);
+        let root = anode_of(&[tree, beside]);
+        return mk_array(len + 1, shift + 5, root, 0);
+    }
+    let tree = arr_add_leaf(tree, shift, index, leaf);
+    mk_array(len + 1, shift, tree, 0)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_foldl(f: u64, init: u64, a: u64) -> u64 {
@@ -5764,7 +5879,7 @@ pub unsafe extern "C" fn array_foldr(f: u64, init: u64, a: u64) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn array_map(f: u64, a: u64) -> u64 {
     let els: Vec<u64> = arr_elems(a).iter().map(|&x| ap1(f, x)).collect();
-    mk_array(tbuild_vals(&els))
+    arr_from_slice(&els)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_indexed_map(f: u64, a: u64) -> u64 {
@@ -5773,12 +5888,12 @@ pub unsafe extern "C" fn array_indexed_map(f: u64, a: u64) -> u64 {
         .enumerate()
         .map(|(i, &x)| ap2(f, mk_int(i as i64), x))
         .collect();
-    mk_array(tbuild_vals(&els))
+    arr_from_slice(&els)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_filter(f: u64, a: u64) -> u64 {
     let els: Vec<u64> = arr_elems(a).into_iter().filter(|&x| rt_is_true(ap1(f, x))).collect();
-    mk_array(tbuild_vals(&els))
+    arr_from_slice(&els)
 }
 #[no_mangle]
 pub unsafe extern "C" fn array_slice(from: u64, to: u64, a: u64) -> u64 {
@@ -5794,7 +5909,7 @@ pub unsafe extern "C" fn array_slice(from: u64, to: u64, a: u64) -> u64 {
     } else {
         &[][..]
     };
-    mk_array(tbuild_vals(els))
+    arr_from_slice(els)
 }
 
 // -- robinheghan/elm-deque : native double-ended queue --
@@ -10920,7 +11035,7 @@ unsafe fn runtime_init() {
     G_PLATFORM_SUB_NONE.set(ctor(b"SubNone\0".as_ptr(), ST_NONE, Vec::new()));
     G_DICT_EMPTY.set(alloc(Value::Dict(0)));
     G_SET_EMPTY.set(alloc(Value::Set(0)));
-    G_ARRAY_EMPTY.set(alloc(Value::Array(0)));
+    G_ARRAY_EMPTY.set(mk_array(0, 5, 0, 0));
     G_RANDOM_INDEPENDENTSEED
         .set(mk_generator(closure(random_independent_seed_gen as *const (), 1, &[])));
     G_JSOND_STRING.set(mk_decoder(Decoder::Str));
