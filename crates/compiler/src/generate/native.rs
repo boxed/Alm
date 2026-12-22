@@ -663,6 +663,8 @@ struct Codegen<'ctx> {
     /// The one value of each constructor without arguments, made on first
     /// use: a global holding its value word, 0 until then.
     nullaries: HashMap<(String, u32), GlobalValue<'ctx>>,
+    /// See `plain_closure`.
+    plain_closures: HashMap<String, GlobalValue<'ctx>>,
 
     // Per-function state.
     cur_fn: Option<FunctionValue<'ctx>>,
@@ -694,6 +696,7 @@ impl<'ctx> Codegen<'ctx> {
             strings: HashMap::new(),
             cstrings: HashMap::new(),
             nullaries: HashMap::new(),
+            plain_closures: HashMap::new(),
             cur_fn: None,
             locals: HashMap::new(),
             slots: Vec::new(),
@@ -1087,6 +1090,9 @@ impl<'ctx> Codegen<'ctx> {
             Expr::Foreign { module, name } => {
                 let symbol = format!("${}${}", module.as_str().replace('.', "$"), name);
                 Some(self.foreign(&symbol))
+            }
+            Expr::Closure { function, captures } if captures.is_empty() => {
+                Some(self.plain_closure(function))
             }
             Expr::Closure { function, captures } => {
                 let arity = self.arities[function] as u32;
@@ -1525,6 +1531,58 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(merge);
         let phi = self.builder.build_phi(self.i64_t, "ctor").unwrap();
+        phi.add_incoming(&[(&cached, from), (&fresh, make)]);
+        phi.as_basic_value().into_int_value()
+    }
+
+    /// A function that captures nothing, as a value: `List.map step xs` has
+    /// `step` as one. Like a constructor without arguments it never changes
+    /// (applying it to too few arguments makes another closure), so there is
+    /// one, made the first time it is asked for and kept in a global that the
+    /// collector scans as a root. Each mention was an allocation of its own:
+    /// two, with the array of its arguments.
+    fn plain_closure(&mut self, function: &str) -> IntValue<'ctx> {
+        let global = match self.plain_closures.get(function) {
+            Some(global) => *global,
+            None => {
+                let global = self.module.add_global(self.i64_t, None, "plain");
+                global.set_linkage(Linkage::Internal);
+                global.set_initializer(&self.i64_t.const_zero());
+                self.plain_closures.insert(function.to_string(), global);
+                global
+            }
+        };
+        let cached = self
+            .builder
+            .build_load(self.i64_t, global.as_pointer_value(), "cached")
+            .unwrap()
+            .into_int_value();
+        let made = self
+            .builder
+            .build_int_compare(IntPredicate::NE, cached, self.i64_t.const_zero(), "made")
+            .unwrap();
+        let from = self.builder.get_insert_block().unwrap();
+        let make = self.block("make");
+        let merge = self.block("plain");
+        self.builder.build_conditional_branch(made, merge, make).unwrap();
+
+        self.builder.position_at_end(make);
+        let arity = self.arities[function] as u32;
+        let fn_ptr = self.functions[function].as_global_value().as_pointer_value();
+        let fresh = self.call_val(
+            "rt_closure",
+            &[
+                fn_ptr.into(),
+                self.i32c(arity).into(),
+                self.i32c(0).into(),
+                self.ptr_t.const_null().into(),
+            ],
+        );
+        self.builder.build_store(global.as_pointer_value(), fresh).unwrap();
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i64_t, "closure").unwrap();
         phi.add_incoming(&[(&cached, from), (&fresh, make)]);
         phi.as_basic_value().into_int_value()
     }

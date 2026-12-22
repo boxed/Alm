@@ -1571,8 +1571,25 @@ unsafe fn cname<'a>(name: *const u8) -> &'a str {
     CStr::from_ptr(name as *const i8).to_str().unwrap_or("?")
 }
 
+/// Whether two names are the same name. A record is looked through for a
+/// field, and every field that is not the one asked for answers no here:
+/// by its first letter or two, not by measuring both names first.
+#[inline(always)]
 unsafe fn ceq(a: *const u8, b: *const u8) -> bool {
-    a == b || CStr::from_ptr(a as *const i8) == CStr::from_ptr(b as *const i8)
+    if a == b {
+        return true;
+    }
+    let mut i = 0;
+    loop {
+        let (x, y) = (*a.add(i), *b.add(i));
+        if x != y {
+            return false;
+        }
+        if x == 0 {
+            return true;
+        }
+        i += 1;
+    }
 }
 
 // CONSTRUCTION (called from generated code)
@@ -2319,22 +2336,32 @@ pub unsafe extern "C" fn rt_apply(mut f: u64, n: i32, mut args: *const u64) -> u
             _ => crash!("applied a non-function"),
         };
         let missing = arity - applied;
+        // A function nothing has been applied to yet, given all it takes: a
+        // call through a value of a function that captures nothing, which is
+        // what a call of a kernel function is. Its arguments are handed over
+        // where they stand.
+        if applied == 0 && n >= arity {
+            f = call_fn(func, arity, std::slice::from_raw_parts(args, arity));
+            args = args.add(arity);
+            n -= arity;
+            continue;
+        }
         let take = n.min(missing);
         // Build the argument list on the stack — closure application is
-        // extremely hot, so this must not allocate. Arity is bounded by
-        // call_fn's max (64; a wide record alias constructor curried through a
-        // decode pipeline can exceed 32 — elm-mastodon's entities).
-        let mut all: [u64; 64] = [0u64; 64];
+        // extremely hot, so this must not allocate, and it writes no more
+        // than the words it hands on. Arity is bounded by call_fn's max (64;
+        // a wide record alias constructor curried through a decode pipeline
+        // can exceed 32 — elm-mastodon's entities).
+        let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
+        let all = buffer.as_mut_ptr() as *mut u64;
         if let Value::Closure { args: caps, .. } = deref(f) {
-            all[..applied].copy_from_slice(&caps[..applied]);
+            std::ptr::copy_nonoverlapping(caps.as_ptr(), all, applied);
         }
-        for i in 0..take {
-            all[applied + i] = *args.add(i);
-        }
+        std::ptr::copy_nonoverlapping(args, all.add(applied), take);
         if take < missing {
-            return rt_closure(func, arity as i32, (applied + take) as i32, all.as_ptr());
+            return rt_closure(func, arity as i32, (applied + take) as i32, all);
         }
-        f = call_fn(func, arity, &all[..arity]);
+        f = call_fn(func, arity, std::slice::from_raw_parts(all, arity));
         args = args.add(take);
         n -= take;
     }
@@ -2346,39 +2373,45 @@ pub unsafe extern "C" fn rt_apply(mut f: u64, n: i32, mut args: *const u64) -> u
 /// (`List.map`/`foldl`/…) instead of calling the general `rt_apply`.
 #[inline(always)]
 unsafe fn ap1(f: u64, a: u64) -> u64 {
-    let mut all: [u64; 64] = [0u64; 64];
-    let (func, arity) = match deref(f) {
+    match deref(f) {
         Value::Closure { func, arity, applied, args } => {
             let (func, arity, applied) = (*func, *arity as usize, *applied as usize);
             if applied + 1 != arity {
                 return rt_apply(f, 1, [a].as_ptr());
             }
-            all[..applied].copy_from_slice(&args[..applied]);
-            all[applied] = a;
-            (func, arity)
+            if applied == 0 {
+                return call_fn(func, 1, &[a]);
+            }
+            let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
+            let all = buffer.as_mut_ptr() as *mut u64;
+            std::ptr::copy_nonoverlapping(args.as_ptr(), all, applied);
+            *all.add(applied) = a;
+            call_fn(func, arity, std::slice::from_raw_parts(all, arity))
         }
-        _ => return rt_apply(f, 1, [a].as_ptr()),
-    };
-    call_fn(func, arity, &all[..arity])
+        _ => rt_apply(f, 1, [a].as_ptr()),
+    }
 }
 
 #[inline(always)]
 unsafe fn ap2(f: u64, a: u64, b: u64) -> u64 {
-    let mut all: [u64; 64] = [0u64; 64];
-    let (func, arity) = match deref(f) {
+    match deref(f) {
         Value::Closure { func, arity, applied, args } => {
             let (func, arity, applied) = (*func, *arity as usize, *applied as usize);
             if applied + 2 != arity {
                 return rt_apply(f, 2, [a, b].as_ptr());
             }
-            all[..applied].copy_from_slice(&args[..applied]);
-            all[applied] = a;
-            all[applied + 1] = b;
-            (func, arity)
+            if applied == 0 {
+                return call_fn(func, 2, &[a, b]);
+            }
+            let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
+            let all = buffer.as_mut_ptr() as *mut u64;
+            std::ptr::copy_nonoverlapping(args.as_ptr(), all, applied);
+            *all.add(applied) = a;
+            *all.add(applied + 1) = b;
+            call_fn(func, arity, std::slice::from_raw_parts(all, arity))
         }
-        _ => return rt_apply(f, 2, [a, b].as_ptr()),
-    };
-    call_fn(func, arity, &all[..arity])
+        _ => rt_apply(f, 2, [a, b].as_ptr()),
+    }
 }
 
 // NUMBERS
