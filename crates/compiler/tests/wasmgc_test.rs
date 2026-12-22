@@ -4178,6 +4178,73 @@ fn arrays_are_persistent_vectors() {
 }
 
 #[test]
+fn json_strings_are_read_in_runs() {
+    // A string in JSON text was read a byte at a time, each byte appended to
+    // the string so far; it is copied out a run at a time now. Escapes, a
+    // surrogate pair written as two escapes (one character, where it was
+    // two), a control character that is not escaped (an error, as
+    // `JSON.parse` has it), and text that ends inside a string.
+    assert_str_prog(
+        "json_string_runs",
+        r##"module Test exposing (main)
+
+import Json.Decode as D
+import Json.Encode as E
+
+
+inputs : List String
+inputs =
+    [ "\"\""
+    , "\"a\""
+    , "\"hello world\""
+    , "\"a\\nb\""
+    , "\"\\n\""
+    , "\"\\\"\""
+    , "\"x\\\"y\\\"z\""
+    , "\"tab\\there\\\\back\""
+    , "\"\\u0041bc\""
+    , "\"ab\\u00e9\""
+    , "\"\\ud83d\\ude00 smile\""
+    , "\"héllo wörld 中文 😀\""
+    , "\"unterminated"
+    , "\"ends with backslash\\"
+    , "\"a\\"
+    , "\""
+    , "  \"spaces around\"  "
+    , "[\"a\",\"\",\"b\\/c\",\"\\b\\f\\r\"]"
+    , "{\"k\\\"ey\":\"v\",\"\":\"empty key\",\"é\":\"ü\"}"
+    , "\"" ++ String.repeat 500 "long " ++ "\""
+    , "\"" ++ String.repeat 50 "q\\\"" ++ "\""
+    , "\"a\u{0001}b\""
+    , "\"trailing\" x"
+    ]
+
+
+show : String -> String
+show input =
+    case D.decodeString D.value input of
+        Ok value ->
+            "ok "
+                ++ E.encode 0 value
+                ++ " | "
+                ++ Result.withDefault "<no>" (D.decodeValue D.string value)
+                ++ " | "
+                ++ String.join "," (Result.withDefault [ "<no>" ] (D.decodeValue (D.list D.string) value))
+                ++ " | "
+                ++ String.join "," (List.map (\( k, v ) -> k ++ "=" ++ v) (Result.withDefault [] (D.decodeValue (D.keyValuePairs D.string) value)))
+
+        Err _ ->
+            "err"
+
+
+main : String
+main =
+    String.join "\n" (List.map show inputs)
+"##,
+    );
+}
+
+#[test]
 fn a_record_update_keeps_the_fields_it_copies() {
     // The record being updated is held in a local while the new one is
     // built, and no local was counted for it: in a function with no other

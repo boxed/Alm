@@ -64,6 +64,18 @@ A native binary's first run is under a memory cap and a deadline (`caprun.py`).
 | `ListFunctions` | a pipeline of named, partially applied functions |
 | `ListMaybe` | `filterMap` and `partition` |
 | `ListNested` | lists of lists: `map` inside `map`, `concat` |
+| `Strings` | `String` kernels: `split`, `join`, `replace`, `contains`, `toUpper`, `fromInt`, `++` |
+| `StringChars` | a string taken apart a character at a time: `String.uncons`, folds over characters, `toList` and back |
+| `DictStrings` | a `Dict String Int` as a word count: `update`, `get`, `foldl`, `filter`, `union` |
+| `Sets` | `Set Int`: `insert`, `member`, `union`, `intersect`, `diff`, `foldl` |
+| `Arrays` | `Array`: `push`, `get`, `set`, `map`, `foldl`, `slice` |
+| `Interpreter` | a custom type walked by `case`: an expression tree built, simplified and evaluated |
+| `Records` | records read and updated field by field, nested |
+| `Closures` | functions as values: partial application, composition, a list of closures |
+| `MaybeResult` | chains of `Maybe` and `Result` (`map`, `andThen`, `withDefault`) and tuples |
+| `Update` | the shape of an application: a `Msg` type, a model record, `update` in a loop |
+| `JsonCodec` | `Json.Encode` to a string and `Json.Decode` back into records |
+| `Queens` | backtracking search: recursion, a board kept as a list of columns, integer tests |
 
 Note: Elm's `Int` is JS `f64` (exact to 2^53) on the JS backend but `i64` on the
 wasm/native backends — workloads keep intermediate values under 2^53 so all three

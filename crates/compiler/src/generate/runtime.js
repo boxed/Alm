@@ -3977,14 +3977,18 @@ var $Json$Decode$map = F2(function (f, d) {
     });
 });
 function _Json_mapMany(f, decoders) {
+    // The function is called once, with every value: handed them one at a
+    // time it made a closure for each (and a record constructor a copy of
+    // the values so far).
+    var n = decoders.length;
     return _Json_decoder(function (v) {
-        var result = f;
-        for (var i = 0; i < decoders.length; i++) {
+        var values = new Array(n);
+        for (var i = 0; i < n; i++) {
             var r = decoders[i].run(v);
             if (!r.ok) { return r; }
-            result = result(r.value);
+            values[i] = r.value;
         }
-        return _Json_ok(result);
+        return _Json_ok(_An(f, values));
     });
 }
 var $Json$Decode$map2 = F3(function (f, a, b) { return _Json_mapMany(f, [a, b]); });

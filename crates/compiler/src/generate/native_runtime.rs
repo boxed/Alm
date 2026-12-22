@@ -7603,9 +7603,22 @@ impl<'a> JsonParser<'a> {
                     }
                     self.i += 1;
                 }
+                // A control character has to be written as an escape, as
+                // `JSON.parse` has it.
+                c if c < 0x20 => {
+                    return Err("Bad control character in string literal".to_string());
+                }
                 _ => {
-                    out.push(c);
-                    self.i += 1;
+                    // The run of ordinary bytes up to the next quote,
+                    // backslash or control character, in one piece.
+                    let start = self.i;
+                    while self.i < self.b.len()
+                        && !matches!(self.b[self.i], b'"' | b'\\')
+                        && self.b[self.i] >= 0x20
+                    {
+                        self.i += 1;
+                    }
+                    out.extend_from_slice(&self.b[start..self.i]);
                 }
             }
         }

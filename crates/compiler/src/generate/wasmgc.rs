@@ -10805,8 +10805,114 @@ impl<'a> Codegen<'a> {
     /// val_compare(a, b) -> i32 (-1/0/1): ordering over comparables (Int, Float,
     /// Char, String, List, Tuple), lexicographic for sequences.
     fn emit_val_compare(&self) -> Function {
-        // a(0), b(1); i(2),la(3),lb(4),c(5): i32; ai(6),bi(7): i64; af(8),bf(9): f64
-        let mut f = Function::new([(4, ValType::I32), (2, ValType::I64), (2, ValType::F64)]);
+        // a(0), b(1); i(2),la(3),lb(4),c(5): i32; ai(6),bi(7): i64; af(8),bf(9): f64;
+        // sa(10),sb(11): the two as strings
+        let mut f = Function::new([
+            (4, ValType::I32),
+            (2, ValType::I64),
+            (2, ValType::F64),
+            (2, ref_null_to(T_STR)),
+        ]);
+        // The keys of a Dict or a Set are strings or small numbers far more
+        // often than anything else, and a lookup compares one at every node on
+        // its way down: those two are settled first, before the calls that
+        // widen an unboxed list and the tests for every other shape.
+        //
+        // Two strings: the bytes in order, then the lengths. Each is cast to
+        // a string once, where the loop below cast both at every byte.
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Concrete(T_STR)));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::LocalTee(10));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::LocalTee(11));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalSet(4));
+        // c = min(la, lb)
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::Select);
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        // la, lb are free to hold the two bytes once the shorter length is known:
+        // the lengths are read again after the loop.
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayGetU(T_STR));
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayGetU(T_STR));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        bump(&mut f, 2, 1);
+        f.instruction(&Instruction::Br(1)); // the loop, from inside the `if`
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayGetU(T_STR));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayGetU(T_STR));
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32GtU);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32LtU);
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // Every byte of the shorter one matched: the shorter one is first.
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32GtS);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // Two small numbers (or Chars): the numbers themselves.
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::I31GetS);
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::I31GetS);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32GtS);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
         // Unboxed `List Float` operands widen to the boxed rep (T_LIST arm).
         widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 0, &mut f);
         widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 1, &mut f);
@@ -16499,8 +16605,27 @@ impl<'a> Codegen<'a> {
 
     /// json_pstr() : parse a `"…"` string at jpos, returning its content String.
     fn emit_json_pstr(&self) -> Function {
-        // locals: c(0),e(1),cp(2),b(3),k(4):i32, out(5):eqref
-        let mut f = Function::new([(5, ValType::I32), (1, eqref())]);
+        // locals: c(0),e(1),cp(2),b(3),k(4):i32, out(5),run(6):eqref, lo(7):i32
+        let mut f = Function::new([(5, ValType::I32), (2, eqref()), (1, ValType::I32)]);
+        // The byte `ahead` past jpos (an i32 already on the stack), or -1
+        // past the end of the text.
+        let peek = |f: &mut Function| {
+            f.instruction(&Instruction::GlobalGet(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalTee(3));
+            f.instruction(&Instruction::GlobalGet(0));
+            f.instruction(&cast_to(T_STR));
+            f.instruction(&Instruction::ArrayLen);
+            f.instruction(&Instruction::I32GeS);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            f.instruction(&Instruction::I32Const(-1));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::GlobalGet(0));
+            f.instruction(&cast_to(T_STR));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::ArrayGetU(T_STR));
+            f.instruction(&Instruction::End);
+        };
         // skip opening quote
         f.instruction(&Instruction::GlobalGet(1));
         f.instruction(&Instruction::I32Const(1));
@@ -16531,6 +16656,15 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Const(34));
         f.instruction(&Instruction::I32Eq);
         f.instruction(&Instruction::BrIf(1));
+        // A control character has to be written as an escape.
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::GlobalSet(2));
+        f.instruction(&Instruction::Br(2));
+        f.instruction(&Instruction::End);
         // escape?
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Const(92));
@@ -16577,6 +16711,75 @@ impl<'a> Codegen<'a> {
         loop_tail(&mut f, 4);
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
+        // A character outside the basic plane is written as two escapes, the
+        // halves of a surrogate pair: `\ud83d\ude00`. They are one character.
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(0xD800));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(0xDBFF));
+        f.instruction(&Instruction::I32LeS);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::I32Const(0));
+        peek(&mut f);
+        f.instruction(&Instruction::I32Const(92));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::I32Const(1));
+        peek(&mut f);
+        f.instruction(&Instruction::I32Const(117));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(7)); // lo
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(4)); // k
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        // lo = lo*16 + hexval(text[jpos + 2 + k])
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(2));
+        f.instruction(&Instruction::I32Add);
+        peek(&mut f);
+        f.instruction(&Instruction::LocalSet(3));
+        self.json_hexval(&mut f, 3);
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::I32Const(16));
+        f.instruction(&Instruction::I32Mul);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(7));
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::I32Const(0xDC00));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::I32Const(0xDFFF));
+        f.instruction(&Instruction::I32LeS);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(0xD800));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::I32Const(10));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::I32Const(0xDC00));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Const(0x10000));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(2));
+        self.json_advance(&mut f, 6);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::RefI31);
         f.instruction(&Instruction::Call(self.str_from_char_idx));
@@ -16599,11 +16802,68 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Call(self.str_append_idx));
         f.instruction(&Instruction::LocalSet(5));
         f.instruction(&Instruction::Else);
-        // ordinary byte
-        f.instruction(&Instruction::LocalGet(5));
+        // An ordinary byte, and every ordinary byte after it: the run up to
+        // the next quote or backslash is copied out of the text in one piece.
+        // (Each byte was a string of its own, appended to the string so far:
+        // two allocations a byte, and a copy of everything before it.)
+        // b = where the run starts: the byte just consumed.
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        json_cur(&mut f);
+        f.instruction(&Instruction::LocalSet(0));
         f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_STR, array_size: 1 });
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::I32LtS);
+        // The end of the text (-1) or a control character: the outer loop
+        // reports either.
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(34));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(92));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::GlobalSet(1));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // run = jstr[b .. jpos)
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayNewDefault(T_STR));
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::GlobalGet(0));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_STR, array_type_index_src: T_STR });
+        // out = out is empty ? run : out ++ run
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(6));
         f.instruction(&Instruction::Call(self.str_append_idx));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalSet(5));
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::Br(0));
