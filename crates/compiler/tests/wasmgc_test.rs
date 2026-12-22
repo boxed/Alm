@@ -4178,6 +4178,185 @@ fn arrays_are_persistent_vectors() {
 }
 
 #[test]
+fn floats_held_as_doubles() {
+    // Native code does arithmetic the checker typed as Float on doubles, and
+    // holds a Float parameter or `let` that takes part in it as one: a loop
+    // over Floats never makes a value word. Here is what could go wrong with
+    // that. A Float written without a point is held as an Int; a NaN, an
+    // infinity, -0 and a very large or very small magnitude are allocated; a
+    // Float held as a double is also stored, captured, compared and printed.
+    assert_str_prog(
+        "floats_as_doubles",
+        r#"module Test exposing (main)
+
+
+type alias Body =
+    { x : Float, v : Float, mass : Float }
+
+
+step : Float -> Body -> Body
+step dt body =
+    let
+        a =
+            -9.81 * body.mass / (body.mass + 1)
+
+        v =
+            body.v + a * dt
+    in
+    { body | x = body.x + v * dt, v = v }
+
+
+run : Int -> Float -> Body -> Body
+run n dt body =
+    if n <= 0 then
+        body
+
+    else
+        run (n - 1) dt (step dt body)
+
+
+sumTo : Float -> Float -> Float -> Float
+sumTo acc x limit =
+    if x > limit then
+        acc
+
+    else
+        sumTo (acc + x * x) (x + 0.5) limit
+
+
+grow : Int -> Float -> Float
+grow n x =
+    if n <= 0 then
+        x
+
+    else
+        grow (n - 1) (x * 1.0e30)
+
+
+shrink : Int -> Float -> Float
+shrink n x =
+    if n <= 0 then
+        x
+
+    else
+        shrink (n - 1) (x / 1.0e30)
+
+
+keep : Int -> Float -> List Float -> List Float
+keep n x acc =
+    if n <= 0 then
+        acc
+
+    else
+        keep (n - 1) (x * -2) (x :: acc)
+
+
+mean : Float -> Float -> Float
+mean a b =
+    let
+        total =
+            a + b
+
+        half =
+            total / 2
+    in
+    if half == total then
+        half
+
+    else
+        half + (total - total)
+
+
+whole : Float
+whole =
+    3
+
+
+scale : Float -> (Float -> Float)
+scale k =
+    let
+        twice =
+            k * 2
+    in
+    \x -> x * twice + k
+
+
+compareAll : Float -> Float -> String
+compareAll a b =
+    String.join " "
+        [ if a < b then "lt" else "-"
+        , if a <= b then "le" else "-"
+        , if a > b then "gt" else "-"
+        , if a >= b then "ge" else "-"
+        , if a == b then "eq" else "-"
+        , if a /= b then "ne" else "-"
+        ]
+
+
+negate2 : Float -> Float
+negate2 x =
+    -x
+
+
+count : Int -> Float
+count n =
+    toFloat n * 0.25 + toFloat (n // 3)
+
+
+polar : Float -> Float -> ( Float, Float )
+polar r t =
+    let
+        x =
+            r * cos t
+
+        y =
+            r * sin t
+    in
+    ( x - y + x * y, x )
+
+
+main : String
+main =
+    let
+        nan =
+            0 / 0
+
+        inf =
+            1 / 0
+
+        body =
+            run 50 0.01 { x = 0, v = 0, mass = 2 }
+
+        ( p, q ) =
+            polar 2 0
+    in
+    String.join "\n"
+        [ String.fromFloat body.x ++ " " ++ String.fromFloat body.v ++ " " ++ String.fromFloat body.mass
+        , String.fromFloat (sumTo 0 0 10)
+        , String.fromFloat (sumTo 0 1 0)
+        , String.fromFloat (grow 3 1.5) ++ " " ++ String.fromFloat (grow 12 1.5) ++ " " ++ String.fromFloat (grow 12 -1.5)
+        , String.fromFloat (shrink 3 1.5) ++ " " ++ String.fromFloat (shrink 12 1.5)
+        , String.join "," (List.map String.fromFloat (keep 5 0.1 []))
+        , String.join "," (List.map String.fromFloat (keep 3 inf []))
+        , String.fromFloat (mean 1 2) ++ " " ++ String.fromFloat (mean inf 1) ++ " " ++ String.fromFloat (mean 0 0)
+        , String.fromFloat (whole + 1) ++ " " ++ String.fromFloat (whole / 2) ++ " " ++ String.fromFloat (whole * whole - whole)
+        , String.fromFloat (scale 1.5 2) ++ " " ++ String.fromFloat (scale whole whole)
+        , compareAll 1 2 ++ " | " ++ compareAll 2 2 ++ " | " ++ compareAll whole 2.5
+        , compareAll nan 1 ++ " | " ++ compareAll nan nan ++ " | " ++ compareAll inf inf ++ " | " ++ compareAll -inf inf
+        , compareAll 0 (negate2 0) ++ " | " ++ compareAll (negate2 0) (0 * -1)
+        , String.fromFloat (negate2 2.5) ++ " " ++ String.fromFloat (negate2 whole) ++ " " ++ String.fromFloat (1 / negate2 0) ++ " " ++ String.fromFloat (negate2 nan)
+        , String.fromFloat (count 7) ++ " " ++ String.fromFloat (count -7) ++ " " ++ String.fromFloat (toFloat 9007199254740993 + 1)
+        , String.fromFloat p ++ " " ++ String.fromFloat q
+        , String.fromFloat (List.foldl (\x acc -> acc + x * 0.5) 0 [ 1, 2, 3.5 ])
+        , String.fromFloat (List.sum (List.map (\x -> x / 4 - 1) [ 4, 8, whole ]))
+        , Debug.toString ( whole, whole + 0.5, [ nan, inf, negate2 0 ] )
+        , String.fromInt (round (sumTo 0 0 3)) ++ " " ++ String.fromInt (floor (whole / 2)) ++ " " ++ String.fromInt (truncate (negate2 2.7))
+        ]
+"#,
+    );
+}
+
+#[test]
 fn json_strings_are_read_in_runs() {
     // A string in JSON text was read a byte at a time, each byte appended to
     // the string so far; it is copied out a run at a time now. Escapes, a

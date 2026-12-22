@@ -130,7 +130,7 @@ fn random_generate_reaches_app_native() {
     let checked = project::check_project(&src.join("Main.elm")).unwrap_or_else(|e| {
         panic!("check failed:\n{}", e.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
     });
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary = dir.join("prog");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| panic!("native build failed: {e}"));
@@ -197,7 +197,7 @@ fn random_step_is_deterministic_and_matches_js_native() {
     let js_out = String::from_utf8_lossy(&js_output.stdout).trim_end().to_string();
 
     // Native backend.
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary = dir.join("prog");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| panic!("native build failed: {e}"));

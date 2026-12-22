@@ -715,7 +715,7 @@ pub fn compile_project_native(
     // The native backend shares the front end, so it caches the same way.
     let checked = check_project_cached(entry, true, use_cache)?;
     let warnings = timing::lint(|| crate::lint::lint(&checked.modules, &checked.sources));
-    let program = timing::mono(|| crate::ir::lower::lower_project(&checked.modules));
+    let program = timing::mono(|| crate::ir::lower::lower_project_typed(&checked.modules, &checked.node_types));
     // What every program is linked with is kept with the cache, so that it is
     // written once and not on each build.
     let kept = if use_cache { cache::link_inputs_dir(&project_root(entry)) } else { None };

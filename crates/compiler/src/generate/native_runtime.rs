@@ -1691,6 +1691,14 @@ pub unsafe extern "C" fn rt_float(f: f64) -> u64 {
     mk_float(f)
 }
 
+/// The double a number is. Generated code that holds a `Float` as a double
+/// reads a value word itself when the Float is that word, or an Int; this is
+/// for the Floats that are allocated.
+#[no_mangle]
+pub unsafe extern "C" fn rt_num(p: u64) -> f64 {
+    num(p)
+}
+
 #[no_mangle]
 #[inline]
 pub unsafe extern "C" fn rt_chr(c: i32) -> u64 {

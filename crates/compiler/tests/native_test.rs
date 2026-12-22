@@ -27,7 +27,7 @@ fn run_native(test_name: &str, source: &str) -> String {
                 .join("\n")
         )
     });
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary: PathBuf = dir.join("test");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| panic!("native build failed: {}", e));
@@ -126,7 +126,7 @@ fn run_native_with(test_name: &str, source: &str, env: &[(&str, &str)]) -> Strin
     let checked = project::check_project(&entry).unwrap_or_else(|errors| {
         panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
     });
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary: PathBuf = dir.join("test");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| panic!("native build failed: {}", e));

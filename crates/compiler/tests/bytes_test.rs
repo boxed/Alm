@@ -555,7 +555,7 @@ fn run_all(main: &str, expected: &str) {
     std::fs::write(&bundle, generate::generate_project(&checked.modules)).unwrap();
     let js = run_cmd(Command::new("node").arg("-e").arg(format!("process.stdout.write(require({:?}).Elm.Main.main)", bundle.display())), "node");
 
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary = dir.join("main");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| { std::env::remove_var("ELM_HOME"); panic!("native build failed: {}", e) });

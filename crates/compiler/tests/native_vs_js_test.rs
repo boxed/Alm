@@ -36,7 +36,7 @@ fn run_both(test_name: &str, source: &str) -> (String, String) {
         "node",
     );
 
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary = dir.join("test");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| panic!("native build failed: {}", e));

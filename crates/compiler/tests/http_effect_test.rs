@@ -147,7 +147,7 @@ fn http_get_native_dispatches_through_manager_without_crash() {
     let checked = project::check_project(&src.join("Main.elm")).unwrap_or_else(|e| {
         panic!("check failed:\n{}", e.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
     });
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary = dir.join("prog");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| panic!("native build failed: {e}"));

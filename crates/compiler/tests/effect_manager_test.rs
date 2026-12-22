@@ -119,7 +119,7 @@ fn run(test_name: &str, modules: &[(&str, &str)]) -> String {
     );
 
     // Native backend (a real binary driven by the C event loop).
-    let program = ir::lower::lower_project(&checked.modules);
+    let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary = dir.join("prog");
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
         .unwrap_or_else(|e| panic!("native build failed: {}", e));

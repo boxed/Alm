@@ -7,11 +7,30 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::canonical as can;
+use crate::data::fxhash::FxHashMap;
 use crate::data::Name;
+use crate::reporting::annotation::Region;
 
 use super::{Branch, Expr, Function, GlobalValue, PrimOp, Program, Step, Test};
 
+/// The type of every expression of a module by where it is, as the type
+/// checker gives it (`CheckedProject::node_types`).
+pub type NodeTypes = FxHashMap<Region, can::Type>;
+
+fn is_float(tipe: &can::Type) -> bool {
+    matches!(tipe, can::Type::Type(home, name, args)
+        if args.is_empty() && home.as_str() == "Basics" && name.as_str() == "Float")
+}
+
 pub fn lower_project(modules: &[can::Module]) -> Program {
+    lower_project_typed(modules, &HashMap::new())
+}
+
+/// `lower_project`, told the type of each expression: arithmetic and
+/// comparisons of `Float`s are marked as that (`Expr::Prim::float`), and so
+/// are the parameters that are `Float`s (`Function::floats`). A module
+/// without types is lowered without the marks.
+pub fn lower_project_typed(modules: &[can::Module], types: &HashMap<Name, NodeTypes>) -> Program {
     let mut arities: HashMap<(Name, Name), usize> = HashMap::new();
     for module in modules {
         for group in &module.decls {
@@ -49,10 +68,29 @@ pub fn lower_project(modules: &[can::Module]) -> Program {
         synthesized: HashSet::new(),
         cursors: HashMap::new(),
         own: None,
+        float_nodes: HashSet::new(),
+        float_args: HashMap::new(),
     };
 
     for module in modules {
         lowerer.module = module.name.clone();
+        lowerer.float_nodes.clear();
+        lowerer.float_args.clear();
+        for (region, tipe) in types.get(&module.name).into_iter().flatten() {
+            if is_float(tipe) {
+                lowerer.float_nodes.insert(*region);
+            }
+            // A function: which of its arguments are Floats, if any is.
+            let mut args = Vec::new();
+            let mut rest = tipe;
+            while let can::Type::Lambda(arg, result) = rest {
+                args.push(is_float(arg));
+                rest = result;
+            }
+            if args.contains(&true) {
+                lowerer.float_args.insert(*region, args);
+            }
+        }
         for group in &module.decls {
             for def in group_defs(group) {
                 lowerer.top_level_def(def);
@@ -78,6 +116,7 @@ pub fn lower_project(modules: &[can::Module]) -> Program {
                 params: vec!["v".to_string()],
                 captures: 0,
                 tail_recursive: false,
+                floats: Vec::new(),
                 body: Expr::CallBuiltin {
                     symbol: "alm_effect_leaf".to_string(),
                     args: vec![Expr::Str(home_str.clone()), Expr::Local("v".to_string())],
@@ -235,6 +274,13 @@ struct Lowerer {
     cursors: HashMap<String, Cursor>,
     /// The function being lowered, if it has parameters that are cursors.
     own: Option<OwnFn>,
+    /// Where the current module has an expression that is a `Float`. Empty
+    /// when lowering was given no types.
+    float_nodes: HashSet<Region>,
+    /// For a function of the current module that takes a `Float`, whether
+    /// each of its arguments is one. By where the function is: the name of a
+    /// definition, or a lambda.
+    float_args: HashMap<Region, Vec<bool>>,
 }
 
 /// A list held as a cursor: the locals that hold the chunk it is in, the index
@@ -303,6 +349,7 @@ impl Lowerer {
                     args,
                     body,
                     Some((def.name.value.clone(), SelfKind::TopLevel)),
+                    def.name.region,
                 );
             }
         }
@@ -318,7 +365,20 @@ impl Lowerer {
         args: &[can::Pattern],
         body: &can::Expr,
         self_ref: Option<(Name, SelfKind)>,
+        // Where the function is, for `float_args`.
+        at: Region,
     ) {
+        let floats: Vec<String> = match self.float_args.get(&at) {
+            Some(which) => args
+                .iter()
+                .zip(which)
+                .filter_map(|(arg, &float)| match &arg.value {
+                    can::Pattern_::Var(name) if float => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let num_captures = captures.len();
         let mut params: Vec<String> = captures.iter().map(|c| c.to_string()).collect();
         let mut bindings: Vec<(String, Expr)> = Vec::new();
@@ -424,6 +484,7 @@ impl Lowerer {
                 params,
                 captures: num_captures,
                 tail_recursive,
+                floats,
                 body: lowered,
             });
             return;
@@ -455,6 +516,7 @@ impl Lowerer {
             params: inner_params,
             captures: num_captures,
             tail_recursive: tail_recursive || onto,
+            floats,
             body: lowered,
         });
         self.functions.push(Function {
@@ -462,6 +524,8 @@ impl Lowerer {
             params,
             captures: num_captures,
             tail_recursive: false,
+            // It only hands them on.
+            floats: Vec::new(),
             body: let_all(starts, Expr::CallDirect { function: inner, args: handed_on }),
         });
     }
@@ -764,6 +828,7 @@ impl Lowerer {
             Negate(inner) => Expr::Prim {
                 op: PrimOp::Neg,
                 args: vec![self.expr(inner, &TailCtx::No, false)],
+                float: self.float_nodes.contains(&inner.region),
             },
             // `a || f x`, with the call the function calling itself: if `a`
             // settles it there is the answer, and otherwise what is left is
@@ -787,7 +852,7 @@ impl Lowerer {
             }
             Lambda(args, body) => {
                 let name = self.fresh("lam");
-                self.lift_with(name, args, body, None)
+                self.lift_with(name, args, body, None, expr.region)
             }
             Call(func, args) => self.call(func, args, tail, is_tail),
             If(branches, otherwise) => Expr::If {
@@ -888,6 +953,7 @@ impl Lowerer {
                 params: params.clone(),
                 captures: 0,
                 tail_recursive: false,
+                floats: Vec::new(),
                 body: Expr::Ctor {
                     name: ctor.name.clone(),
                     index: ctor.index,
@@ -907,6 +973,7 @@ impl Lowerer {
                 params: vec!["r".to_string()],
                 captures: 0,
                 tail_recursive: false,
+                floats: Vec::new(),
                 body: Expr::Access {
                     record: Box::new(Expr::Local("r".to_string())),
                     field: field.clone(),
@@ -1079,12 +1146,28 @@ impl Lowerer {
             _ => None,
         };
         if let Some(op) = prim {
+            let float = match op {
+                PrimOp::FDiv => true,
+                PrimOp::Add
+                | PrimOp::Sub
+                | PrimOp::Mul
+                | PrimOp::Eq
+                | PrimOp::NotEq
+                | PrimOp::Lt
+                | PrimOp::Le
+                | PrimOp::Gt
+                | PrimOp::Ge => {
+                    self.float_nodes.contains(&left.region) && self.float_nodes.contains(&right.region)
+                }
+                _ => false,
+            };
             return Expr::Prim {
                 op,
                 args: vec![
                     self.expr(left, &TailCtx::No, false),
                     self.expr(right, &TailCtx::No, false),
                 ],
+                float,
             };
         }
         match op.as_str() {
@@ -1188,7 +1271,7 @@ impl Lowerer {
             None => self.expr(&def.body, &TailCtx::No, false),
             Some((args, body)) => {
                 let self_ref = recursive.then(|| (def.name.value.clone(), SelfKind::Local));
-                self.lift_named(&def.name.value, args, body, self_ref)
+                self.lift_named(&def.name.value, args, body, self_ref, def.name.region)
             }
         }
     }
@@ -1199,10 +1282,11 @@ impl Lowerer {
         args: &[can::Pattern],
         body: &can::Expr,
         self_ref: Option<(Name, SelfKind)>,
+        at: Region,
     ) -> Expr {
         self.counter += 1;
         let name = format!("{}${}{}", self.current_global, def_name, self.counter);
-        self.lift_with(name, args, body, self_ref)
+        self.lift_with(name, args, body, self_ref, at)
     }
 
     /// Closure-convert one function: compute its free variables, emit a
@@ -1214,6 +1298,7 @@ impl Lowerer {
         args: &[can::Pattern],
         body: &can::Expr,
         self_ref: Option<(Name, SelfKind)>,
+        at: Region,
     ) -> Expr {
         let mut bound: Vec<Name> = Vec::new();
         for arg in args {
@@ -1223,7 +1308,7 @@ impl Lowerer {
         free_vars(body, &mut bound, &mut free);
         let captures: Vec<Name> = free.into_iter().collect();
 
-        self.function(name.clone(), captures.clone(), args, body, self_ref);
+        self.function(name.clone(), captures.clone(), args, body, self_ref, at);
 
         Expr::Closure {
             function: name,

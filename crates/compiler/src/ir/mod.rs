@@ -52,6 +52,9 @@ pub struct Function {
     /// When true the body contains `TailCall`s that re-enter this function
     /// with new (non-capture) arguments; backends should emit a loop.
     pub tail_recursive: bool,
+    /// The parameters the type checker found to be a `Float`, by name. A
+    /// backend may hold one as a double. Empty when lowering had no types.
+    pub floats: Vec<String>,
     pub body: Expr,
 }
 
@@ -113,6 +116,12 @@ pub enum Expr {
     Prim {
         op: PrimOp,
         args: Vec<Expr>,
+        /// The operands (of arithmetic, of a comparison) are known to be
+        /// `Float`s: the type checker said so, or the operator is `/`. A
+        /// backend may then work on doubles without asking each operand what
+        /// it is. Such an operand can still be a number written without a
+        /// point (`x : Float`, `x = 3`), held as an Int.
+        float: bool,
     },
     /// Construct a custom type value.
     Ctor {
@@ -180,6 +189,64 @@ pub enum Expr {
         then: Box<Expr>,
         otherwise: Box<Expr>,
     },
+}
+
+impl Expr {
+    /// The expressions this one is made of, in no particular order.
+    pub fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Chr(_)
+            | Expr::Unit
+            | Expr::Local(_)
+            | Expr::GlobalValue(_)
+            | Expr::Foreign { .. }
+            | Expr::Crash(_)
+            | Expr::Word(_) => Vec::new(),
+            Expr::Closure { captures: items, .. }
+            | Expr::CallDirect { args: items, .. }
+            | Expr::CallBuiltin { args: items, .. }
+            | Expr::Prim { args: items, .. }
+            | Expr::Ctor { args: items, .. }
+            | Expr::List(items)
+            | Expr::Tuple(items)
+            | Expr::TailCall { args: items } => items.iter().collect(),
+            Expr::CallClosure { function, args } => {
+                std::iter::once(&**function).chain(args.iter()).collect()
+            }
+            Expr::Record(fields) => fields.iter().map(|(_, value)| value).collect(),
+            Expr::Update { record, fields } => {
+                std::iter::once(&**record).chain(fields.iter().map(|(_, value)| value)).collect()
+            }
+            Expr::Access { record: of, .. } | Expr::GetField { of, .. } | Expr::WordAdd(of, _) => {
+                vec![&**of]
+            }
+            Expr::If { branches, otherwise } => branches
+                .iter()
+                .flat_map(|(condition, then)| [condition, then])
+                .chain(std::iter::once(&**otherwise))
+                .collect(),
+            Expr::Let { value, body, .. } => vec![&**value, &**body],
+            Expr::LetRec { bindings, body } => {
+                bindings.iter().map(|(_, value)| value).chain(std::iter::once(&**body)).collect()
+            }
+            Expr::Case { scrutinee, branches, .. } => {
+                let mut all = vec![&**scrutinee];
+                for branch in branches {
+                    all.extend(branch.tests.iter().map(|(subject, _)| subject));
+                    all.extend(branch.bindings.iter().map(|(_, value)| value));
+                    all.push(&branch.body);
+                }
+                all
+            }
+            Expr::IfSame { left, right, then, otherwise } => {
+                vec![&**left, &**right, &**then, &**otherwise]
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -432,7 +499,11 @@ fn inline_expr(expr: &Expr) -> String {
             format!("(builtin {} {})", symbol, inline_list(args))
         }
         Expr::Foreign { module, name } => format!("(foreign {}.{})", module, name),
-        Expr::Prim { op, args } => format!("({} {})", op.name(), inline_list(args)),
+        Expr::Prim { op, args, float } => {
+            // `/` is of Floats always, and says so by its name.
+            let of = if *float && *op != PrimOp::FDiv { "." } else { "" };
+            format!("({}{} {})", op.name(), of, inline_list(args))
+        }
         Expr::Ctor { name, index, args } => {
             if args.is_empty() {
                 format!("(ctor {} #{})", name, index)

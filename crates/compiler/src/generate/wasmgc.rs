@@ -23663,8 +23663,68 @@ impl<'a> Codegen<'a> {
     /// on the runtime heap type; recurses into cons cells, ctor args, and
     /// tuple/record arrays.
     fn emit_val_eq(&self) -> Function {
-        // locals: a(0), b(1), i(2):i32, la(3):i32, lb(4):i32
-        let mut f = Function::new([(3, ValType::I32)]);
+        // locals: a(0), b(1), i(2):i32, la(3):i32, lb(4):i32, sa(5),sb(6): the
+        // two as strings
+        let mut f = Function::new([(3, ValType::I32), (2, ref_null_to(T_STR))]);
+        // Two strings, the commonest thing `==` is asked about that is not a
+        // number, are settled first: before the calls that widen an unboxed
+        // list and the tests for every other shape, and with each cast to a
+        // string once rather than at every byte.
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Concrete(T_STR)));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Concrete(T_STR)));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefEq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::LocalTee(5));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalTee(3));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::LocalTee(6));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Ne);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayGetU(T_STR));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayGetU(T_STR));
+        f.instruction(&Instruction::I32Ne);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        loop_tail(&mut f, 2);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
         // Unboxed `List Float` operands widen to the boxed rep so the T_LIST
         // arm below compares them (and any nested float lists, via recursion).
         widen_scalar_locals(&self.scalar_widen_idx, self.soa_widen_idx, 0, &mut f);
