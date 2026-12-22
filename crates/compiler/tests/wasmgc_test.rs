@@ -4630,6 +4630,115 @@ main =
 }
 
 #[test]
+fn function_values_are_called_where_they_can_be() {
+    // Native code calls a function value itself where the value is a function
+    // nothing was applied to and the call gives it all it takes, makes the
+    // closure of a named function given too few arguments without applying
+    // anything, and leaves the rest to the runtime. So: function values given
+    // exactly what they take, too little and too much, with and without
+    // captures, of one argument to six, named, anonymous and from the kernel,
+    // in a list, in a record, composed, and defined in terms of each other.
+    assert_str_prog(
+        "function_values",
+        r##"module Test exposing (main)
+
+
+add3 : Int -> Int -> Int -> Int
+add3 a b c =
+    a * 100 + b * 10 + c
+
+
+add6 : Int -> Int -> Int -> Int -> Int -> Int -> Int
+add6 a b c d e f =
+    ((((a * 10 + b) * 10 + c) * 10 + d) * 10 + e) * 10 + f
+
+
+curried : Int -> (Int -> Int -> Int)
+curried a =
+    \b c -> a * 100 + b * 10 + c
+
+
+adder : Int -> Int -> Int
+adder k x =
+    x + k
+
+
+call1 : (Int -> a) -> Int -> a
+call1 f x =
+    f x
+
+
+call2 : (Int -> Int -> a) -> Int -> Int -> a
+call2 f x y =
+    f x y
+
+
+call3 : (Int -> Int -> Int -> a) -> Int -> Int -> Int -> a
+call3 f x y z =
+    f x y z
+
+
+type alias Ops =
+    { one : Int -> Int, two : Int -> Int -> Int }
+
+
+parity : Int -> String
+parity n =
+    let
+        even k =
+            if k == 0 then
+                "even"
+
+            else
+                odd (k - 1)
+
+        odd k =
+            if k == 0 then
+                "odd"
+
+            else
+                even (k - 1)
+    in
+    call1 even n
+
+
+ints : List Int -> String
+ints items =
+    String.join "," (List.map String.fromInt items)
+
+
+terms : List (() -> String)
+terms =
+    [ \_ -> ints [ call1 (add3 1 2) 3, call2 (add3 1) 2 3, call3 add3 1 2 3, call1 (call2 add3 1 2) 3, call1 (call1 (call1 add3 1) 2) 3 ]
+    , \_ -> ints [ call1 (curried 1) 2 3, call2 curried 1 2 3, call3 curried 1 2 3, call1 curried 1 2 3 ]
+    , \_ -> ints [ call3 (add6 1 2 3) 4 5 6, call1 (add6 1 2 3 4 5) 6, call2 (add6 1) 2 3 4 5 6, call3 add6 1 2 3 4 5 6, List.foldl (add6 1 2 3 4) 0 [ 7, 8 ] ]
+    , \_ -> ints (List.map (adder 10) [ 1, 2, 3 ]) ++ " " ++ ints (List.map2 adder [ 1, 2 ] [ 10, 20 ]) ++ " " ++ ints (List.map (\f -> f 5) [ adder 1, adder 2 >> adder 3, max 9, min 3 << negate, (+) 1, (\x -> x * x) ])
+    , \_ -> ints [ call1 (max 4) 9, call2 max 4 9, call1 negate 4, call2 (+) 4 9, call1 ((-) 4) 9, call2 (\a b -> a - b) 4 9, call1 (String.length << String.fromInt) 12345 ]
+    , \_ ->
+        let
+            ops =
+                { one = adder 7, two = \a b -> a * b }
+
+            scale =
+                3
+
+            scaled =
+                \x -> x * scale
+        in
+        ints [ ops.one 1, ops.two 6 7, call1 ops.one 2, call2 ops.two 3 4, call1 scaled 5, List.sum (List.map scaled [ 1, 2, 3 ]) ]
+    , \_ -> parity 7 ++ " " ++ parity 10 ++ " " ++ String.join "" (List.map (call1 String.fromInt) [ 1, 2, 3 ]) ++ " " ++ call1 String.repeat 2 "xy" ++ call1 (\n -> String.repeat n "ab") 3 ++ " " ++ call2 (\a b -> String.slice a b "abcdef") 1 3 ++ call2 String.slice 1 3 "abcdef"
+    , \_ -> ints (List.map (\( f, x ) -> f x) (List.map2 Tuple.pair (List.map adder [ 1, 2, 3 ]) [ 10, 20, 30 ])) ++ " " ++ ints (List.indexedMap (call2 (\i x -> i * x)) [ 5, 6, 7 ])
+    ]
+
+
+main : String
+main =
+    String.join "\n" (List.map (\term -> term ()) terms)
+"##,
+    );
+}
+
+#[test]
 fn strings_are_made_once() {
     // Native code makes a string in one allocation, text with it; looks for a
     // short string a byte at a time; replaces without splitting; hands back

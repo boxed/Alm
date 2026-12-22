@@ -625,6 +625,15 @@ const CTOR_TAG: u64 = 10;
 const CTOR_INDEX_AT: u64 = 16;
 const CTOR_ARG0_AT: u64 = 24;
 
+/// A closure: the byte that says the `Value` is one, where its function is,
+/// and where the two counts are that say how many arguments it takes and how
+/// many it has (read as one word: it takes `n` and has none where that word
+/// is `n`). The runtime checks these too when a program starts
+/// (`closure_layout_check`).
+const CLOSURE_TAG: u64 = 11;
+const CLOSURE_FUNC_AT: u64 = 8;
+const CLOSURE_COUNTS_AT: u64 = 16;
+
 /// A runtime function's return shape.
 enum Ret {
     /// A value word (i64).
@@ -757,6 +766,11 @@ impl<'ctx> Codegen<'ctx> {
             ("rt_closure", Value, &[P, I32, I32, P]),
             ("rt_closure_set", Void, &[Val, I32, Val]),
             ("rt_apply", Value, &[Val, I32, P]),
+            ("rt_apply1", Value, &[Val, Val]),
+            ("rt_apply2", Value, &[Val, Val, Val]),
+            ("rt_apply3", Value, &[Val, Val, Val, Val]),
+            ("rt_closure1", Value, &[P, I32, Val]),
+            ("rt_closure2", Value, &[P, I32, Val, Val]),
             ("rt_record_new", Value, &[I32]),
             ("rt_record_set", Void, &[Val, I32, P, Val]),
             ("rt_record_clone", Value, &[Val]),
@@ -1162,19 +1176,24 @@ impl<'ctx> Codegen<'ctx> {
                 Some(self.plain_closure(function))
             }
             Expr::Closure { function, captures } => {
-                let arity = self.arities[function] as u32;
                 let caps = self.gen_all(captures)?;
-                let array = self.value_array(&caps);
-                let fn_ptr = self.functions[function].as_global_value().as_pointer_value();
-                Some(self.call_val(
-                    "rt_closure",
-                    &[
-                        fn_ptr.into(),
-                        self.i32c(arity).into(),
-                        self.i32c(caps.len() as u32).into(),
-                        array.into(),
-                    ],
-                ))
+                Some(self.closure_of(function, &caps))
+            }
+            // A function named here, given fewer arguments than it takes
+            // (`List.map (add 1) xs`): the closure that applying it to them
+            // would make, made here.
+            Expr::CallClosure { function, args }
+                if matches!(
+                    &**function,
+                    Expr::Closure { function: named, captures }
+                        if captures.is_empty()
+                            && !args.is_empty()
+                            && args.len() < self.arities[named]
+                ) =>
+            {
+                let Expr::Closure { function: named, .. } = &**function else { unreachable!() };
+                let given = self.gen_all(args)?;
+                Some(self.closure_of(named, &given))
             }
             Expr::CallDirect { function, args } => {
                 let args = self.gen_all(args)?;
@@ -1192,11 +1211,7 @@ impl<'ctx> Codegen<'ctx> {
             Expr::CallClosure { function, args } => {
                 let f = self.gen(function)?;
                 let args = self.gen_all(args)?;
-                let array = self.value_array(&args);
-                Some(self.call_val(
-                    "rt_apply",
-                    &[f.into(), self.i32c(args.len() as u32).into(), array.into()],
-                ))
+                Some(self.apply(f, &args))
             }
             Expr::CallBuiltin { symbol, args }
                 if args.len() == 2
@@ -2074,6 +2089,125 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// What is `at` bytes into the object the value word `of` points to.
+    /// The function `function` with `caps` as the first of its arguments: a
+    /// closure that takes the rest.
+    fn closure_of(&mut self, function: &str, caps: &[IntValue<'ctx>]) -> IntValue<'ctx> {
+        let arity = self.arities[function] as u32;
+        let fn_ptr = self.functions[function].as_global_value().as_pointer_value();
+        match caps[..] {
+            [a] if arity >= 1 => {
+                return self.call_val(
+                    "rt_closure1",
+                    &[fn_ptr.into(), self.i32c(arity).into(), a.into()],
+                )
+            }
+            [a, b] if arity >= 2 => {
+                return self.call_val(
+                    "rt_closure2",
+                    &[fn_ptr.into(), self.i32c(arity).into(), a.into(), b.into()],
+                )
+            }
+            _ => {}
+        }
+        let array = self.value_array(caps);
+        self.call_val(
+            "rt_closure",
+            &[
+                fn_ptr.into(),
+                self.i32c(arity).into(),
+                self.i32c(caps.len() as u32).into(),
+                array.into(),
+            ],
+        )
+    }
+
+    /// `f` applied to `args`, `f` a function value. Where it is a function
+    /// nothing has been applied to and these are all the arguments it takes
+    /// (a function passed by name, a lambda that captures nothing, a kernel
+    /// function), it is called here, as a function named in the call would
+    /// be. Anything else is the runtime's to apply: it has what was captured
+    /// to put before the arguments, or a closure to make of too few, or a
+    /// result to apply the rest of too many to.
+    fn apply(&mut self, f: IntValue<'ctx>, args: &[IntValue<'ctx>]) -> IntValue<'ctx> {
+        let through_runtime = |this: &Self| match args {
+            [a] => this.call_val("rt_apply1", &[f.into(), (*a).into()]),
+            [a, b] => this.call_val("rt_apply2", &[f.into(), (*a).into(), (*b).into()]),
+            [a, b, c] => {
+                this.call_val("rt_apply3", &[f.into(), (*a).into(), (*b).into(), (*c).into()])
+            }
+            _ => {
+                let array = this.value_array(args);
+                this.call_val(
+                    "rt_apply",
+                    &[f.into(), this.i32c(args.len() as u32).into(), array.into()],
+                )
+            }
+        };
+        // `ALM_ARG_CHECK` looks at every argument of every call in the
+        // runtime: a program built to be looked at so calls nothing here.
+        if args.is_empty() || args.len() > 4 || std::env::var("ALM_NO_INLINE_APPLY").is_ok() {
+            return through_runtime(self);
+        }
+        let look = self.block("closure");
+        let direct = self.block("direct");
+        let slow = self.block("applied");
+        let done = self.block("called");
+        let low = self.builder.build_and(f, self.i64_t.const_int(7, false), "low").unwrap();
+        let pointer = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, low, self.i64_t.const_zero(), "pointer")
+            .unwrap();
+        self.builder.build_conditional_branch(pointer, look, slow).unwrap();
+
+        self.builder.position_at_end(look);
+        let i8_t = self.ctx.i8_type();
+        let tag = self.load_at(f, 0, i8_t, "tag");
+        let counts = self.load_at(f, CLOSURE_COUNTS_AT, self.i64_t, "counts");
+        let is_closure = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, tag, i8_t.const_int(CLOSURE_TAG, false), "is")
+            .unwrap();
+        let takes_these = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                counts,
+                self.i64_t.const_int(args.len() as u64, false),
+                "takes",
+            )
+            .unwrap();
+        let both = self.builder.build_and(is_closure, takes_these, "both").unwrap();
+        self.builder.build_conditional_branch(both, direct, slow).unwrap();
+
+        self.builder.position_at_end(direct);
+        let func = self.load_at(f, CLOSURE_FUNC_AT, self.i64_t, "func");
+        let func = self.builder.build_int_to_ptr(func, self.ptr_t, "function").unwrap();
+        let params: Vec<inkwell::types::BasicMetadataTypeEnum> =
+            args.iter().map(|_| self.i64_t.into()).collect();
+        let fn_type = self.i64_t.fn_type(&params, false);
+        let metas: Vec<BasicMetadataValueEnum> = args.iter().map(|a| (*a).into()).collect();
+        let called = self
+            .builder
+            .build_indirect_call(fn_type, func, &metas, "c")
+            .unwrap()
+            .try_as_basic_value()
+            .left()
+            .unwrap()
+            .into_int_value();
+        let direct_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).unwrap();
+
+        self.builder.position_at_end(slow);
+        let applied = through_runtime(self);
+        let slow_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).unwrap();
+
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.i64_t, "result").unwrap();
+        phi.add_incoming(&[(&called, direct_end), (&applied, slow_end)]);
+        phi.as_basic_value().into_int_value()
+    }
+
     fn load_at(
         &self,
         of: IntValue<'ctx>,

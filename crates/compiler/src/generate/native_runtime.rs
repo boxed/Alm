@@ -2219,6 +2219,70 @@ pub unsafe extern "C" fn rt_closure(
     value as u64
 }
 
+/// `rt_closure` of one captured value and of two, which is most closures
+/// that capture anything: the values come as they are, not in an array the
+/// caller filled. `arity` is at least the number captured.
+#[no_mangle]
+pub unsafe extern "C" fn rt_closure1(func: *const (), arity: i32, a: u64) -> u64 {
+    let arity = arity as usize;
+    let (value, behind) = alloc_behind::<u64>(arity);
+    behind.write(a);
+    let mut i = 1;
+    while i < arity {
+        behind.add(i).write_volatile(0);
+        i += 1;
+    }
+    std::ptr::write(
+        value,
+        Value::Closure {
+            func,
+            arity: arity as u32,
+            applied: 1,
+            args: Vec::from_raw_parts(behind, arity, arity),
+        },
+    );
+    value as u64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_closure2(func: *const (), arity: i32, a: u64, b: u64) -> u64 {
+    let arity = arity as usize;
+    let (value, behind) = alloc_behind::<u64>(arity);
+    behind.write(a);
+    behind.add(1).write(b);
+    let mut i = 2;
+    while i < arity {
+        behind.add(i).write_volatile(0);
+        i += 1;
+    }
+    std::ptr::write(
+        value,
+        Value::Closure {
+            func,
+            arity: arity as u32,
+            applied: 2,
+            args: Vec::from_raw_parts(behind, arity, arity),
+        },
+    );
+    value as u64
+}
+
+// Generated code calls a function value itself where the value is a function
+// nothing has been applied to and the call gives it all it takes (`CLOSURE_*`
+// in the code generator): what says so, and the function, are in the `Value`.
+/// A closure is laid out as generated code takes it to be.
+unsafe fn closure_layout_check() {
+    let made = rt_closure(0x1234_5678usize as *const (), 3, 1, [0x11u64].as_ptr());
+    let at = made as *const u8;
+    if *at != 11
+        || *(at.add(8) as *const u64) != 0x1234_5678
+        || *(at.add(16) as *const u64) != 3 | 1 << 32
+        || *(at.add(56) as *const u64) != 0x11
+    {
+        crash!("a closure is not laid out as generated code expects");
+    }
+}
+
 // --- DEBUG: closure arity checker (only wired when the typed backend is
 // built with ALM_ARITY_CHECK set). Registers each closure wrapper's true LLVM
 // parameter count at creation and verifies it at every typed application, to
@@ -2816,50 +2880,90 @@ pub unsafe extern "C" fn rt_apply(mut f: u64, n: i32, mut args: *const u64) -> u
     f
 }
 
-/// Apply a one-argument call. The saturating case (this call completes the
-/// closure) is handled inline so it folds into the hot kernel loops
-/// (`List.map`/`foldl`/…) instead of calling the general `rt_apply`.
+/// Apply a one-argument call. Where that is all the function still takes
+/// (nearly every call: this is what `List.map` and `foldl` do with theirs),
+/// the function is called here, on what it captured and the argument, with no
+/// array made of them and no question of how many are left over.
 #[inline(always)]
 unsafe fn ap1(f: u64, a: u64) -> u64 {
-    match deref(f) {
-        Value::Closure { func, arity, applied, args } => {
-            let (func, arity, applied) = (*func, *arity as usize, *applied as usize);
-            if applied + 1 != arity {
-                return rt_apply(f, 1, [a].as_ptr());
+    if let Value::Closure { func, arity, applied, args } = deref(f) {
+        if !*std::ptr::addr_of!(FLAG_ARG_CHECK) {
+            let (func, caps) = (*func, args.as_ptr());
+            match (*arity, *applied) {
+                (1, 0) => return (std::mem::transmute::<_, Fn1>(func))(a),
+                (2, 1) => return (std::mem::transmute::<_, Fn2>(func))(*caps, a),
+                (3, 2) => return (std::mem::transmute::<_, Fn3>(func))(*caps, *caps.add(1), a),
+                (4, 3) => {
+                    return (std::mem::transmute::<_, Fn4>(func))(
+                        *caps,
+                        *caps.add(1),
+                        *caps.add(2),
+                        a,
+                    )
+                }
+                _ => {}
             }
-            if applied == 0 {
-                return call_few(func, 1, [a].as_ptr());
-            }
-            let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
-            let all = buffer.as_mut_ptr() as *mut u64;
-            copy_words(args.as_ptr(), all, applied);
-            *all.add(applied) = a;
-            call_few(func, arity, all)
         }
-        _ => rt_apply(f, 1, [a].as_ptr()),
+        // Fewer than a function nothing was applied to takes (`max 0`, the
+        // `f >> g` that is `composeR f g`): the closure of it and this.
+        if *applied == 0 && *arity > 1 {
+            return rt_closure1(*func, *arity as i32, a);
+        }
     }
+    rt_apply(f, 1, [a].as_ptr())
 }
 
 #[inline(always)]
 unsafe fn ap2(f: u64, a: u64, b: u64) -> u64 {
-    match deref(f) {
-        Value::Closure { func, arity, applied, args } => {
-            let (func, arity, applied) = (*func, *arity as usize, *applied as usize);
-            if applied + 2 != arity {
-                return rt_apply(f, 2, [a, b].as_ptr());
+    if let Value::Closure { func, arity, applied, args } = deref(f) {
+        if !*std::ptr::addr_of!(FLAG_ARG_CHECK) {
+            let (func, caps) = (*func, args.as_ptr());
+            match (*arity, *applied) {
+                (2, 0) => return (std::mem::transmute::<_, Fn2>(func))(a, b),
+                (3, 1) => return (std::mem::transmute::<_, Fn3>(func))(*caps, a, b),
+                (4, 2) => {
+                    return (std::mem::transmute::<_, Fn4>(func))(*caps, *caps.add(1), a, b)
+                }
+                _ => {}
             }
-            if applied == 0 {
-                return call_few(func, 2, [a, b].as_ptr());
-            }
-            let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
-            let all = buffer.as_mut_ptr() as *mut u64;
-            copy_words(args.as_ptr(), all, applied);
-            *all.add(applied) = a;
-            *all.add(applied + 1) = b;
-            call_few(func, arity, all)
         }
-        _ => rt_apply(f, 2, [a, b].as_ptr()),
+        if *applied == 0 && *arity > 2 {
+            return rt_closure2(*func, *arity as i32, a, b);
+        }
     }
+    rt_apply(f, 2, [a, b].as_ptr())
+}
+
+#[inline(always)]
+unsafe fn ap3(f: u64, a: u64, b: u64, c: u64) -> u64 {
+    if let Value::Closure { func, arity, applied, args } = deref(f) {
+        if !*std::ptr::addr_of!(FLAG_ARG_CHECK) {
+            let (func, caps) = (*func, args.as_ptr());
+            match (*arity, *applied) {
+                (3, 0) => return (std::mem::transmute::<_, Fn3>(func))(a, b, c),
+                (4, 1) => return (std::mem::transmute::<_, Fn4>(func))(*caps, a, b, c),
+                _ => {}
+            }
+        }
+    }
+    rt_apply(f, 3, [a, b, c].as_ptr())
+}
+
+/// What generated code calls a function value with, for one, two and three
+/// arguments, where it does not call the function itself.
+#[no_mangle]
+pub unsafe extern "C" fn rt_apply1(f: u64, a: u64) -> u64 {
+    ap1(f, a)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_apply2(f: u64, a: u64, b: u64) -> u64 {
+    ap2(f, a, b)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_apply3(f: u64, a: u64, b: u64, c: u64) -> u64 {
+    ap3(f, a, b, c)
 }
 
 // NUMBERS
@@ -5838,10 +5942,6 @@ unsafe fn arr_add_leaf(node: u64, shift: u32, index: u32, leaf: u64) -> u64 {
         *copy.add(1 + n) = below;
         copy as u64
     }
-}
-unsafe fn ap3(f: u64, a: u64, b: u64, c: u64) -> u64 {
-    let args = [a, b, c];
-    rt_apply(f, 3, args.as_ptr())
 }
 
 // -- Dict --
@@ -11756,6 +11856,7 @@ unsafe fn runtime_init() {
     G_ARRAY_EMPTY.set(mk_array(0, 5, 0, 0));
     record_layout_check();
     ctor_layout_check();
+    closure_layout_check();
     G_RANDOM_INDEPENDENTSEED
         .set(mk_generator(closure(random_independent_seed_gen as *const (), 1, &[])));
     G_JSOND_STRING.set(mk_decoder(Decoder::Str));
