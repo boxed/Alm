@@ -369,6 +369,14 @@ const G_EMPTY_LIST_SOA: u32 = 33; // the shared empty SoA list (T_LIST_SOA{0,nul
 const G_MGR_STATE: u32 = 34; // effect-manager states, indexed by manager index (ref null T_ARR)
 const G_MGR_MAIL: u32 = 35; // per-manager self-message queues (ref null T_ARR of List)
 const G_MGR_RUN: u32 = 36; // per-manager mailbox-pump reentrancy flags (ref null T_ARR of i31)
+/// The first of `NULLARY_SHARED` globals, one per tag: the constructor value
+/// `T_CTOR { tag, null }` that has no arguments. A value of a constructor
+/// without arguments (`Nothing`, `LT`, a variant of an enumeration) is one of
+/// these, not a new allocation each time it is written.
+const G_NULLARY: u32 = 37;
+const NULLARY_SHARED: u32 = 16;
+/// `[LT, EQ, GT]` (a T_ARR), for `compare` to pick its answer from.
+const G_ORDERS: u32 = G_NULLARY + NULLARY_SHARED;
 
 /// How the merge sort orders elements. `Value`: `val_compare` on the element.
 /// `ByKey`: `val_compare` on `element[0]` (for Dict/Set pair lists). `Cmp`: the
@@ -1478,6 +1486,10 @@ fn unbox_f64(f: &mut Function) {
 
 /// Push a nullary custom-type value `T_CTOR { tag, null }` (no args array).
 fn push_nullary_ctor(f: &mut Function, tag: i32) {
+    if (0..NULLARY_SHARED as i32).contains(&tag) {
+        f.instruction(&Instruction::GlobalGet(G_NULLARY + tag as u32));
+        return;
+    }
     f.instruction(&Instruction::I32Const(tag));
     f.instruction(&Instruction::RefNull(HeapType::Concrete(T_ARR)));
     f.instruction(&Instruction::StructNew(T_CTOR));
@@ -1912,6 +1924,13 @@ enum Structural {
     Append,
     Head,
     Tail,
+    Member,
+    Any,
+    All,
+    Maximum,
+    Minimum,
+    Reverse,
+    Sort,
 }
 
 // Scalar-backed accessors, parametric over `Scalar` (I32/I64/F64) — `len` is
@@ -2329,6 +2348,8 @@ struct Codegen<'a> {
     str_append_idx: u32,
     str_from_int_idx: u32,
     apply1_idx: u32,
+    apply2_idx: u32,
+    apply3_idx: u32,
     /// Effect-manager runtime (only exercised when `mono.managers` is non-empty):
     /// `mgr_collect(bag, boxedIdx)` gathers a manager's leaves from a Cmd/Sub
     /// bag; `mgr_enqueue(cmdBag, subBag)` runs every manager's onEffects and
@@ -2643,6 +2664,8 @@ impl<'a> Codegen<'a> {
             str_append_idx: 0,
             str_from_int_idx: 0,
             apply1_idx: 0,
+            apply2_idx: 0,
+            apply3_idx: 0,
             mgr_collect_idx: 0,
             mgr_enqueue_idx: 0,
             scalar_widen_idx: [None; 3],
@@ -3182,8 +3205,20 @@ impl<'a> Codegen<'a> {
         self.list_flatten_i_idx = next();
         self.mgr_collect_idx = next();
         self.mgr_enqueue_idx = next();
+        self.apply2_idx = next();
+        self.apply3_idx = next();
         // Lifted lambdas / local functions occupy indices after the helpers.
         self.lifted_base = s;
+        // ALM_WASM_LAYOUT=1: which function has which index, for reading a
+        // profile (`wasm-function[243]`). The helpers are numbered in the
+        // order of `helper_fns` below, from `helpers`.
+        if std::env::var_os("ALM_WASM_LAYOUT").is_some() {
+            for (i, function) in self.mono.functions.iter().enumerate() {
+                eprintln!("wasm-layout fn {} {}", N_IMPORTS + i as u32, function.mangled);
+            }
+            eprintln!("wasm-layout helpers {}", N_IMPORTS + n);
+            eprintln!("wasm-layout lifted {}", self.lifted_base);
+        }
 
         // Pre-build the scalar-list bridges for every enabled rep so the `&self`
         // generic ops (val_eq, val_compare, val_hash, Debug renderers, json) can
@@ -3303,6 +3338,8 @@ impl<'a> Codegen<'a> {
         let str_append = self.emit_str_append();
         let str_from_int = self.emit_str_from_int();
         let apply1 = self.emit_apply1();
+        let apply2 = self.emit_apply_n(2);
+        let apply3 = self.emit_apply_n(3);
         let list_cons = self.emit_list_cons();
         let list_map = self.emit_list_map();
         let list_foldl = self.emit_list_foldl();
@@ -3933,6 +3970,8 @@ impl<'a> Codegen<'a> {
             (ft1, &list_flatten_i),
             (ee_eqref_ty, &mgr_collect),
             (ee_eqref_ty, &mgr_enqueue),
+            (ft3, &apply2),
+            (ft4, &apply3),
         ];
         let mut funcs = FunctionSection::new();
         for &t in &func_type_idx {
@@ -4207,6 +4246,27 @@ impl<'a> Codegen<'a> {
                 &ConstExpr::ref_null(HeapType::Concrete(T_ARR)),
             );
         }
+        // G_NULLARY..: the constructor value of each tag that has no arguments.
+        for tag in 0..NULLARY_SHARED {
+            globals.global(
+                GlobalType { val_type: ref_to(T_CTOR), mutable: false, shared: false },
+                &ConstExpr::extended(vec![
+                    Instruction::I32Const(tag as i32),
+                    Instruction::RefNull(HeapType::Concrete(T_ARR)),
+                    Instruction::StructNew(T_CTOR),
+                ]),
+            );
+        }
+        // G_ORDERS: [LT, EQ, GT], the same three values.
+        globals.global(
+            GlobalType { val_type: ref_to(T_ARR), mutable: false, shared: false },
+            &ConstExpr::extended(vec![
+                Instruction::GlobalGet(G_NULLARY),
+                Instruction::GlobalGet(G_NULLARY + 1),
+                Instruction::GlobalGet(G_NULLARY + 2),
+                Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 },
+            ]),
+        );
         // DOM host imports (function indices 0..N_IMPORTS).
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -4620,6 +4680,71 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::End); // if applied+1 == arity
         f.instruction(&Instruction::End); // function body
         f
+    }
+
+    /// apply2(clos, a, b) / apply3(clos, a, b, c) : apply the last `n` arguments
+    /// of a closure at once. `apply1` for each makes a closure (and a copy of
+    /// its arguments) out of every argument but the last, to be read once by
+    /// the next call and dropped: a fold, a comparison function or a callback
+    /// of two arguments paid that on every call. A closure that wants more or
+    /// fewer than `n` goes the old way, one argument at a time.
+    fn emit_apply_n(&self, n: u32) -> Function {
+        // params clos(0), args(1..=n). locals: c(n+1):ref T_CLOS; arity(n+2):i32
+        let (c, arity) = (n + 1, n + 2);
+        let mut f = Function::new([(1, ref_to(T_CLOS)), (1, ValType::I32)]);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_CLOS));
+        f.instruction(&Instruction::LocalTee(c));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CLOS, field_index: 1 });
+        f.instruction(&Instruction::LocalTee(arity));
+        f.instruction(&Instruction::LocalGet(c));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CLOS, field_index: 2 });
+        f.instruction(&Instruction::I32Const(n as i32));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        self.emit_dispatch_last(&mut f, arity, c, n, n);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(0));
+        for arg in 1..=n {
+            f.instruction(&Instruction::LocalGet(arg));
+            let call = if arg == n { Instruction::ReturnCall(self.apply1_idx) } else { Instruction::Call(self.apply1_idx) };
+            f.instruction(&call);
+        }
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// As `emit_dispatch_full`, for the last `n` arguments, which are the
+    /// locals `1..=n`: for the matching arity `a`, the `a - n` arguments the
+    /// closure holds, then those, then the function.
+    fn emit_dispatch_last(&self, f: &mut Function, arity_local: u32, clos_local: u32, n: u32, a: u32) {
+        if a > MAX_ARITY {
+            f.instruction(&Instruction::Unreachable);
+            return;
+        }
+        let ft = self.fn_types[&a];
+        f.instruction(&Instruction::LocalGet(arity_local));
+        f.instruction(&Instruction::I32Const(a as i32));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        for k in 0..a - n {
+            f.instruction(&Instruction::LocalGet(clos_local));
+            f.instruction(&Instruction::StructGet { struct_type_index: T_CLOS, field_index: 3 });
+            f.instruction(&Instruction::I32Const(k as i32));
+            f.instruction(&Instruction::ArrayGet(T_ARR));
+        }
+        for arg in 1..=n {
+            f.instruction(&Instruction::LocalGet(arg));
+        }
+        f.instruction(&Instruction::LocalGet(clos_local));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CLOS, field_index: 0 });
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(ft)));
+        f.instruction(&Instruction::ReturnCallRef(ft));
+        f.instruction(&Instruction::Else);
+        self.emit_dispatch_last(f, arity_local, clos_local, n, a + 1);
+        f.instruction(&Instruction::End);
     }
 
     /// Dispatch a closure whose final argument is being applied now: for the
@@ -5123,9 +5248,8 @@ impl<'a> Codegen<'a> {
         // a = f (xdata[start+i]) a
         f.instruction(&Instruction::LocalGet(0));
         list_elem_at(&mut f, 6, 4, 5);
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalSet(7));
         loop_tail(&mut f, 5);
         f.instruction(&Instruction::End);
@@ -5203,6 +5327,13 @@ impl<'a> Codegen<'a> {
             Structural::Append => (2, self.emit_list_append_r(r)),
             Structural::Head => (1, self.emit_list_head_s(scalar, false)),
             Structural::Tail => (1, self.emit_list_head_s(scalar, true)),
+            Structural::Member => (2, self.emit_list_member_s(scalar)),
+            Structural::Any => (2, self.emit_list_all_any_s(scalar, false)),
+            Structural::All => (2, self.emit_list_all_any_s(scalar, true)),
+            Structural::Maximum => (1, self.emit_list_min_max_s(scalar, true)),
+            Structural::Minimum => (1, self.emit_list_min_max_s(scalar, false)),
+            Structural::Reverse => (1, self.emit_list_reverse_s(scalar)),
+            Structural::Sort => (1, self.emit_list_sort_s(scalar)),
         };
         self.fn_type(arity);
         let index = self.lifted_base + self.lifted.len() as u32;
@@ -5237,6 +5368,465 @@ impl<'a> Codegen<'a> {
         f
     }
 
+    /// Local `data` = the backing of the unboxed list in local `xs`, and local
+    /// `start` = where its first element is. Traps on the empty list.
+    fn walk_setup_s(s: Scalar, f: &mut Function, xs: u32, data: u32, start: u32) {
+        list_data_s(s, f, xs);
+        f.instruction(&Instruction::LocalSet(data));
+        list_start_s(s, f, xs);
+        f.instruction(&Instruction::LocalSet(start));
+    }
+
+    /// Push element `i` (a local) of the walk set up by `walk_setup_s`, raw.
+    fn walk_elem_s(s: Scalar, f: &mut Function, data: u32, start: u32, i: u32) {
+        f.instruction(&Instruction::LocalGet(data));
+        f.instruction(&Instruction::LocalGet(start));
+        f.instruction(&Instruction::LocalGet(i));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::ArrayGet(s.arr()));
+    }
+
+    /// `List.member x xs` on an unboxed list: `x` is unboxed once and compared
+    /// with each element as a number. The boxed kernel was handed a boxed copy
+    /// of the whole list, made for the call, and compared with `val_eq`.
+    fn emit_list_member_s(&self, s: Scalar) -> Function {
+        // params x(0), xs(1). locals: len(2), start(3), i(4):i32; data(5):ref
+        //   null arr; xv(6):raw
+        let mut f = Function::new([(3, ValType::I32), (1, ref_null_to(s.arr())), (1, s.val())]);
+        f.instruction(&Instruction::LocalGet(0));
+        self.unbox_scalar(s, &mut f);
+        f.instruction(&Instruction::LocalSet(6));
+        list_len_s(s, &mut f, 1);
+        f.instruction(&Instruction::LocalTee(2));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        Self::walk_setup_s(s, &mut f, 1, 5, 3);
+        loop_head(&mut f, 4, 2);
+        Self::walk_elem_s(s, &mut f, 5, 3, 4);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&match s {
+            Scalar::I32 => Instruction::I32Eq,
+            Scalar::I64 => Instruction::I64Eq,
+            Scalar::F64 => Instruction::F64Eq,
+        });
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// `List.all` / `List.any` on an unboxed list: each element is boxed for
+    /// the call to `pred`, and nothing else is.
+    fn emit_list_all_any_s(&self, s: Scalar, all: bool) -> Function {
+        // params pred(0), xs(1). locals: len(2), start(3), i(4):i32; data(5):ref null arr
+        let mut f = Function::new([(3, ValType::I32), (1, ref_null_to(s.arr()))]);
+        list_len_s(s, &mut f, 1);
+        f.instruction(&Instruction::LocalTee(2));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        Self::walk_setup_s(s, &mut f, 1, 5, 3);
+        loop_head(&mut f, 4, 2);
+        f.instruction(&Instruction::LocalGet(0));
+        Self::walk_elem_s(s, &mut f, 5, 3, 4);
+        self.box_scalar(s, &mut f);
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::I31GetS);
+        if all {
+            f.instruction(&Instruction::I32Eqz);
+        }
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(if all { 0 } else { 1 }));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::I32Const(if all { 1 } else { 0 }));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// Push `a > b` (`greater`) or `a < b` for two raw scalars on the stack:
+    /// the two questions `val_compare` asks of a pair of numbers.
+    fn scalar_order(s: Scalar, greater: bool, f: &mut Function) {
+        f.instruction(&match (s, greater) {
+            (Scalar::I32, true) => Instruction::I32GtS,
+            (Scalar::I32, false) => Instruction::I32LtS,
+            (Scalar::I64, true) => Instruction::I64GtS,
+            (Scalar::I64, false) => Instruction::I64LtS,
+            (Scalar::F64, true) => Instruction::F64Gt,
+            (Scalar::F64, false) => Instruction::F64Lt,
+        });
+    }
+
+    /// `List.maximum` / `List.minimum` on an unboxed list: the same walk as
+    /// the boxed kernel's, comparing numbers as numbers.
+    fn emit_list_min_max_s(&self, s: Scalar, max: bool) -> Function {
+        // param xs(0). locals: len(1), start(2), i(3):i32; data(4):ref null arr; best(5):raw
+        let mut f = Function::new([(3, ValType::I32), (1, ref_null_to(s.arr())), (1, s.val())]);
+        list_len_s(s, &mut f, 0);
+        f.instruction(&Instruction::LocalTee(1));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        push_nullary_ctor(&mut f, 1);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        Self::walk_setup_s(s, &mut f, 0, 4, 2);
+        Self::walk_elem_s(s, &mut f, 4, 2, 3);
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(3));
+        loop_head(&mut f, 3, 1);
+        Self::walk_elem_s(s, &mut f, 4, 2, 3);
+        f.instruction(&Instruction::LocalGet(5));
+        Self::scalar_order(s, max, &mut f);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        Self::walk_elem_s(s, &mut f, 4, 2, 3);
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::End);
+        loop_tail(&mut f, 3);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(5));
+        self.box_scalar(s, &mut f);
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
+        f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// Push a one-chunk unboxed list of the `len` (a local) elements that fill
+    /// the array in local `data`.
+    fn wrap_exact_s(s: Scalar, f: &mut Function, len: u32, data: u32) {
+        f.instruction(&Instruction::LocalGet(len));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(data));
+        f.instruction(&Instruction::RefAsNonNull);
+        f.instruction(&Instruction::StructNew(s.back()));
+        f.instruction(&Instruction::GlobalGet(s.empty()));
+        f.instruction(&Instruction::StructNew(s.list()));
+    }
+
+    /// `List.reverse` on an unboxed list, as an unboxed list.
+    fn emit_list_reverse_s(&self, s: Scalar) -> Function {
+        // param xs(0). locals: len(1), start(2), i(3):i32; data(4), out(5):ref null arr
+        let mut f = Function::new([(3, ValType::I32), (2, ref_null_to(s.arr()))]);
+        list_len_s(s, &mut f, 0);
+        f.instruction(&Instruction::LocalTee(1));
+        f.instruction(&Instruction::I32Const(2));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        Self::walk_setup_s(s, &mut f, 0, 4, 2);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::ArrayNewDefault(s.arr()));
+        f.instruction(&Instruction::LocalSet(5));
+        loop_head(&mut f, 3, 1);
+        // out[len - 1 - i] = data[start + i]
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Sub);
+        Self::walk_elem_s(s, &mut f, 4, 2, 3);
+        f.instruction(&Instruction::ArraySet(s.arr()));
+        loop_tail(&mut f, 3);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        Self::wrap_exact_s(s, &mut f, 1, 5);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// Sort the `n` raw scalars in the array in local `a`, leaving the sorted
+    /// array in `a`: a merge sort, bottom up, between that array and one more.
+    /// The eleven locals it works in start at `base`: n, width, lo, mid, hi,
+    /// l, r, k (i32) and a, b, t (nullable refs to the array type).
+    fn merge_sort_scalars(s: Scalar, f: &mut Function, base: u32) {
+        let (n, width, lo, mid, hi, l, r, k) =
+            (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7);
+        let (a, b, t) = (base + 8, base + 9, base + 10);
+        let at = |f: &mut Function, index: u32| {
+            f.instruction(&Instruction::LocalGet(a));
+            f.instruction(&Instruction::LocalGet(index));
+            f.instruction(&Instruction::ArrayGet(s.arr()));
+        };
+        // Sorted already, or sorted the other way round: one walk tells each,
+        // and the first pair that says otherwise ends it.
+        f.instruction(&Instruction::Block(BlockType::Empty)); // $sorted
+        // l = the first position whose element is greater than the next one
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(l));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalTee(r));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(2)); // none: sorted
+        at(f, l);
+        at(f, r);
+        Self::scalar_order(s, true, f);
+        f.instruction(&Instruction::BrIf(1));
+        bump(f, l, 1);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // Every element no less than the next: reversed, that is sorted (equal
+        // numbers cannot be told apart).
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalTee(r));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // reverse in place: swap a[l] and a[r] from both ends
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(l));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(r));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::LocalGet(r));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        // (a, l, a[r]) and (a, r, a[l]) are both read before either is written
+        f.instruction(&Instruction::LocalGet(a));
+        f.instruction(&Instruction::LocalGet(l));
+        at(f, r);
+        f.instruction(&Instruction::LocalGet(a));
+        f.instruction(&Instruction::LocalGet(r));
+        at(f, l);
+        f.instruction(&Instruction::ArraySet(s.arr()));
+        f.instruction(&Instruction::ArraySet(s.arr()));
+        bump(f, l, 1);
+        bump(f, r, -1);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Br(4)); // $sorted
+        f.instruction(&Instruction::End);
+        at(f, l);
+        at(f, r);
+        Self::scalar_order(s, false, f);
+        f.instruction(&Instruction::BrIf(1));
+        bump(f, l, 1);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::ArrayNewDefault(s.arr()));
+        f.instruction(&Instruction::LocalSet(b));
+        // for width = 1; width < n; width *= 2
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(width));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(width));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        //   for lo = 0; lo < n; lo += 2 * width
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(lo));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(lo));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        //     mid = min(lo + width, n); hi = min(lo + 2 * width, n)
+        for (target, widths) in [(mid, 1), (hi, 2)] {
+            f.instruction(&Instruction::LocalGet(lo));
+            f.instruction(&Instruction::LocalGet(width));
+            f.instruction(&Instruction::I32Const(widths));
+            f.instruction(&Instruction::I32Mul);
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalTee(target));
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::I32GtS);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(n));
+            f.instruction(&Instruction::LocalSet(target));
+            f.instruction(&Instruction::End);
+        }
+        //     l = lo; r = mid; for k = lo; k < hi; k++
+        f.instruction(&Instruction::LocalGet(lo));
+        f.instruction(&Instruction::LocalSet(l));
+        f.instruction(&Instruction::LocalGet(mid));
+        f.instruction(&Instruction::LocalSet(r));
+        f.instruction(&Instruction::LocalGet(lo));
+        f.instruction(&Instruction::LocalSet(k));
+        loop_head(f, k, hi);
+        //       take the right one only if there is one and it is less than
+        //       the left one (or the left run is used up)
+        f.instruction(&Instruction::LocalGet(r));
+        f.instruction(&Instruction::LocalGet(hi));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::LocalGet(mid));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(a));
+        f.instruction(&Instruction::LocalGet(r));
+        f.instruction(&Instruction::ArrayGet(s.arr()));
+        f.instruction(&Instruction::LocalGet(a));
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::ArrayGet(s.arr()));
+        Self::scalar_order(s, false, f);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(b));
+        f.instruction(&Instruction::LocalGet(k));
+        f.instruction(&Instruction::LocalGet(a));
+        f.instruction(&Instruction::LocalGet(r));
+        f.instruction(&Instruction::ArrayGet(s.arr()));
+        f.instruction(&Instruction::ArraySet(s.arr()));
+        bump(f, r, 1);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(b));
+        f.instruction(&Instruction::LocalGet(k));
+        f.instruction(&Instruction::LocalGet(a));
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::ArrayGet(s.arr()));
+        f.instruction(&Instruction::ArraySet(s.arr()));
+        bump(f, l, 1);
+        f.instruction(&Instruction::End);
+        loop_tail(f, k);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(hi));
+        f.instruction(&Instruction::LocalSet(lo));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        //   swap a and b; width *= 2
+        f.instruction(&Instruction::LocalGet(a));
+        f.instruction(&Instruction::LocalSet(t));
+        f.instruction(&Instruction::LocalGet(b));
+        f.instruction(&Instruction::LocalSet(a));
+        f.instruction(&Instruction::LocalGet(t));
+        f.instruction(&Instruction::LocalSet(b));
+        f.instruction(&Instruction::LocalGet(width));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::LocalSet(width));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End); // $sorted
+    }
+
+    /// sort_packed(packed, _, _) : the `i64` array `packed`, sorted. `sortBy`
+    /// with small-integer keys packs each key with its element's position and
+    /// sorts those. (This is the slot an insertion sort's helper once had.)
+    fn emit_list_sortby_insert(&self) -> Function {
+        // params packed(0), unused(1), unused(2). locals from 3: see
+        // `merge_sort_scalars`.
+        let s = Scalar::I64;
+        let mut f = Function::new([(8, ValType::I32), (3, ref_null_to(s.arr()))]);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(s.arr()));
+        f.instruction(&Instruction::LocalTee(3 + 8));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalSet(3));
+        Self::merge_sort_scalars(s, &mut f, 3);
+        f.instruction(&Instruction::LocalGet(3 + 8));
+        f.instruction(&Instruction::RefAsNonNull);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// `List.sort` on an unboxed list: a merge sort of the numbers themselves,
+    /// bottom up, between two arrays. The boxed kernel sorted a boxed copy of
+    /// the list with `val_compare`, which finds out what it was given on every
+    /// call, and the result was unboxed again.
+    ///
+    /// Equal numbers cannot be told apart, so the only lists this could sort
+    /// differently from that kernel are ones holding a NaN, which compares as
+    /// equal to everything: those are still sorted by it.
+    fn emit_list_sort_s(&self, s: Scalar) -> Function {
+        // param xs(0). locals: n(1), ..., k(8):i32; a(9), b(10), t(11):ref
+        //   null arr — the eleven `merge_sort_scalars` works in
+        let (n, k, a) = (1, 8, 9);
+        let mut f = Function::new([(8, ValType::I32), (3, ref_null_to(s.arr()))]);
+        list_len_s(s, &mut f, 0);
+        f.instruction(&Instruction::LocalTee(n));
+        f.instruction(&Instruction::I32Const(2));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // a = a copy of the elements
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::ArrayNewDefault(s.arr()));
+        f.instruction(&Instruction::LocalTee(a));
+        f.instruction(&Instruction::I32Const(0));
+        list_data_s(s, &mut f, 0);
+        list_start_s(s, &mut f, 0);
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: s.arr(), array_type_index_src: s.arr() });
+        if s == Scalar::F64 {
+            // A NaN anywhere: the boxed kernel's answer is the one to give.
+            loop_head(&mut f, k, n);
+            f.instruction(&Instruction::LocalGet(a));
+            f.instruction(&Instruction::LocalGet(k));
+            f.instruction(&Instruction::ArrayGet(s.arr()));
+            f.instruction(&Instruction::LocalGet(a));
+            f.instruction(&Instruction::LocalGet(k));
+            f.instruction(&Instruction::ArrayGet(s.arr()));
+            f.instruction(&Instruction::F64Ne);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::Call(self.scalar_widen_idx[s.ix()].expect("widen is built for every enabled rep")));
+            f.instruction(&Instruction::Call(self.list_sort_idx));
+            f.instruction(&Instruction::Call(self.scalar_narrow_idx[s.ix()].expect("narrow is built for every enabled rep")));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+            loop_tail(&mut f, k);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+        }
+        Self::merge_sort_scalars(s, &mut f, 1);
+        Self::wrap_exact_s(s, &mut f, n, a);
+        f.instruction(&Instruction::End);
+        f
+    }
+
     /// A saturated call to a structural kernel on a list in an unboxed
     /// representation: call the kernel for that representation. `false` when
     /// this is not such a call, and the boxed kernel (with its conversions)
@@ -5256,6 +5846,13 @@ impl<'a> Codegen<'a> {
             "head" => (Structural::Head, 0),
             "tail" => (Structural::Tail, 0),
             "isEmpty" => (Structural::Length, 0),
+            "member" => (Structural::Member, 1),
+            "any" => (Structural::Any, 1),
+            "all" => (Structural::All, 1),
+            "maximum" => (Structural::Maximum, 0),
+            "minimum" => (Structural::Minimum, 0),
+            "reverse" => (Structural::Reverse, 0),
+            "sort" => (Structural::Sort, 0),
             _ => return Ok(false),
         };
         let Some(scalar) = args.get(list).and_then(|arg| list_scalar(&arg.tipe)) else {
@@ -7374,9 +7971,8 @@ impl<'a> Codegen<'a> {
         // a = f (xdata[start+i]) a
         f.instruction(&Instruction::LocalGet(0));
         list_elem_at(&mut f, 6, 4, 5);
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalSet(7));
         f.instruction(&Instruction::LocalGet(5));
         f.instruction(&Instruction::I32Const(1));
@@ -11811,7 +12407,15 @@ impl<'a> Codegen<'a> {
     fn emit_list_sortby(&self) -> Function {
         // params f(0), xs(1). locals: n(2), start(3), i(4):i32;
         //   arr(5), buf(6), data(7):ref T_ARR; elem(8):eqref
-        let mut f = Function::new([(3, ValType::I32), (3, ref_to(T_ARR)), (1, eqref())]);
+        //   small(9):i32; packed(10):ref null T_ARRI
+        let i31 = HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 };
+        let mut f = Function::new([
+            (3, ValType::I32),
+            (3, ref_to(T_ARR)),
+            (1, eqref()),
+            (1, ValType::I32),
+            (1, ref_null_to(T_ARRI)),
+        ]);
         self.flatten_local(&mut f, 1, false);
         list_len(&mut f, 1);
         f.instruction(&Instruction::LocalSet(2));
@@ -11824,18 +12428,97 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::If(BlockType::Empty));
         list_walk_setup(&mut f, 1, 7, 3);
-        // arr[i] = [f elem, elem]
+        // buf[i] = f elem, each key worked out once; small = every key is an
+        // i31 (an Int that fits one, or a Char)
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(9));
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::LocalSet(4));
         loop_head(&mut f, 4, 2);
+        f.instruction(&Instruction::LocalGet(0));
         list_elem_at(&mut f, 7, 3, 4);
+        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::RefTestNonNull(i31));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(9));
+        f.instruction(&Instruction::End);
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(9));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // Keys that all fit 31 bits: key and position go into one i64, key on
+        // top, and sorting those as numbers sorts by key with ties in the
+        // order they came — the stable sort — comparing nothing but numbers.
+        // `msort_key` below asks `val_compare` about every pair, which has to
+        // find out what it was handed each time, and allocates a pair per
+        // element to keep each key by its element.
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARRI));
+        f.instruction(&Instruction::LocalSet(10));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(4));
+        loop_head(&mut f, 4, 2);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::RefCastNonNull(i31));
+        f.instruction(&Instruction::I31GetS);
+        f.instruction(&Instruction::I64ExtendI32S);
+        f.instruction(&Instruction::I64Const(32));
+        f.instruction(&Instruction::I64Shl);
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I64ExtendI32U);
+        f.instruction(&Instruction::I64Or);
+        f.instruction(&Instruction::ArraySet(T_ARRI));
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::RefNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::Eq }));
+        f.instruction(&Instruction::RefNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::Eq }));
+        f.instruction(&Instruction::Call(self.list_sortby_insert_idx));
+        f.instruction(&cast_to(T_ARRI));
+        f.instruction(&Instruction::LocalSet(10));
+        // buf[i] = data[start + position of packed[i]]
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(4));
+        loop_head(&mut f, 4, 2);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::ArrayGet(T_ARRI));
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        loop_tail(&mut f, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Else);
+        // arr[i] = [key, elem]
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(4));
+        loop_head(&mut f, 4, 2);
         f.instruction(&Instruction::LocalGet(5));
         f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        list_elem_at(&mut f, 7, 3, 4);
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::ArraySet(T_ARR));
         loop_tail(&mut f, 4);
@@ -11864,17 +12547,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
-        wrap_single_chunk(&mut f, 2, 6);
         f.instruction(&Instruction::End);
-        f
-    }
-
-    /// The slot the insertion sort's helper had. `list_sortBy` is a merge sort
-    /// now and nothing calls this; the index stays so that no other function
-    /// is renumbered.
-    fn emit_list_sortby_insert(&self) -> Function {
-        let mut f = Function::new([]);
-        f.instruction(&Instruction::Unreachable);
+        wrap_single_chunk(&mut f, 2, 6);
         f.instruction(&Instruction::End);
         f
     }
@@ -12423,9 +13097,8 @@ impl<'a> Codegen<'a> {
         self.load_arr(6, 0, &mut f);
         f.instruction(&Instruction::Call(self.apply1_idx));
         self.load_arr(6, 1, &mut f);
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalSet(5));
         if rev {
             f.instruction(&Instruction::LocalGet(4));
@@ -12544,9 +13217,8 @@ impl<'a> Codegen<'a> {
             f.instruction(&cast_to(T_ARR));
             f.instruction(&Instruction::I32Const(1));
             f.instruction(&Instruction::ArrayGet(T_ARR));
-            f.instruction(&Instruction::Call(self.apply1_idx));
             f.instruction(&Instruction::LocalGet(5));
-            f.instruction(&Instruction::Call(self.apply1_idx));
+            f.instruction(&Instruction::Call(self.apply2_idx));
             f.instruction(&Instruction::LocalSet(5));
         };
         self.flatten_local(&mut f, 3, false);
@@ -12627,9 +13299,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&cast_to(T_ARR));
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::ArrayGet(T_ARR));
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalSet(5));
         bump(&mut f, 6, 1);
         f.instruction(&Instruction::Else);
@@ -12641,9 +13312,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&cast_to(T_ARR));
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::ArrayGet(T_ARR));
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalSet(5));
         f.instruction(&Instruction::End);
         loop_tail(&mut f, 7);
@@ -14144,9 +14814,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&cast_to(T_TNODE));
         f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 1 });
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalSet(1));
         // fold(f, acc, second-subtree)
         f.instruction(&Instruction::LocalGet(0));
@@ -16020,9 +16689,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Const(0)); // Ok
         ctor_arg0(&mut f, 0);
         f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         ctor_arg0(&mut f, 8);
         f.instruction(&Instruction::Call(self.apply1_idx));
         wrap1(&mut f);
@@ -16053,9 +16721,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Const(0)); // Ok
         ctor_arg0(&mut f, 0);
         f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalGet(10));
         f.instruction(&Instruction::Call(self.apply1_idx));
         ctor_arg0(&mut f, 8);
@@ -16072,13 +16739,11 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Const(0)); // Ok
         ctor_arg0(&mut f, 0);
         f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         f.instruction(&Instruction::LocalGet(10));
-        f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::LocalGet(11));
-        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.apply2_idx));
         ctor_arg0(&mut f, 8);
         f.instruction(&Instruction::Call(self.apply1_idx));
         wrap1(&mut f);
@@ -20731,6 +21396,27 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::ArrayGet(T_ARR));
             }
         };
+        // Push whether arr[li] should not come after arr[ri] (ties say so too,
+        // which is what keeps the sort stable).
+        let in_order = |f: &mut Function| {
+            if mode == SortMode::Cmp {
+                // cmp li ri == LT|EQ  (Order tag < GT=2)
+                f.instruction(&Instruction::GlobalGet(G_SORT_CMP));
+                operand(f, 5);
+                operand(f, 6);
+                f.instruction(&Instruction::Call(self.apply2_idx));
+                f.instruction(&cast_to(T_CTOR));
+                f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
+                f.instruction(&Instruction::I32Const(2));
+                f.instruction(&Instruction::I32LtS);
+            } else {
+                operand(f, 5);
+                operand(f, 6);
+                f.instruction(&Instruction::Call(self.val_compare_idx));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::I32LeS);
+            }
+        };
         // if hi - lo <= 1: return
         f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::LocalGet(2));
@@ -20739,6 +21425,93 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32LeS);
         f.instruction(&Instruction::If(BlockType::Empty));
         f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // The whole array, as a sort is first asked for: is it sorted already,
+        // or sorted the other way round? Each is one walk to find out, with
+        // nothing copied and nothing more to do — the first pair out of order
+        // ends the walk, which on input in no order is at once.
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // li = the first position whose element comes after the next one
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalTee(6));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::Return); // none: sorted
+        f.instruction(&Instruction::End);
+        in_order(&mut f);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(1));
+        bump(&mut f, 5, 1);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // The first pair is out of order: is every pair? Then each element
+        // comes strictly after the next, no two are equal, and the array
+        // reversed is the stable sort.
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalTee(6));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // reverse: swap arr[li] and arr[ri] from both ends, through buf[li]
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        for (dst, dst_at, src, src_at) in [(1, 5, 0, 5), (0, 5, 0, 6), (0, 6, 1, 5)] {
+            f.instruction(&Instruction::LocalGet(dst));
+            f.instruction(&cast_to(T_ARR));
+            f.instruction(&Instruction::LocalGet(dst_at));
+            f.instruction(&Instruction::LocalGet(src));
+            f.instruction(&cast_to(T_ARR));
+            f.instruction(&Instruction::LocalGet(src_at));
+            f.instruction(&Instruction::ArrayGet(T_ARR));
+            f.instruction(&Instruction::ArraySet(T_ARR));
+        }
+        bump(&mut f, 5, 1);
+        bump(&mut f, 6, -1);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        in_order(&mut f);
+        f.instruction(&Instruction::BrIf(1));
+        bump(&mut f, 5, 1);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         // mid = (lo + hi) / 2
         f.instruction(&Instruction::LocalGet(2));
@@ -20758,6 +21531,73 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(4));
         f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::Call(self_idx));
+        // Two sorted halves of some size are often already in order, or the
+        // whole of one belongs before the whole of the other: a list that was
+        // sorted to begin with, or sorted the other way round. One comparison
+        // tells each, and the merge — a comparison per element, each a call —
+        // is skipped. Sorted input then costs a few comparisons per element
+        // instead of log n; small halves are just merged, so input in no
+        // order pays a comparison in a hundred for the asking.
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::I32Const(16));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // arr[mid-1] and arr[mid] in order: so is everything.
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalSet(6));
+        in_order(&mut f);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // arr[hi-1] strictly before arr[lo]: the right half, then the left.
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(6));
+        in_order(&mut f);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // buf[lo..] = arr[mid..hi]; buf[lo + (hi - mid)..] = arr[lo..mid]
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+        // arr[lo..hi] = buf[lo..hi]
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
         // merge into buf: li=lo, ri=mid, di=lo
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::LocalSet(5));
@@ -20785,24 +21625,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32GeS);
         f.instruction(&Instruction::BrIf(1));
         // take_left iff arr[li] should not come after arr[ri] (stable on ties).
-        if mode == SortMode::Cmp {
-            // cmp li ri == LT|EQ  (Order tag < GT=2)
-            f.instruction(&Instruction::GlobalGet(G_SORT_CMP));
-            operand(&mut f, 5);
-            f.instruction(&Instruction::Call(self.apply1_idx));
-            operand(&mut f, 6);
-            f.instruction(&Instruction::Call(self.apply1_idx));
-            f.instruction(&cast_to(T_CTOR));
-            f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
-            f.instruction(&Instruction::I32Const(2));
-            f.instruction(&Instruction::I32LtS);
-        } else {
-            operand(&mut f, 5);
-            operand(&mut f, 6);
-            f.instruction(&Instruction::Call(self.val_compare_idx));
-            f.instruction(&Instruction::I32Const(0));
-            f.instruction(&Instruction::I32LeS);
-        }
+        in_order(&mut f);
         f.instruction(&Instruction::If(BlockType::Empty));
         take(&mut f, 5);
         f.instruction(&Instruction::Else);
@@ -23621,11 +24444,29 @@ impl<'a> Codegen<'a> {
         // The callee is an expression that evaluates to a closure (e.g. a
         // let-bound or parameter function): apply each argument via apply1.
         self.emit_expr(func, ctx, f)?;
+        if let Some(all_at_once) = self.apply_all(args.len()) {
+            for a in args {
+                self.emit_expr(a, ctx, f)?;
+            }
+            f.instruction(&Instruction::Call(all_at_once));
+            return Ok(());
+        }
         for a in args {
             self.emit_expr(a, ctx, f)?;
             f.instruction(&Instruction::Call(self.apply1_idx));
         }
         Ok(())
+    }
+
+    /// The helper that applies a closure to `count` arguments in one call, if
+    /// there is one for that many.
+    fn apply_all(&self, count: usize) -> Option<u32> {
+        match count {
+            1 => Some(self.apply1_idx),
+            2 => Some(self.apply2_idx),
+            3 => Some(self.apply3_idx),
+            _ => None,
+        }
     }
 
     /// Emit an expression in tail position: control-flow forms (`if`/`case`/
@@ -23812,6 +24653,13 @@ impl<'a> Codegen<'a> {
         ctx: &mut FnCtx,
         f: &mut Function,
     ) -> Result<(), String> {
+        if let Some(all_at_once) = self.apply_all(args.len()) {
+            for a in args {
+                self.emit_expr(a, ctx, f)?;
+            }
+            f.instruction(&Instruction::ReturnCall(all_at_once));
+            return Ok(());
+        }
         for (i, a) in args.iter().enumerate() {
             self.emit_expr(a, ctx, f)?;
             if i + 1 == args.len() {
@@ -27765,14 +28613,15 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::TypedSelect(eqref()));
             }
             ("Basics", "compare") => {
-                // val_compare -> -1/0/1; Order ctor tag = that + 1 (LT/EQ/GT).
+                // val_compare -> -1/0/1; Order ctor tag = that + 1 (LT/EQ/GT),
+                // and the three are in G_ORDERS: nothing is allocated.
+                f.instruction(&Instruction::GlobalGet(G_ORDERS));
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.val_compare_idx));
                 f.instruction(&Instruction::I32Const(1));
                 f.instruction(&Instruction::I32Add);
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_ARR)));
-                f.instruction(&Instruction::StructNew(T_CTOR));
+                f.instruction(&Instruction::ArrayGet(T_ARR));
             }
             ("List", "sort") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -29187,6 +30036,10 @@ impl<'a> Codegen<'a> {
         ctx: &mut FnCtx,
         f: &mut Function,
     ) -> Result<(), String> {
+        if args.is_empty() {
+            push_nullary_ctor(f, tag as i32);
+            return Ok(());
+        }
         f.instruction(&Instruction::I32Const(tag as i32));
         if args.is_empty() {
             f.instruction(&Instruction::RefNull(HeapType::Concrete(T_ARR)));

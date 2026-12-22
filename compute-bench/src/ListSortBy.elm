@@ -32,7 +32,7 @@ bench n =
             items n 42 []
     in
     checksum (List.sortBy .key unsorted)
-        + checksum (List.sortWith (\a b -> compare b.weight a.weight) unsorted)
+        + checksum (List.sortWith (\a b -> compare b.key a.key) unsorted)
 
 
 main : Int
