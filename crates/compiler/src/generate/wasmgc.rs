@@ -1930,6 +1930,44 @@ impl ListLayout {
     }
 }
 
+/// What a walk of a Dict or Set hands out for each node.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Items {
+    Pairs,
+    Keys,
+    Values,
+}
+
+/// A kernel that works on a Dict or Set as the tree it is, emitted the first
+/// time a program asks for it (see `Codegen::tree_kernel`). Every one takes
+/// and returns `eqref`: a count is an `i31`, which is also what a small `Int`
+/// is, and a yes or no is the `i31` a `Bool` is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TreeKernel {
+    /// `(t)`: how many nodes.
+    Size,
+    /// `(k, t)`: whether `k` is a key, without building a `Maybe`.
+    Has,
+    /// `(k, alter, t)`: `Dict.update`.
+    Update,
+    /// `(f, t)`: the same tree with `f key value` for each value.
+    Map,
+    /// `(keep, t)`: the nodes `keep` accepts; `keep key value`, or `keep key`
+    /// for a Set.
+    Filter { set: bool },
+    /// `(a, b)`: the nodes of `a` whose key is in `b`.
+    Keep,
+    /// `(a, b)`: `a` without the keys of `b`.
+    Drop,
+    /// `(f, acc, t)`: a fold calling `f key acc`, as a Set's fold does.
+    FoldSet { rev: bool },
+    /// `(t, array, at)`: write the items in key order from index `at`, and
+    /// answer the index after the last.
+    Fill(Items),
+    /// `(t)`: the items in key order, as a list of one chunk.
+    ToList(Items),
+}
+
 /// Which structural kernel (see `ListLayout`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Structural {
@@ -2004,6 +2042,162 @@ fn push_str_const(f: &mut Function, s: &str) {
         f.instruction(&Instruction::I32Const(b as i32));
     }
     f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_STR, array_size: s.len() as u32 });
+}
+
+/// Push field `field` of the Dict/Set node in local `l` (key 0, value 1,
+/// priority 2, left 3, right 4). Traps on the empty tree.
+fn tnode_field(f: &mut Function, l: u32, field: u32) {
+    f.instruction(&Instruction::LocalGet(l));
+    f.instruction(&cast_to(T_TNODE));
+    f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: field });
+}
+
+/// The `i32` in the `i31` on the stack.
+fn i31_get(f: &mut Function) {
+    f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+    f.instruction(&Instruction::I31GetS);
+}
+
+/// Push slot `slot` of the Array in local `a` (`[len, shift, root, tail]`).
+fn array_slot(f: &mut Function, a: u32, slot: i32) {
+    f.instruction(&Instruction::LocalGet(a));
+    f.instruction(&cast_to(T_ARR));
+    f.instruction(&Instruction::I32Const(slot));
+    f.instruction(&Instruction::ArrayGet(T_ARR));
+}
+
+/// Push the empty Array: no elements, a trie of one level with no leaves.
+fn push_empty_array(f: &mut Function) {
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::RefI31);
+    f.instruction(&Instruction::I32Const(5));
+    f.instruction(&Instruction::RefI31);
+    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 0 });
+    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 0 });
+    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
+}
+
+/// Push the index of the first element of the tail of an Array whose length
+/// is in local `len`: the elements before it are in the trie, 32 to a leaf.
+fn push_tail_offset(f: &mut Function, len: u32) {
+    f.instruction(&Instruction::LocalGet(len));
+    f.instruction(&Instruction::I32Const(32));
+    f.instruction(&Instruction::I32LtS);
+    f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::Else);
+    f.instruction(&Instruction::LocalGet(len));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Sub);
+    f.instruction(&Instruction::I32Const(5));
+    f.instruction(&Instruction::I32ShrU);
+    f.instruction(&Instruction::I32Const(5));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::End);
+}
+
+/// Set local `node` to the leaf of the Array in local `a` that holds index
+/// `i` (a local; the index is in the trie, not the tail). `level` is an i32
+/// local that is used up.
+fn array_leaf_of(f: &mut Function, a: u32, i: u32, level: u32, node: u32) {
+    array_slot(f, a, 2);
+    f.instruction(&cast_to(T_ARR));
+    f.instruction(&Instruction::LocalSet(node));
+    array_slot(f, a, 1);
+    i31_get(f);
+    f.instruction(&Instruction::LocalSet(level));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(level));
+    f.instruction(&Instruction::I32Eqz);
+    f.instruction(&Instruction::BrIf(1));
+    f.instruction(&Instruction::LocalGet(node));
+    f.instruction(&Instruction::LocalGet(i));
+    f.instruction(&Instruction::LocalGet(level));
+    f.instruction(&Instruction::I32ShrU);
+    f.instruction(&Instruction::I32Const(31));
+    f.instruction(&Instruction::I32And);
+    f.instruction(&Instruction::ArrayGet(T_ARR));
+    f.instruction(&cast_to(T_ARR));
+    f.instruction(&Instruction::LocalSet(node));
+    bump(f, level, -5);
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+}
+
+/// Set local `to` to a copy of the T_ARR in local `from`, with `extra` empty
+/// slots after its elements.
+fn array_copy_of(f: &mut Function, from: u32, to: u32, extra: i32) {
+    f.instruction(&Instruction::LocalGet(from));
+    f.instruction(&Instruction::ArrayLen);
+    if extra != 0 {
+        f.instruction(&Instruction::I32Const(extra));
+        f.instruction(&Instruction::I32Add);
+    }
+    f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+    f.instruction(&Instruction::LocalSet(to));
+    f.instruction(&Instruction::LocalGet(to));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalGet(from));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalGet(from));
+    f.instruction(&Instruction::ArrayLen);
+    f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+}
+
+/// Set local `to` to a new T_ARR of the `count` (a local) slots of the T_ARR
+/// in local `from` that start at the index `at` pushes.
+fn array_piece(f: &mut Function, from: u32, at: impl Fn(&mut Function), count: u32, to: u32) {
+    f.instruction(&Instruction::LocalGet(count));
+    f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+    f.instruction(&Instruction::LocalSet(to));
+    f.instruction(&Instruction::LocalGet(to));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalGet(from));
+    at(f);
+    f.instruction(&Instruction::LocalGet(count));
+    f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+}
+
+/// Set local `item` to the leaf in local `leaf` under `height / 5` nodes of
+/// one child each: the path from a node of that height down to a new leaf.
+/// `height` is a local holding a multiple of 5; `k` is an i32 local.
+fn array_path_to(f: &mut Function, leaf: u32, height: u32, item: u32, k: u32) {
+    f.instruction(&Instruction::LocalGet(leaf));
+    f.instruction(&Instruction::LocalSet(item));
+    f.instruction(&Instruction::LocalGet(height));
+    f.instruction(&Instruction::LocalSet(k));
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(k));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32LeS);
+    f.instruction(&Instruction::BrIf(1));
+    f.instruction(&Instruction::LocalGet(item));
+    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
+    f.instruction(&Instruction::LocalSet(item));
+    bump(f, k, -5);
+    f.instruction(&Instruction::Br(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+}
+
+/// Put the node in local `made` where the copy of its parent expects it: in
+/// slot `sub` (a local) of local `above`, or as the new root in local `top`
+/// when there is no parent yet (`above` is null).
+fn array_link(f: &mut Function, above: u32, sub: u32, made: u32, top: u32) {
+    f.instruction(&Instruction::LocalGet(above));
+    f.instruction(&Instruction::RefIsNull);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::LocalGet(made));
+    f.instruction(&Instruction::LocalSet(top));
+    f.instruction(&Instruction::Else);
+    f.instruction(&Instruction::LocalGet(above));
+    f.instruction(&Instruction::LocalGet(sub));
+    f.instruction(&Instruction::LocalGet(made));
+    f.instruction(&Instruction::ArraySet(T_ARR));
+    f.instruction(&Instruction::End);
 }
 
 /// Push the empty list value (`{0, null, null}`).
@@ -2262,7 +2456,13 @@ pub fn build(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
     }
+    SLOT_OVERRUN.with(|seen| seen.borrow_mut().take());
     let (bytes, map) = cg.build()?;
+    if let Some(name) = SLOT_OVERRUN.with(|seen| seen.borrow_mut().take()) {
+        return Err(format!(
+            "wasmgc: internal error: no local was reserved for the binding `{name}` (count_bindings is out of step with the emitter)"
+        ));
+    }
     std::fs::write(output, bytes).map_err(|e| e.to_string())?;
     if let Some(map) = map {
         std::fs::write(&map_path, map).map_err(|e| e.to_string())?;
@@ -2379,6 +2579,8 @@ struct Codegen<'a> {
     scalar_widen_idx: [Option<u32>; 3],
     /// The structural kernels emitted so far for an unboxed representation.
     structural: HashMap<(Structural, usize), u32>,
+    /// Function index of each tree kernel emitted so far.
+    tree_kernels: HashMap<TreeKernel, u32>,
     /// `pair_narrow` functions, by the conversion of each component.
     pair_narrows: HashMap<[Option<u32>; 2], u32>,
     scalar_narrow_idx: [Option<u32>; 3],
@@ -2688,6 +2890,7 @@ impl<'a> Codegen<'a> {
             mgr_enqueue_idx: 0,
             scalar_widen_idx: [None; 3],
             structural: HashMap::default(),
+            tree_kernels: HashMap::default(),
             pair_narrows: HashMap::default(),
             scalar_narrow_idx: [None; 3],
             scalar_cons_idx: [None; 3],
@@ -4916,8 +5119,12 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::RefFunc(lidx));
         f.instruction(&Instruction::I32Const(total as i32));
         f.instruction(&Instruction::I32Const(ncap as i32));
+        // A capture is stored as a value: a local that holds a bare number
+        // (the element of a fused loop, a parameter of a specialized
+        // function) is boxed on the way in.
         for (_, s) in &captures {
             f.instruction(&Instruction::LocalGet(*s));
+            self.box_rep(ctx.rep_of_local(*s), ctx, f);
         }
         for _ in ncap..total {
             f.instruction(&Instruction::RefNull(eq_heap()));
@@ -5912,7 +6119,7 @@ impl<'a> Codegen<'a> {
         }
         // Nullary empty collections.
         if module == "Array" && name == "empty" {
-            push_empty_list(f);
+            push_empty_array(f);
             return Ok(());
         }
         // Dict/Set are treaps; the empty value is a null node.
@@ -6197,8 +6404,10 @@ impl<'a> Codegen<'a> {
         } else {
             0
         };
-        let mut lf = if widen_count > 0 {
-            Function::new(vec![(widen_count, eqref())])
+        let reserved = widen_count + kernel_temporaries(module, name);
+        lctx.slot_limit = arity + reserved;
+        let mut lf = if reserved > 0 {
+            Function::new(vec![(reserved, eqref())])
         } else {
             Function::new(vec![])
         };
@@ -13540,257 +13749,467 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    // ---- Array: the same T_LIST vector; most ops are the List kernels ----
+    // ---- Array: a persistent vector, as Elm's own is: a 32-way trie of the
+    // full leaves and a tail of the last 1 to 32 elements. A value is a T_ARR
+    // of four slots, `[len, shift, root, tail]`, the first two `i31`. Every
+    // node is exactly as long as what it holds, so an array's shape follows
+    // from its length alone and `==` can compare two of them slot by slot.
+    // `get` and `set` cost the depth of the trie and `push` copies the tail;
+    // the functions over a whole array go through a list (`array_tighten`
+    // one way, `list_to_array` the other), since they are linear anyway. ----
+
+    /// Leave `Nothing` on the stack and return it unless `0 <= i < len`, for
+    /// the boxed index in local `boxed`: afterwards local `ii` holds the
+    /// index and `len` the array's length. `wide` is an i64 local; the test
+    /// is made there, so an index beyond 32 bits is out of bounds and not
+    /// some other element.
+    fn array_index_or(&self, f: &mut Function, boxed: u32, array: u32, wide: u32, ii: u32, len: u32, otherwise: impl Fn(&mut Function)) {
+        array_slot(f, array, 0);
+        i31_get(f);
+        f.instruction(&Instruction::LocalSet(len));
+        f.instruction(&Instruction::LocalGet(boxed));
+        f.instruction(&Instruction::Call(self.unbox_int_idx));
+        f.instruction(&Instruction::LocalTee(wide));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I64LtS);
+        f.instruction(&Instruction::LocalGet(wide));
+        f.instruction(&Instruction::LocalGet(len));
+        f.instruction(&Instruction::I64ExtendI32S);
+        f.instruction(&Instruction::I64GeS);
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        otherwise(f);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(wide));
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::LocalSet(ii));
+    }
 
     /// array_get(i, a) : `Just a[i]` in bounds, else `Nothing`.
     fn emit_array_get(&self) -> Function {
-        // params i(0), a(1). locals: ii(2), len(3):i32
-        let mut f = Function::new([(2, ValType::I32)]);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.unbox_int_idx));
-        f.instruction(&Instruction::I32WrapI64);
-        f.instruction(&Instruction::LocalSet(2));
-        list_len(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(3));
-        // 0 <= ii < len ?
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32GeS);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::I32And);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        // params i(0), a(1). locals: ii(2),len(3),level(4):i32, wide(5):i64,
+        //   node(6):ref null T_ARR
+        let mut f = Function::new([(3, ValType::I32), (1, ValType::I64), (1, ref_null_to(T_ARR))]);
+        self.array_index_or(&mut f, 0, 1, 5, 2, 3, |f| push_nullary_ctor(f, 1));
         f.instruction(&Instruction::I32Const(0)); // Just
-        // front-anchored: element i is data[i] (start = 0)
-        list_data(&mut f, 1);
         f.instruction(&Instruction::LocalGet(2));
+        push_tail_offset(&mut f, 3);
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        // in the tail
+        array_slot(&mut f, 1, 3);
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalGet(2));
+        push_tail_offset(&mut f, 3);
+        f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::Else);
+        array_leaf_of(&mut f, 1, 2, 4, 6);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
         f.instruction(&Instruction::StructNew(T_CTOR));
-        f.instruction(&Instruction::Else);
-        push_nullary_ctor(&mut f, 1); // Nothing
-        f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         f
     }
 
-    /// array_set(i, x, a) : copy with index `i` replaced (unchanged if out of
-    /// bounds).
+    /// array_set(i, x, a) : the array with index `i` replaced (unchanged if
+    /// out of bounds): a copy of the tail, or of the nodes on the way to the
+    /// leaf — everything else is shared with `a`.
     fn emit_array_set(&self) -> Function {
-        // params i(0), x(1), a(2). locals: ii(3),len(4),j(5):i32, ndata(6):ref T_ARR
-        let mut f = Function::new([(3, ValType::I32), (1, ref_to(T_ARR))]);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.unbox_int_idx));
-        f.instruction(&Instruction::I32WrapI64);
-        f.instruction(&Instruction::LocalSet(3));
-        list_len(&mut f, 2);
-        f.instruction(&Instruction::LocalSet(4));
-        // out of bounds → return a unchanged
+        // params i(0), x(1), a(2). locals: ii(3),len(4),level(5),sub(6):i32,
+        //   wide(7):i64, top(8),cur(9),child(10),old(11):ref null T_ARR
+        let mut f = Function::new([(4, ValType::I32), (1, ValType::I64), (4, ref_null_to(T_ARR))]);
+        self.array_index_or(&mut f, 0, 2, 7, 3, 4, |f| {
+            f.instruction(&Instruction::LocalGet(2));
+        });
         f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::LocalGet(4));
+        push_tail_offset(&mut f, 4);
         f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // in the tail: [len, shift, root, tail']
+        array_slot(&mut f, 2, 3);
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalSet(11));
+        array_copy_of(&mut f, 11, 8, 0);
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::LocalGet(3));
+        push_tail_offset(&mut f, 4);
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        array_slot(&mut f, 2, 0);
+        array_slot(&mut f, 2, 1);
+        array_slot(&mut f, 2, 2);
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // in the trie: copy the root, then each node down to the leaf
+        array_slot(&mut f, 2, 2);
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalSet(11));
+        array_copy_of(&mut f, 11, 8, 0);
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::LocalSet(9));
+        array_slot(&mut f, 2, 1);
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32ShrU);
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::LocalGet(9));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalSet(11));
+        array_copy_of(&mut f, 11, 10, 0);
+        f.instruction(&Instruction::LocalGet(9));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalSet(9));
+        bump(&mut f, 5, -5);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(9));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        array_slot(&mut f, 2, 0);
+        array_slot(&mut f, 2, 1);
+        f.instruction(&Instruction::LocalGet(8));
+        array_slot(&mut f, 2, 3);
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// array_push(x, a) : `a` with `x` after its last element. While the
+    /// tail has room that is a copy of the tail; a full tail goes into the
+    /// trie as its next leaf (the nodes on the way are copied, and the trie
+    /// gets a level when it is full) and `x` starts a new tail.
+    fn emit_array_push(&self) -> Function {
+        // params x(0), a(1). locals: len(2),tlen(3) and later the slot of
+        //   `made` in `above`,level(4),sub(5),shift(6),height(7),k(8):i32;
+        //   tail(9),top(10),old(11),made(12),item(13),above(14):ref null T_ARR
+        let mut f = Function::new([(7, ValType::I32), (6, ref_null_to(T_ARR))]);
+        array_slot(&mut f, 1, 0);
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalSet(2));
+        array_slot(&mut f, 1, 3);
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalTee(9));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalSet(3));
+        // room in the tail
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        array_copy_of(&mut f, 9, 12, 1);
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::RefI31);
+        array_slot(&mut f, 1, 1);
+        array_slot(&mut f, 1, 2);
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // the tail is full: it becomes the next leaf
+        array_slot(&mut f, 1, 1);
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalSet(6));
+        array_slot(&mut f, 1, 2);
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalSet(11));
+        // more leaves than a trie of this height holds: a new root over the
+        // old one and a path down to the leaf
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32ShrU);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32GtU);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        array_path_to(&mut f, 9, 6, 13, 8);
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::LocalGet(13));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+        f.instruction(&Instruction::LocalSet(10));
+        bump(&mut f, 6, 5);
+        f.instruction(&Instruction::Else);
+        // down the right edge: a node that has the next one is copied, and
+        // the first that does not gets a path to the leaf appended
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32ShrU);
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32GeU);
         f.instruction(&Instruction::I32Or);
         f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
+        // item = a path of (level - 5) / 5 nodes down to the leaf
         f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
-        f.instruction(&Instruction::LocalSet(6));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(5));
-        loop_head(&mut f, 5, 4);
-        // ndata[j] = (j == ii) ? x : a[j]
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Else);
-        list_elem(&mut f, 2, 5);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::ArraySet(T_ARR));
-        loop_tail(&mut f, 5);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        wrap_single_chunk(&mut f, 4, 6);
-        f.instruction(&Instruction::End);
-        f
-    }
-
-    /// array_push(x, a) : amortized-O(1) append. Arrays are FRONT-anchored
-    /// (elements at data[0..len), back slack [len,cap)); `bk.head` is the
-    /// back water-mark (highest used index, the push-ownership marker, mirroring
-    /// how cons uses it for the front). In-place when this view owns the tail
-    /// slot and slack exists; otherwise grow (double) and copy.
-    fn emit_array_push(&self) -> Function {
-        // params x(0), a(1). locals: len(2),cap(3),k(4):i32; bk(5):ref null T_BACK;
-        //   data(6),ndata(7):ref T_ARR
-        let mut f = Function::new([(3, ValType::I32), (1, ref_null_to(T_BACK)), (2, ref_to(T_ARR))]);
-        list_len(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(2));
-        list_bk(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(5));
-        // in-place fast path when bk != null, len == bk.head (owns tail), len < cap
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::RefIsNull);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&cast_to(T_BACK));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_BACK, field_index: 1 });
-        f.instruction(&Instruction::LocalSet(6)); // data
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::ArrayLen);
-        f.instruction(&Instruction::LocalSet(3)); // cap
-        // len == bk.head && len < cap
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&cast_to(T_BACK));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_BACK, field_index: 0 });
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::I32And);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        // data[len] = x ; bk.head = len+1 ; return {len+1, bk}
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::ArraySet(T_ARR));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&cast_to(T_BACK));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::StructSet { struct_type_index: T_BACK, field_index: 0 });
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::GlobalGet(G_EMPTY_LIST));
-        f.instruction(&Instruction::StructNew(T_LIST));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // grow: ndata = fresh[2*(len+1)]; copy [0..len); ndata[len] = x
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::I32Const(2));
-        f.instruction(&Instruction::I32Mul);
-        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::LocalSet(7));
-        // copy existing elements data[0..len) (front-anchored) when bk != null
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::RefIsNull);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&cast_to(T_BACK));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_BACK, field_index: 1 });
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::ArraySet(T_ARR));
-        // return {len+1, {head: len+1, ndata}}
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::LocalGet(7));
-        list_wrap(&mut f);
-        f.instruction(&Instruction::End);
-        f
-    }
-
-    /// array_tighten(a) : return a front-anchored array whose backing is exactly
-    /// `len` long (no back slack), so ops that assume tight vectors (start=0=
-    /// cap-len) can reuse the List helpers. Identity when already tight/empty.
-    fn emit_array_tighten(&self) -> Function {
-        // param a(0). locals: len(1):i32, ndata(2):ref T_ARR
-        let mut f = Function::new([(1, ValType::I32), (1, ref_to(T_ARR))]);
-        list_bk(&mut f, 0);
-        f.instruction(&Instruction::RefIsNull);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        list_len(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(1));
-        // already tight (cap == len)? return a
-        list_data(&mut f, 0);
+        array_path_to(&mut f, 9, 7, 13, 8);
+        array_copy_of(&mut f, 11, 12, 1);
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::LocalGet(11));
         f.instruction(&Instruction::ArrayLen);
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::LocalGet(13));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        array_link(&mut f, 14, 3, 12, 10);
+        f.instruction(&Instruction::Br(2));
         f.instruction(&Instruction::End);
-        // ndata[0..len) <- data[0..len)
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
-        f.instruction(&Instruction::LocalSet(2));
+        array_copy_of(&mut f, 11, 12, 0);
+        array_link(&mut f, 14, 3, 12, 10);
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::LocalSet(14));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalSet(11));
+        bump(&mut f, 4, -5);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(0));
-        list_data(&mut f, 0);
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(2));
-        list_wrap(&mut f);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
         f.instruction(&Instruction::End);
         f
     }
 
-    /// list_to_array(list) : `Array.fromList` — copy a (back-anchored) List's
-    /// elements into a fresh front-anchored, tight Array backing.
-    fn emit_list_to_array(&self) -> Function {
-        // param list(0). locals: len(1),start(2):i32, ndata(3):ref T_ARR
-        let mut f = Function::new([(2, ValType::I32), (1, ref_to(T_ARR))]);
-        self.flatten_local(&mut f, 0, false);
-        list_len(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(1));
-        f.instruction(&Instruction::LocalGet(1));
+    /// array_tighten(a) : the elements of an Array as a list of one chunk —
+    /// `Array.toList`, and how every function over a whole array reads it.
+    fn emit_array_tighten(&self) -> Function {
+        // param a(0). locals: len(1),tailoff(2),j(3),level(4):i32,
+        //   out(5),node(6):ref null T_ARR
+        let mut f = Function::new([(4, ValType::I32), (2, ref_null_to(T_ARR))]);
+        array_slot(&mut f, 0, 0);
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalTee(1));
         f.instruction(&Instruction::I32Eqz);
         f.instruction(&Instruction::If(BlockType::Empty));
         push_empty_list(&mut f);
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
-        list_start(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(2));
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::ArrayNewDefault(T_ARR));
-        f.instruction(&Instruction::LocalSet(3));
-        // ndata[0..len) <- listdata[start..start+len)
-        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalSet(5));
+        push_tail_offset(&mut f, 1);
+        f.instruction(&Instruction::LocalSet(2));
+        // a leaf at a time
         f.instruction(&Instruction::I32Const(0));
-        list_data(&mut f, 0);
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::BrIf(1));
+        array_leaf_of(&mut f, 0, 3, 4, 6);
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(32));
         f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
-        // {len, {head:len, ndata}}
+        bump(&mut f, 3, 32);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // then the tail
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(2));
+        array_slot(&mut f, 0, 3);
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::RefAsNonNull);
+        list_wrap(&mut f);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// list_to_array(list) : `Array.fromList`, and how every function that
+    /// builds an array from a list of its elements ends: the tail and the
+    /// leaves are cut from the list's elements, then each level from the one
+    /// under it until one node is left.
+    fn emit_list_to_array(&self) -> Function {
+        // param list(0). locals: n(1),start(2),tailoff(3),count(4),j(5),
+        //   shift(6),take(7):i32; data(8),tail(9),cur(10),next(11),
+        //   piece(12):ref null T_ARR
+        let mut f = Function::new([(7, ValType::I32), (5, ref_null_to(T_ARR))]);
+        self.flatten_local(&mut f, 0, false);
+        list_len(&mut f, 0);
+        f.instruction(&Instruction::LocalTee(1));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        push_empty_array(&mut f);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        list_start(&mut f, 0);
+        f.instruction(&Instruction::LocalSet(2));
+        list_data(&mut f, 0);
+        f.instruction(&Instruction::LocalSet(8));
+        push_tail_offset(&mut f, 1);
+        f.instruction(&Instruction::LocalSet(3));
+        // tail = the elements from tailoff on
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::LocalGet(3));
-        list_wrap(&mut f);
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(7));
+        array_piece(&mut f, 8, |f| {
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Add);
+        }, 7, 9);
+        // the leaves, 32 elements each
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32ShrU);
+        f.instruction(&Instruction::LocalTee(4));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(10));
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::LocalSet(7));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(5));
+        loop_head(&mut f, 5, 4);
+        array_piece(&mut f, 8, |f| {
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(5));
+            f.instruction(&Instruction::I32Shl);
+            f.instruction(&Instruction::I32Add);
+        }, 7, 12);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        loop_tail(&mut f, 5);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // a level over the last one, while it has more than 32 nodes
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::I32LeS);
+        f.instruction(&Instruction::BrIf(1));
+        // count = ceil(cur.len / 32)
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Const(31));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32ShrU);
+        f.instruction(&Instruction::LocalTee(4));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(11));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(5));
+        loop_head(&mut f, 5, 4);
+        // take = min(32, cur.len - j * 32)
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalTee(7));
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::I32GtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(32));
+        f.instruction(&Instruction::LocalSet(7));
+        f.instruction(&Instruction::End);
+        array_piece(&mut f, 10, |f| {
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(5));
+            f.instruction(&Instruction::I32Shl);
+        }, 7, 12);
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(12));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        loop_tail(&mut f, 5);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::LocalSet(10));
+        bump(&mut f, 6, 5);
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::LocalGet(9));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
         f.instruction(&Instruction::End);
         f
     }
@@ -14806,8 +15225,13 @@ impl<'a> Codegen<'a> {
     /// treap_fold(f, acc, t) : in-order fold applying `f key value acc`.
     /// foldl = ascending (left,node,right); foldr = descending.
     fn emit_treap_fold(&self, rev: bool) -> Function {
+        let me = if rev { self.treap_foldr_idx } else { self.treap_foldl_idx };
+        self.emit_treap_fold_at(me, rev, false)
+    }
+
+    /// The fold at function index `me`; for a Set the step is `f key acc`.
+    fn emit_treap_fold_at(&self, me: u32, rev: bool, set: bool) -> Function {
         // params f(0), acc(1), t(2).
-        let self_idx = if rev { self.treap_foldr_idx } else { self.treap_foldl_idx };
         let (first, second) = if rev { (4u32, 3u32) } else { (3u32, 4u32) };
         let mut f = Function::new([]);
         f.instruction(&Instruction::LocalGet(2));
@@ -14815,44 +15239,439 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::If(BlockType::Result(eqref())));
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::Else);
-        // acc = fold(f, acc, first); acc = f k v acc; acc = fold(f, acc, second)
-        f.instruction(&Instruction::LocalGet(0));
-        // fold(f, acc, first-subtree)
+        // acc = fold(f, acc, first subtree)
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&cast_to(T_TNODE));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: first });
-        f.instruction(&Instruction::Call(self_idx));
-        // now stack: [f, acc']; apply f key value acc'
+        tnode_field(&mut f, 2, first);
+        f.instruction(&Instruction::Call(me));
         f.instruction(&Instruction::LocalSet(1));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&cast_to(T_TNODE));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 0 });
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&cast_to(T_TNODE));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 1 });
+        // acc = f key [value] acc
+        f.instruction(&Instruction::LocalGet(0));
+        tnode_field(&mut f, 2, 0);
+        if !set {
+            tnode_field(&mut f, 2, 1);
+        }
         f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.apply2_idx));
+        f.instruction(&Instruction::Call(if set { self.apply2_idx } else { self.apply3_idx }));
         f.instruction(&Instruction::LocalSet(1));
-        // fold(f, acc, second-subtree)
+        // fold(f, acc, second subtree)
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&cast_to(T_TNODE));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: second });
-        f.instruction(&Instruction::Call(self_idx));
+        tnode_field(&mut f, 2, second);
+        f.instruction(&Instruction::Call(me));
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End); // function terminal
         f
     }
 
+    /// The index of a tree kernel, emitting it the first time it is asked for.
+    /// The slot is taken before the body is written, so a kernel can call
+    /// itself and ask for others.
+    fn tree_kernel(&mut self, which: TreeKernel) -> u32 {
+        if let Some(&index) = self.tree_kernels.get(&which) {
+            return index;
+        }
+        let arity = match which {
+            TreeKernel::Size | TreeKernel::ToList(_) => 1,
+            TreeKernel::Has
+            | TreeKernel::Map
+            | TreeKernel::Filter { .. }
+            | TreeKernel::Keep
+            | TreeKernel::Drop => 2,
+            TreeKernel::Update | TreeKernel::FoldSet { .. } | TreeKernel::Fill(_) => 3,
+        };
+        self.fn_type(arity);
+        let at = self.lifted.len();
+        let index = self.lifted_base + at as u32;
+        self.lifted.push((arity, Function::new([])));
+        self.tree_kernels.insert(which, index);
+        let function = match which {
+            TreeKernel::Size => self.emit_tree_size(index),
+            TreeKernel::Has => self.emit_tree_has(),
+            TreeKernel::Update => self.emit_tree_update(),
+            TreeKernel::Map => self.emit_tree_map(index),
+            TreeKernel::Filter { set } => self.emit_tree_filter(index, set),
+            TreeKernel::Keep => {
+                let has = self.tree_kernel(TreeKernel::Has);
+                self.emit_tree_keep(index, has)
+            }
+            TreeKernel::Drop => {
+                let has = self.tree_kernel(TreeKernel::Has);
+                self.emit_tree_drop(index, has)
+            }
+            TreeKernel::FoldSet { rev } => self.emit_treap_fold_at(index, rev, true),
+            TreeKernel::Fill(items) => self.emit_tree_fill(index, items),
+            TreeKernel::ToList(items) => {
+                let size = self.tree_kernel(TreeKernel::Size);
+                let fill = self.tree_kernel(TreeKernel::Fill(items));
+                self.emit_tree_to_list(size, fill)
+            }
+        };
+        self.lifted[at] = (arity, function);
+        index
+    }
+
+    /// Call a tree kernel with the arguments already on the stack.
+    fn call_tree(&mut self, which: TreeKernel, f: &mut Function) {
+        let index = self.tree_kernel(which);
+        f.instruction(&Instruction::Call(index));
+    }
+
+    /// tree_size(t) : the number of nodes, as an `i31`. Elm's `Dict.size`
+    /// walks the tree too; what this replaces built the list of pairs first.
+    fn emit_tree_size(&self, me: u32) -> Function {
+        // params t(0). locals: n(1):i32, cur(2):ref null T_TNODE
+        let mut f = Function::new([(1, ValType::I32), (1, ref_null_to(T_TNODE))]);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_null(T_TNODE));
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::BrIf(1));
+        // n += 1 + size(cur.left); cur = cur.right
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        tnode_field(&mut f, 2, 3);
+        f.instruction(&Instruction::Call(me));
+        i31_get(&mut f);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(1));
+        tnode_field(&mut f, 2, 4);
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// tree_has(k, t) : `Bool` — the search of `treap_get`, answering yes or
+    /// no where that allocates a `Just`.
+    fn emit_tree_has(&self) -> Function {
+        // params k(0), t(1). locals: c(2):i32, cur(3):ref null T_TNODE
+        let mut f = Function::new([(1, ValType::I32), (1, ref_null_to(T_TNODE))]);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_null(T_TNODE));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::BrIf(1));
+        f.instruction(&Instruction::LocalGet(0));
+        tnode_field(&mut f, 3, 0);
+        f.instruction(&Instruction::Call(self.val_compare_idx));
+        f.instruction(&Instruction::LocalTee(2));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // cur = c < 0 ? cur.left : cur.right
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Result(ref_null_to(T_TNODE))));
+        tnode_field(&mut f, 3, 3);
+        f.instruction(&Instruction::Else);
+        tnode_field(&mut f, 3, 4);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// tree_update(k, alter, t) : `alter (get k t)`, then an insert or a
+    /// remove in the tree.
+    fn emit_tree_update(&self) -> Function {
+        // params k(0), alter(1), t(2). local r(3):eqref
+        let mut f = Function::new([(1, eqref())]);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.treap_get_idx));
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::LocalSet(3));
+        ctor_tag(&mut f, 3);
+        f.instruction(&Instruction::I32Eqz); // Just
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        f.instruction(&Instruction::LocalGet(0));
+        ctor_arg0(&mut f, 3);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.treap_insert_idx));
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.treap_remove_idx));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// tree_map(f, t) : a tree of the same shape, each value `f key value`.
+    /// The keys and their priorities do not change, so nothing is compared.
+    fn emit_tree_map(&self, me: u32) -> Function {
+        // params f(0), t(1).
+        let mut f = Function::new([]);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Else);
+        tnode_field(&mut f, 1, 0);
+        f.instruction(&Instruction::LocalGet(0));
+        tnode_field(&mut f, 1, 0);
+        tnode_field(&mut f, 1, 1);
+        f.instruction(&Instruction::Call(self.apply2_idx));
+        tnode_field(&mut f, 1, 2);
+        for side in [3, 4] {
+            f.instruction(&Instruction::LocalGet(0));
+            tnode_field(&mut f, 1, side);
+            f.instruction(&Instruction::Call(me));
+            f.instruction(&cast_null(T_TNODE));
+        }
+        Self::treap_node(&mut f);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// The end of a kernel that keeps or drops the node in local `t`, its
+    /// filtered subtrees being in locals `l` and `r` and the verdict (`i32`)
+    /// on the stack: the node itself when it is kept and neither subtree
+    /// changed, a node over the new subtrees when it is kept, and the two
+    /// subtrees merged when it is not. Every key of `l` is below every key of
+    /// `r`, which is what `treap_merge` asks for, and the result is the one
+    /// tree its keys have.
+    fn tree_keep_or_merge(&self, f: &mut Function, t: u32, l: u32, r: u32) {
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        f.instruction(&Instruction::LocalGet(l));
+        tnode_field(f, t, 3);
+        f.instruction(&Instruction::RefEq);
+        f.instruction(&Instruction::LocalGet(r));
+        tnode_field(f, t, 4);
+        f.instruction(&Instruction::RefEq);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        f.instruction(&Instruction::LocalGet(t));
+        f.instruction(&Instruction::Else);
+        tnode_field(f, t, 0);
+        tnode_field(f, t, 1);
+        tnode_field(f, t, 2);
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&cast_null(T_TNODE));
+        f.instruction(&Instruction::LocalGet(r));
+        f.instruction(&cast_null(T_TNODE));
+        Self::treap_node(f);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(l));
+        f.instruction(&Instruction::LocalGet(r));
+        f.instruction(&Instruction::Call(self.treap_merge_idx));
+        f.instruction(&Instruction::End);
+    }
+
+    /// tree_filter(keep, t) : the nodes `keep` accepts, asked in key order.
+    fn emit_tree_filter(&self, me: u32, set: bool) -> Function {
+        // params keep(0), t(1). locals: l(2), r(3):eqref, yes(4):i32
+        let mut f = Function::new([(2, eqref()), (1, ValType::I32)]);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(0));
+        tnode_field(&mut f, 1, 3);
+        f.instruction(&Instruction::Call(me));
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::LocalGet(0));
+        tnode_field(&mut f, 1, 0);
+        if set {
+            f.instruction(&Instruction::Call(self.apply1_idx));
+        } else {
+            tnode_field(&mut f, 1, 1);
+            f.instruction(&Instruction::Call(self.apply2_idx));
+        }
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::LocalGet(0));
+        tnode_field(&mut f, 1, 4);
+        f.instruction(&Instruction::Call(me));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        self.tree_keep_or_merge(&mut f, 1, 2, 3);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// tree_keep(a, b) : the nodes of `a` whose key is in `b` — `intersect`,
+    /// for a Dict (the values are `a`'s) and for a Set. One search of `b` for
+    /// each node of `a`, as in Elm's.
+    fn emit_tree_keep(&self, me: u32, has: u32) -> Function {
+        // params a(0), b(1). locals: l(2), r(3):eqref
+        let mut f = Function::new([(2, eqref())]);
+        // nothing in common with an empty tree
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        for (side, slot) in [(3, 2), (4, 3)] {
+            tnode_field(&mut f, 0, side);
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::Call(me));
+            f.instruction(&Instruction::LocalSet(slot));
+        }
+        tnode_field(&mut f, 0, 0);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Call(has));
+        i31_get(&mut f);
+        self.tree_keep_or_merge(&mut f, 0, 2, 3);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// tree_drop(a, b) : `a` without the keys of `b` — `diff`. One removal
+    /// from `a` for each key of `b` that is there, as in Elm's, so taking a
+    /// few keys out of a large tree costs a few paths; a key that is not
+    /// there costs a search and builds nothing.
+    fn emit_tree_drop(&self, me: u32, has: u32) -> Function {
+        // params a(0), b(1). local cur(2):ref null T_TNODE
+        let mut f = Function::new([(1, ref_null_to(T_TNODE))]);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_null(T_TNODE));
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::BrIf(1));
+        // a = drop(a, cur.left)
+        f.instruction(&Instruction::LocalGet(0));
+        tnode_field(&mut f, 2, 3);
+        f.instruction(&Instruction::Call(me));
+        f.instruction(&Instruction::LocalSet(0));
+        // if has(cur.key, a) then a = remove(cur.key, a)
+        tnode_field(&mut f, 2, 0);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(has));
+        i31_get(&mut f);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        tnode_field(&mut f, 2, 0);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(self.treap_remove_idx));
+        f.instruction(&Instruction::LocalSet(0));
+        f.instruction(&Instruction::End);
+        tnode_field(&mut f, 2, 4);
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// tree_fill(t, array, at) : the items of `t` written in key order from
+    /// index `at`; the index after the last one, as an `i31`.
+    fn emit_tree_fill(&self, me: u32, items: Items) -> Function {
+        // params t(0), array(1), at(2). locals: i(3):i32, cur(4):ref null T_TNODE
+        let mut f = Function::new([(1, ValType::I32), (1, ref_null_to(T_TNODE))]);
+        f.instruction(&Instruction::LocalGet(2));
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_null(T_TNODE));
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::Block(BlockType::Empty));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::BrIf(1));
+        // i = fill(cur.left, array, i)
+        tnode_field(&mut f, 4, 3);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Call(me));
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalSet(3));
+        // array[i] = item
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalGet(3));
+        match items {
+            Items::Pairs => {
+                tnode_field(&mut f, 4, 0);
+                tnode_field(&mut f, 4, 1);
+                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+            }
+            Items::Keys => tnode_field(&mut f, 4, 0),
+            Items::Values => tnode_field(&mut f, 4, 1),
+        }
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        bump(&mut f, 3, 1);
+        tnode_field(&mut f, 4, 4);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// tree_to_list(t) : the items in key order as a list of one chunk, its
+    /// array made once at the size of the tree.
+    fn emit_tree_to_list(&self, size: u32, fill: u32) -> Function {
+        // params t(0). locals: n(1):i32, data(2):ref T_ARR
+        let mut f = Function::new([(1, ValType::I32), (1, ref_to(T_ARR))]);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(size));
+        i31_get(&mut f);
+        f.instruction(&Instruction::LocalTee(1));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        push_empty_list(&mut f);
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Call(fill));
+        f.instruction(&Instruction::Drop);
+        wrap_single_chunk(&mut f, 1, 2);
+        f.instruction(&Instruction::End);
+        f
+    }
+
     /// Set (treap on the stack) → its sorted element list (the treap's keys).
-    fn emit_set_to_list(&self, f: &mut Function) {
-        push_empty_list(f);
-        f.instruction(&Instruction::Call(self.treap_pairs_idx));
-        f.instruction(&Instruction::Call(self.dict_keys_idx));
+    fn emit_set_to_list(&mut self, f: &mut Function) {
+        self.call_tree(TreeKernel::ToList(Items::Keys), f);
     }
 
     /// treap_insert_seq(xs, t) : fold treap_insert over a list into treap `t`.
@@ -16496,6 +17315,17 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::LocalGet(7));
         f.instruction(&Instruction::Call(self.list_reverse_idx));
+        f.instruction(&Instruction::LocalSet(7));
+        // 7: `Json.Decode.array` answers an Array of what it decoded
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(7));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::Call(self.list_to_array_idx));
+        f.instruction(&Instruction::LocalSet(7));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(7));
         wrap1(&mut f);
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
@@ -24364,6 +25194,7 @@ impl<'a> Codegen<'a> {
             f.instruction(&Instruction::I32Const(ncap as i32));
             for (_, s) in &captures {
                 f.instruction(&Instruction::LocalGet(*s));
+                self.box_rep(ctx.rep_of_local(*s), ctx, f);
             }
             for _ in ncap..total {
                 f.instruction(&Instruction::RefNull(eq_heap()));
@@ -28292,11 +29123,7 @@ impl<'a> Codegen<'a> {
             ("Dict", "member") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
-                f.instruction(&Instruction::Call(self.treap_get_idx));
-                f.instruction(&cast_to(T_CTOR));
-                f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
-                f.instruction(&Instruction::I32Eqz); // Just → True
-                f.instruction(&Instruction::RefI31);
+                self.call_tree(TreeKernel::Has, f);
             }
             ("Dict", "remove") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28304,21 +29131,14 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::Call(self.treap_remove_idx));
             }
             ("Dict", "update") => {
-                // from_pairs(dict_update(k, f, pairs(d)))
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_update_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_pairs_idx));
+                self.call_tree(TreeKernel::Update, f);
             }
             ("Dict", "size") => {
                 self.emit_expr(&args[0], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.list_length_idx));
+                self.call_tree(TreeKernel::Size, f);
             }
             ("Dict", "isEmpty") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28327,20 +29147,15 @@ impl<'a> Codegen<'a> {
             }
             ("Dict", "toList") => {
                 self.emit_expr(&args[0], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
+                self.call_tree(TreeKernel::ToList(Items::Pairs), f);
             }
             ("Dict", "keys") => {
                 self.emit_expr(&args[0], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_keys_idx));
+                self.call_tree(TreeKernel::ToList(Items::Keys), f);
             }
             ("Dict", "values") => {
                 self.emit_expr(&args[0], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_values_idx));
+                self.call_tree(TreeKernel::ToList(Items::Values), f);
             }
             ("Dict", "fromList") => {
                 // Columnar fast path: build the treap straight from the SoA
@@ -28353,41 +29168,28 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_foldl_idx));
+                f.instruction(&Instruction::Call(self.treap_foldl_idx));
             }
             ("Dict", "foldr") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_foldr_idx));
+                f.instruction(&Instruction::Call(self.treap_foldr_idx));
             }
             ("Dict", "map") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_map_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_pairs_idx));
+                self.call_tree(TreeKernel::Map, f);
             }
             ("Dict", "filter") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_filter_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_pairs_idx));
+                self.call_tree(TreeKernel::Filter { set: false }, f);
             }
             ("Dict", "partition") => {
                 self.emit_expr(&args[0], ctx, f)?; // pred
                 self.emit_expr(&args[1], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
+                self.call_tree(TreeKernel::ToList(Items::Pairs), f);
                 f.instruction(&Instruction::Call(self.dict_partition_idx));
             }
             // merge leftStep bothStep rightStep leftDict rightDict init
@@ -28396,45 +29198,28 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[1], ctx, f)?; // bothStep
                 self.emit_expr(&args[2], ctx, f)?; // rightStep
                 self.emit_expr(&args[3], ctx, f)?; // leftDict
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
+                self.call_tree(TreeKernel::ToList(Items::Pairs), f);
                 self.emit_expr(&args[4], ctx, f)?; // rightDict
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
+                self.call_tree(TreeKernel::ToList(Items::Pairs), f);
                 self.emit_expr(&args[5], ctx, f)?; // initialResult
                 f.instruction(&Instruction::Call(self.dict_merge_idx));
             }
             ("Dict", "union") => {
                 // insert all of a's pairs into b (a wins)
                 self.emit_expr(&args[0], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
+                self.call_tree(TreeKernel::ToList(Items::Pairs), f);
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.treap_insert_pairs_idx));
             }
             ("Dict", "intersect") => {
-                // from_pairs(dict_intersect(pairs(a), pairs(b)))
                 self.emit_expr(&args[0], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
                 self.emit_expr(&args[1], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_intersect_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_pairs_idx));
+                self.call_tree(TreeKernel::Keep, f);
             }
             ("Dict", "diff") => {
-                // from_pairs(dict_diff(pairs(b) toRemove, pairs(a) base))
-                self.emit_expr(&args[1], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
                 self.emit_expr(&args[0], ctx, f)?;
-                push_empty_list(f);
-                f.instruction(&Instruction::Call(self.treap_pairs_idx));
-                f.instruction(&Instruction::Call(self.dict_diff_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_pairs_idx));
+                self.emit_expr(&args[1], ctx, f)?;
+                self.call_tree(TreeKernel::Drop, f);
             }
             // Set = a treap of (element → Unit). toList = the treap's keys.
             ("Set", "empty") => { f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE))); }
@@ -28460,16 +29245,11 @@ impl<'a> Codegen<'a> {
             ("Set", "member") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
-                f.instruction(&Instruction::Call(self.treap_get_idx));
-                f.instruction(&cast_to(T_CTOR));
-                f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
-                f.instruction(&Instruction::I32Eqz);
-                f.instruction(&Instruction::RefI31);
+                self.call_tree(TreeKernel::Has, f);
             }
             ("Set", "size") => {
                 self.emit_expr(&args[0], ctx, f)?;
-                self.emit_set_to_list(f);
-                f.instruction(&Instruction::Call(self.list_length_idx));
+                self.call_tree(TreeKernel::Size, f);
             }
             ("Set", "isEmpty") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28489,23 +29269,18 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
-                self.emit_set_to_list(f);
-                f.instruction(&Instruction::Call(self.list_foldl_idx));
+                self.call_tree(TreeKernel::FoldSet { rev: false }, f);
             }
             ("Set", "foldr") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
-                self.emit_set_to_list(f);
-                f.instruction(&Instruction::Call(self.list_foldr_idx));
+                self.call_tree(TreeKernel::FoldSet { rev: true }, f);
             }
             ("Set", "filter") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
-                self.emit_set_to_list(f);
-                f.instruction(&Instruction::Call(self.list_filter_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_elems_idx));
+                self.call_tree(TreeKernel::Filter { set: true }, f);
             }
             ("Set", "map") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28523,21 +29298,13 @@ impl<'a> Codegen<'a> {
             }
             ("Set", "intersect") => {
                 self.emit_expr(&args[0], ctx, f)?;
-                self.emit_set_to_list(f);
                 self.emit_expr(&args[1], ctx, f)?;
-                self.emit_set_to_list(f);
-                f.instruction(&Instruction::Call(self.set_intersect_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_elems_idx));
+                self.call_tree(TreeKernel::Keep, f);
             }
             ("Set", "diff") => {
-                self.emit_expr(&args[1], ctx, f)?;
-                self.emit_set_to_list(f);
                 self.emit_expr(&args[0], ctx, f)?;
-                self.emit_set_to_list(f);
-                f.instruction(&Instruction::Call(self.set_diff_idx));
-                f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-                f.instruction(&Instruction::Call(self.treap_insert_elems_idx));
+                self.emit_expr(&args[1], ctx, f)?;
+                self.call_tree(TreeKernel::Drop, f);
             }
             ("Set", "partition") => {
                 // list_partition over the elements → (inList, outList); wrap each
@@ -28563,29 +29330,31 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::Call(self.treap_insert_elems_idx));
                 f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
             }
-            // Array: the same T_LIST vector — toList/fromList are identity and
-            // most ops reuse the List kernels.
-            ("Array", "empty") => push_empty_list(f),
+            // Array: a persistent vector (see `emit_array_get`). What works on a
+            // whole array reads it as a list (`array_tighten`) and builds its
+            // result from one (`list_to_array`).
+            ("Array", "empty") => push_empty_array(f),
             ("Array", "fromList") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             ("Array", "toList") => {
-                // a tight front-anchored array is a valid (tight) List
                 self.emit_expr(&args[0], ctx, f)?;
                 f.instruction(&Instruction::Call(self.array_tighten_idx));
             }
             ("Array", "length") => {
+                // the length is slot 0, an i31: a small Int as it stands
                 self.emit_expr(&args[0], ctx, f)?;
-                f.instruction(&cast_to(T_LIST));
-                f.instruction(&Instruction::StructGet { struct_type_index: T_LIST, field_index: 0 });
-                f.instruction(&Instruction::I64ExtendI32S);
-                f.instruction(&Instruction::Call(self.box_int_idx));
+                f.instruction(&cast_to(T_ARR));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::ArrayGet(T_ARR));
             }
             ("Array", "isEmpty") => {
                 self.emit_expr(&args[0], ctx, f)?;
-                f.instruction(&cast_to(T_LIST));
-                f.instruction(&Instruction::StructGet { struct_type_index: T_LIST, field_index: 0 });
+                f.instruction(&cast_to(T_ARR));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::ArrayGet(T_ARR));
+                i31_get(f);
                 f.instruction(&Instruction::I32Eqz);
                 f.instruction(&Instruction::RefI31);
             }
@@ -28593,6 +29362,7 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.list_repeat_idx));
+                f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             ("Array", "get") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28603,7 +29373,6 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
-                f.instruction(&Instruction::Call(self.array_tighten_idx));
                 f.instruction(&Instruction::Call(self.array_set_idx));
             }
             ("Array", "push") => {
@@ -28617,6 +29386,7 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.array_tighten_idx));
                 f.instruction(&Instruction::Call(self.list_append_idx));
+                f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             ("Array", "slice") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28624,11 +29394,13 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[2], ctx, f)?;
                 f.instruction(&Instruction::Call(self.array_tighten_idx));
                 f.instruction(&Instruction::Call(self.array_slice_idx));
+                f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             ("Array", "initialize") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.array_initialize_idx));
+                f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             ("Array", "toIndexedList") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28654,6 +29426,7 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.array_tighten_idx));
                 f.instruction(&Instruction::Call(self.list_map_idx));
+                f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             ("Array", "indexedMap") => {
                 self.emit_expr(&args[0], ctx, f)?;
@@ -28662,14 +29435,13 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.array_tighten_idx));
                 f.instruction(&Instruction::Call(self.list_indexed_map_idx));
+                f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             ("Array", "filter") => {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 f.instruction(&Instruction::Call(self.array_tighten_idx));
                 f.instruction(&Instruction::Call(self.list_filter_idx));
-                // filter's result is a (non-tight, back-anchored) List — copy it
-                // into a proper front-anchored Array backing.
                 f.instruction(&Instruction::Call(self.list_to_array_idx));
             }
             // Json.Encode: build a tagged Value (0 null 1 bool 2 int 3 float
@@ -28680,10 +29452,17 @@ impl<'a> Codegen<'a> {
             ("Json.Encode", "bool") => self.emit_json_value(1, &args[0], ctx, f)?,
             ("Json.Encode", "object") => self.emit_json_value(6, &args[0], ctx, f)?,
             ("Json.Encode", "list") | ("Json.Encode", "array") | ("Json.Encode", "set") => {
-                // tag 5 with (List.map f coll)
+                // tag 5 with (List.map f coll), the Array or Set read as a list
                 f.instruction(&Instruction::I32Const(5));
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
+                match name {
+                    "array" => {
+                        f.instruction(&Instruction::Call(self.array_tighten_idx));
+                    }
+                    "set" => self.emit_set_to_list(f),
+                    _ => {}
+                }
                 f.instruction(&Instruction::Call(self.list_map_idx));
                 f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
@@ -28694,6 +29473,7 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
+                self.call_tree(TreeKernel::ToList(Items::Pairs), f);
                 f.instruction(&Instruction::Call(self.json_dict_pairs_idx));
                 f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
@@ -31238,6 +32018,9 @@ struct FnCtx {
     /// (fall back to the out-of-line helper).
     scratch_eqref: u32,
     scratch_i64: u32,
+    /// One past the last slot declared for bindings, where the function has
+    /// no scratch local to mark it (see `bind`). u32::MAX = not known.
+    slot_limit: u32,
     /// Recursive local functions in scope for self-calls (see `SelfFn`).
     self_fns: Vec<(String, SelfFn)>,
     /// Unboxed representation of a local slot, when it isn't the default
@@ -31259,6 +32042,7 @@ impl FnCtx {
             next_local: 0,
             scratch_eqref: u32::MAX,
             scratch_i64: u32::MAX,
+            slot_limit: u32::MAX,
             self_fns: Vec::new(),
             local_rep: HashMap::default(),
             i64_pool_next: u32::MAX,
@@ -31305,9 +32089,35 @@ impl FnCtx {
     fn bind(&mut self, name: &str) -> u32 {
         let slot = self.next_local;
         self.next_local += 1;
+        // The slots were declared from `count_bindings` before the body was
+        // emitted. One more than it counted is the scratch local, and writing
+        // a binding there corrupts whatever is being unboxed: a build error,
+        // not a wrong program.
+        if slot >= self.scratch_eqref.min(self.slot_limit) {
+            SLOT_OVERRUN.with(|seen| {
+                seen.borrow_mut().get_or_insert_with(|| name.to_string());
+            });
+        }
         self.scope.push((name.to_string(), slot));
         slot
     }
+}
+
+/// How many locals `emit_kernel` binds for the intermediate results of a call
+/// of this kernel, beyond one per list argument it widens.
+fn kernel_temporaries(module: &str, name: &str) -> u32 {
+    match (module, name) {
+        ("Set", "partition") => 1,
+        ("Elm.Kernel.Http", "mapExpect") => 2,
+        ("Elm.Kernel.Http", "task") | ("Elm.Kernel.Http", "toTask") => 1,
+        _ => 0,
+    }
+}
+
+thread_local! {
+    /// The first binding that was given a slot `count_bindings` had not
+    /// counted, while the module being built was emitted (see `FnCtx::bind`).
+    static SLOT_OVERRUN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Over-approximate count of `let`/`case`/destructure-bound locals in a body,
@@ -31327,8 +32137,9 @@ fn count_bindings(e: &TypedExpr) -> u32 {
             // temporary boxed local before running the (eqref) kernel; reserve a
             // slot per float-list arg so `emit_kernel` can `bind` them. Only when
             // unboxing is enabled (else zero — no waste).
-            let widen = if matches!(g.kind, TypedKind::Foreign(_, _)) {
+            let widen = if let TypedKind::Foreign(module, name) = &g.kind {
                 args.iter().filter(|a| list_scalar(&a.tipe).is_some() || list_soa(&a.tipe).is_some()).count() as u32
+                    + kernel_temporaries(module.as_str(), name.as_str())
             } else {
                 0
             };
@@ -31371,8 +32182,9 @@ fn count_bindings(e: &TypedExpr) -> u32 {
                     .map(|(p, b)| 2 * pat_size(p) + count_bindings(b))
                     .sum::<u32>()
         }
+        // 1 for the record being updated, held while the new one is built.
         Update(x, fields) => {
-            count_bindings(x) + fields.iter().map(|(_, e)| count_bindings(e)).sum::<u32>()
+            1 + count_bindings(x) + fields.iter().map(|(_, e)| count_bindings(e)).sum::<u32>()
         }
         Record(fields) => fields.iter().map(|(_, e)| count_bindings(e)).sum(),
         Tuple(a, b, c) => {

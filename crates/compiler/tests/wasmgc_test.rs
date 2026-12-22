@@ -4151,6 +4151,120 @@ fn lists_keep_their_representation_across_kernels() {
 }
 
 #[test]
+fn dicts_and_sets_are_worked_on_as_trees() {
+    // wasm-gc keeps a Dict or a Set as a tree, and used to turn it into a
+    // list of pairs and back for most of what is asked of one: `update`
+    // through a kernel that read only the first chunk of that list (wrong
+    // past a handful of keys), `size` by building the list, `intersect` by
+    // walking one list for every element of the other. The fixture asks
+    // everything `Dict` and `Set` have of collections of several hundred
+    // keys, and a few things of thirty thousand.
+    let out = str_prog("dict_set", include_str!("fixtures/DictSet.elm"), true);
+    assert_eq!(out.lines().count(), 48);
+    assert!(out.contains("\n19: 166090\n"), "{out}");
+}
+
+#[test]
+fn arrays_are_persistent_vectors() {
+    // An Array on wasm-gc was one backing copied whole by every `set`. It is
+    // a trie of 32-way nodes and a tail now. The fixture builds arrays by
+    // `push` and by `fromList` at every length where the shape changes (32,
+    // 33, 1024, 1056, 1057, 32800), reads and writes each index, compares the
+    // two ways of building with `==`, and runs a sieve whose writes would not
+    // finish if one still cost the length of the array.
+    let out = str_prog("arrays", include_str!("fixtures/Arrays.elm"), true);
+    assert_eq!(out.lines().count(), 45);
+    assert!(out.contains("\n43: 6057\n"), "{out}");
+}
+
+#[test]
+fn a_record_update_keeps_the_fields_it_copies() {
+    // The record being updated is held in a local while the new one is
+    // built, and no local was counted for it: in a function with no other
+    // binding it was the scratch local that unboxing a number uses, so
+    // `p.bounces + 1` overwrote it and the field copied after it was read
+    // from a number. "illegal cast", or a module that did not validate.
+    assert_str_prog(
+        "record_update_scratch",
+        r#"module Test exposing (main)
+
+
+type alias Particle =
+    { mass : Float, bounces : Int, alive : Bool }
+
+
+run : Int -> Particle -> Particle
+run steps p =
+    if steps <= 0 then
+        p
+
+    else
+        run (steps - 1) { p | bounces = p.bounces + 1 }
+
+
+bump : { a : Int, b : Int, c : Int, d : String } -> { a : Int, b : Int, c : Int, d : String }
+bump r =
+    { r | b = r.a + r.b * 2, c = r.c - r.b }
+
+
+main : String
+main =
+    let
+        p =
+            run 3 { mass = 1.5, bounces = 0, alive = True }
+
+        r =
+            bump (bump { a = 1, b = 2, c = 3, d = "d" })
+    in
+    String.join " "
+        [ String.fromInt p.bounces
+        , String.fromFloat p.mass
+        , String.fromInt r.a
+        , String.fromInt r.b
+        , String.fromInt r.c
+        , r.d
+        ]
+"#,
+    );
+}
+
+#[test]
+fn a_function_made_in_a_fused_loop_captures_the_element() {
+    // The element of a `List Int` walked by a fused loop is a bare i64. A
+    // function made in the loop's body that mentions it stored it as it was
+    // among its captures, which are values: the module did not validate.
+    assert_str_prog(
+        "fused_loop_capture",
+        r#"module Test exposing (main)
+
+import Dict
+
+
+main : String
+main =
+    let
+        counts =
+            List.foldl
+                (\i d -> Dict.update (modBy 5 i) (\m -> Just (Maybe.withDefault 0 m + i)) d)
+                Dict.empty
+                (List.range 1 100)
+
+        adders =
+            List.map (\i -> \x -> x + i) (List.range 1 5)
+
+        halves =
+            List.foldl (\x acc -> acc + List.sum (List.map (\y -> y * x) [ 1.5, 2.5 ])) 0 [ 1.0, 2.0, 3.0 ]
+    in
+    String.join " "
+        [ String.fromInt (List.sum (Dict.values counts))
+        , String.fromInt (List.sum (List.map (\f -> f 10) adders))
+        , String.fromFloat halves
+        ]
+"#,
+    );
+}
+
+#[test]
 fn lists_walked_by_hand() {
     // A function that takes a list apart and calls itself with the rest reads
     // it through a cursor, a chunk and an index, and never builds the rest as
