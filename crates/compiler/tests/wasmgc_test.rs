@@ -4164,6 +4164,50 @@ fn lists_walked_by_hand() {
 }
 
 #[test]
+fn a_function_out_of_a_kernel_is_called() {
+    // A kernel that returns a value of any type can return a function, and
+    // the call of that function comes with the kernel's own: `Tuple.first
+    // ( f, 0 )` applied to an argument is one call with two. wasm-gc gave the
+    // kernel both, which dropped the second, and the function came back
+    // uncalled where a number was expected: "illegal cast".
+    let out = str_prog(
+        "kernel_result_called",
+        r#"module Test exposing (main)
+
+import Dict
+
+
+inc : Int -> Int
+inc y =
+    y + 1
+
+
+main : String
+main =
+    let
+        chosen =
+            Maybe.withDefault inc (Just (\y -> y * 2))
+    in
+    [ (Tuple.first ( inc, 0 )) 1
+    , (Tuple.second ( 0, \y -> y * 7 )) 6
+    , chosen 21
+    , (Maybe.withDefault inc Nothing) 1
+    , (Result.withDefault inc (Err "no")) 41
+    , (List.foldl (\x f -> \y -> f y + x) (\y -> y + 1000) [ 1, 2 ]) 1
+    , (List.foldr (\_ f -> f) (\y -> y + 1000) [ "a", "b" ]) 1
+    , (String.foldl (\c f -> \y -> f y + Char.toCode c) inc "ab") 1
+    , (Dict.foldl (\k v f -> \y -> f y + k + v) inc (Dict.fromList [ ( 1, 2 ) ])) 1
+    , List.sum (List.map (\f -> f 1) [ Maybe.withDefault (\y -> y + 1) Nothing, Tuple.first ( inc, 0 ) ])
+    ]
+        |> List.map String.fromInt
+        |> String.join ","
+"#,
+        true,
+    );
+    assert_eq!(out, "2,42,42,2,42,1004,1001,197,5,4");
+}
+
+#[test]
 fn recursion_that_is_a_loop() {
     // A call to itself that a function makes last, or conses onto, or has on
     // the right of `||` or `&&`, is a jump: none of these runs out of stack,

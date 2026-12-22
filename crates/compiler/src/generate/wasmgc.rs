@@ -1167,6 +1167,15 @@ fn kernel_logical_arity(module: &str, name: &str) -> Option<usize> {
         | ("Basics", "apR")
         | ("Basics", "composeL")
         | ("Basics", "composeR") => Some(2),
+        // Kernels that give back a value of any type, which may be a function:
+        // `Tuple.first ( f, 0 )`, a fold that starts from a function,
+        // `Maybe.withDefault f m`. Called at once, such a result's argument
+        // comes in the same call, and counting the arrows of the instantiated
+        // type took it for the kernel's own; the kernel ignored it and the
+        // function came back uncalled.
+        ("Tuple", "first") | ("Tuple", "second") | ("Basics", "never") => Some(1),
+        ("Maybe", "withDefault") | ("Result", "withDefault") | ("Debug", "log") => Some(2),
+        ("List" | "Set" | "Array" | "String" | "Dict", "foldl" | "foldr") => Some(3),
         _ => None,
     }
 }
