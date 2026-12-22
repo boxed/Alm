@@ -842,6 +842,9 @@ pub unsafe extern "C" fn rt_unfloat(w: u64) -> f64 {
     if is_int(w) {
         return int_val(w) as f64;
     }
+    if is_fimm(w) {
+        return fimm_val(w);
+    }
     match deref(w) {
         Value::Float(f) => *f,
         _ => 0.0,
@@ -852,7 +855,78 @@ pub unsafe extern "C" fn rt_unfloat(w: u64) -> f64 {
 /// words (`is_int` false); the cast truncates to the target pointer width.
 #[inline]
 unsafe fn deref<'a>(w: u64) -> &'a Value {
+    if w & 7 != 0 {
+        return deref_fimm(w);
+    }
     &*(w as *mut Value)
+}
+
+// FLOATS IN THE VALUE WORD
+//
+// A Float was always an allocation: every `+` on two of them called the
+// allocator, and a loop of float arithmetic spent nearly all its time there.
+// Now almost every Float is the value word itself, as an Int is.
+//
+// The top twelve bits of a double are its sign and exponent. Add a constant
+// to those (mod 4096) and the three leading bits say which eighth of that
+// range the number is in; rotate them to the bottom of the word and they are
+// a tag. A pointer's tag is 000 and an Int's has the low bit set, which
+// leaves 010, 100 and 110, and the constant is chosen so that those are:
+//
+//   110  positive, 2^-256 <= x < 2^256
+//   010  negative, the same magnitudes
+//   100  +0.0 and positive numbers below 2^-768 (and negative ones of 2^768
+//        and up, with -inf)
+//
+// Every other double (-0.0, +inf, NaN, magnitudes around 1e-100 or 1e100)
+// is a `Value::Float` on the heap as before, so a Float has two forms and
+// everything that reads one goes through `is_fimm`. Nothing is lost: the
+// rotation keeps all 64 bits.
+//
+// The collector skips these words as it skips Ints: neither is 8-aligned.
+const FIMM_SHIFT: u64 = 2305 << 52;
+
+/// Is `w` a Float held in the word itself?
+#[inline]
+fn is_fimm(w: u64) -> bool {
+    w & 1 == 0 && w & 6 != 0
+}
+#[inline]
+fn fimm_val(w: u64) -> f64 {
+    f64::from_bits(w.rotate_right(3).wrapping_sub(FIMM_SHIFT))
+}
+/// The value word of `f`: the float itself where its form allows.
+#[inline]
+fn mk_float(f: f64) -> u64 {
+    let w = f.to_bits().wrapping_add(FIMM_SHIFT).rotate_left(3);
+    if is_fimm(w) {
+        w
+    } else {
+        alloc(Value::Float(f))
+    }
+}
+
+/// `deref` of a Float that is its own word: a `Value::Float` to read it
+/// from, so that code matching on `deref(w)` needs no case of its own for
+/// it. The reference is to one of a ring of slots and is good until that many
+/// more such floats have been looked at this way — far more than any match
+/// holds at once (the number helpers, which is where floats are read in bulk,
+/// do not come here).
+#[cold]
+#[inline(never)]
+unsafe fn deref_fimm<'a>(w: u64) -> &'a Value {
+    const SLOTS: usize = 64;
+    const EMPTY: Value = Value::Float(0.0);
+    static mut RING: [Value; SLOTS] = [EMPTY; SLOTS];
+    static mut AT: usize = 0;
+    if !is_fimm(w) {
+        rt_crash(b"an Int where a heap value was expected\0".as_ptr());
+    }
+    let at = *std::ptr::addr_of!(AT);
+    *std::ptr::addr_of_mut!(AT) = (at + 1) % SLOTS;
+    let slot = (std::ptr::addr_of_mut!(RING) as *mut Value).add(at);
+    std::ptr::write(slot, Value::Float(fimm_val(w)));
+    &*slot
 }
 #[inline]
 unsafe fn deref_mut<'a>(w: u64) -> &'a mut Value {
@@ -867,6 +941,9 @@ unsafe fn variant_name(w: u64) -> &'static str {
     }
     if is_int(w) {
         return "Int (immediate)";
+    }
+    if is_fimm(w) {
+        return "Float";
     }
     match deref(w) {
         Value::Float(_) => "Float",
@@ -1012,18 +1089,21 @@ macro_rules! crash {
 #[inline]
 unsafe fn is_num(p: u64) -> bool {
     // `is_int` short-circuits so an immediate is never dereferenced.
-    is_int(p) || matches!(deref(p), Value::Float(_))
+    is_int(p) || is_fimm(p) || matches!(deref(p), Value::Float(_))
 }
 
 #[inline]
 unsafe fn is_float(p: u64) -> bool {
-    !is_int(p) && matches!(deref(p), Value::Float(_))
+    !is_int(p) && (is_fimm(p) || matches!(deref(p), Value::Float(_)))
 }
 
 #[inline]
 unsafe fn num(p: u64) -> f64 {
     if is_int(p) {
         return int_val(p) as f64;
+    }
+    if is_fimm(p) {
+        return fimm_val(p);
     }
     match deref(p) {
         Value::Float(f) => *f,
@@ -1037,6 +1117,9 @@ unsafe fn num(p: u64) -> f64 {
 unsafe fn as_int(p: u64) -> i64 {
     if is_int(p) {
         return int_val(p);
+    }
+    if is_fimm(p) {
+        return fimm_val(p) as i64;
     }
     match deref(p) {
         Value::Char(c) => *c as i64,
@@ -1265,7 +1348,7 @@ pub unsafe extern "C" fn rt_int(n: i64) -> u64 {
 #[no_mangle]
 #[inline]
 pub unsafe extern "C" fn rt_float(f: f64) -> u64 {
-    alloc(Value::Float(f))
+    mk_float(f)
 }
 
 #[no_mangle]
@@ -1769,6 +1852,7 @@ unsafe fn call_fn(func: *const (), arity: usize, a: &[u64]) -> u64 {
                 continue;
             }
             let bad = !is_int(w)
+                && !is_fimm(w)
                 && (w < 0x1_0000 || w % 8 != 0 || (*(w as *const u8)) > MAX_VALUE_TAG);
             if bad {
                 eprintln!(
@@ -1965,6 +2049,12 @@ macro_rules! cmp_op {
         pub unsafe extern "C" fn $name(a: u64, b: u64) -> u64 {
             if is_int(a) && is_int(b) {
                 return rt_bool(int_val(a) $op int_val(b));
+            }
+            // Two numbers, a Float among them: the comparison of the two
+            // doubles, which is what JavaScript's is — through `value_cmp`
+            // a NaN compared as equal to everything, and `nan <= 1` was True.
+            if is_num(a) && is_num(b) {
+                return rt_bool(num(a) $op num(b));
             }
             rt_bool(value_cmp(a, b) $op 0)
         }

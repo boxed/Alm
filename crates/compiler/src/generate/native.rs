@@ -26,7 +26,7 @@ use inkwell::types::{FloatType, IntType, PointerType};
 use inkwell::values::{
     BasicMetadataValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue,
 };
-use inkwell::{AddressSpace, OptimizationLevel};
+use inkwell::{AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel};
 
 use crate::ir::{Branch, Expr, Function, PrimOp, Program, Step, Test};
 
@@ -605,6 +605,11 @@ fn run_linker(linker: &str, args: &[&Path]) -> Result<(), String> {
     Ok(())
 }
 
+/// What the runtime adds to the sign and exponent of a double before rotating
+/// them to the bottom of the word as its tag: `FIMM_SHIFT` in
+/// `native_runtime.rs`, which says which floats are their own value word.
+const FIMM_SHIFT: u64 = 2305 << 52;
+
 /// A runtime function's return shape.
 enum Ret {
     /// A value word (i64).
@@ -1034,11 +1039,18 @@ impl<'ctx> Codegen<'ctx> {
 
     fn gen(&mut self, expr: &Expr) -> Option<IntValue<'ctx>> {
         match expr {
-            Expr::Int(n) => {
-                Some(self.call_val("rt_int", &[self.i64_t.const_int(*n as u64, true).into()]))
-            }
+            // A number literal is its value word, known here: an Int `n` is
+            // `2n + 1`, and a Float is its bits with the runtime's constant
+            // added and the tag rotated to the bottom (see `FIMM_SHIFT`) —
+            // unless that float is one of the few that live on the heap.
+            Expr::Int(n) => Some(self.i64_t.const_int(((*n << 1) | 1) as u64, false)),
             Expr::Float(f) => {
-                Some(self.call_val("rt_float", &[self.f64_t.const_float(*f).into()]))
+                let word = f.to_bits().wrapping_add(FIMM_SHIFT).rotate_left(3);
+                if word & 1 == 0 && word & 6 != 0 {
+                    Some(self.i64_t.const_int(word, false))
+                } else {
+                    Some(self.call_val("rt_float", &[self.f64_t.const_float(*f).into()]))
+                }
             }
             Expr::Chr(c) => Some(self.call_val("rt_chr", &[self.i32c(*c as u32).into()])),
             Expr::Str(s) => {
@@ -1297,8 +1309,7 @@ impl<'ctx> Codegen<'ctx> {
         let mut merged = false;
 
         for (condition, branch) in branches {
-            let cond = self.gen(condition)?;
-            let flag = self.call_bool("rt_is_true", &[cond.into()]);
+            let flag = self.gen_cond(condition)?;
             let then_bb = self.block("then");
             let else_bb = self.block("else");
             self.builder
@@ -1417,13 +1428,277 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Is the value word `w` the Bool `True`? There is one `True`.
+    fn is_true(&mut self, w: IntValue<'ctx>) -> IntValue<'ctx> {
+        let yes = self.foreign("rt_true_v");
+        self.builder
+            .build_int_compare(IntPredicate::EQ, w, yes, "true")
+            .unwrap()
+    }
+
+    /// The condition of an `if`, as an i1. A comparison is worked out as one
+    /// and never becomes a Bool value on the way.
+    fn gen_cond(&mut self, condition: &Expr) -> Option<IntValue<'ctx>> {
+        if let Expr::Prim { op, args } = condition {
+            if matches!(
+                op,
+                PrimOp::Eq | PrimOp::NotEq | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+            ) {
+                let a = self.gen(&args[0])?;
+                let b = self.gen(&args[1])?;
+                return Some(self.compare(*op, a, b));
+            }
+        }
+        let w = self.gen(condition)?;
+        Some(self.is_true(w))
+    }
+
+    /// Are the value words `a` and `b` both Ints (the low bit set in each)?
+    fn both_ints(&self, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+        let both = self.builder.build_and(a, b, "both").unwrap();
+        let low = self
+            .builder
+            .build_and(both, self.i64_t.const_int(1, false), "low")
+            .unwrap();
+        self.builder
+            .build_int_compare(IntPredicate::NE, low, self.i64_t.const_zero(), "ints")
+            .unwrap()
+    }
+
+    /// Are the value words `a` and `b` both Floats held in the word (see
+    /// `FIMM_SHIFT` in the runtime: the low bit clear, and one of the next two
+    /// set)?
+    fn both_floats(&self, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+        let zero = self.i64_t.const_zero();
+        let either = self.builder.build_or(a, b, "either").unwrap();
+        let low = self
+            .builder
+            .build_and(either, self.i64_t.const_int(1, false), "low")
+            .unwrap();
+        let mut all = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, low, zero, "no_int")
+            .unwrap();
+        for word in [a, b] {
+            let tag = self
+                .builder
+                .build_and(word, self.i64_t.const_int(6, false), "tag")
+                .unwrap();
+            let tagged = self
+                .builder
+                .build_int_compare(IntPredicate::NE, tag, zero, "tagged")
+                .unwrap();
+            all = self.builder.build_and(all, tagged, "floats").unwrap();
+        }
+        all
+    }
+
+    /// The double in a Float's value word: rotate the tag back to the top,
+    /// take the runtime's constant off the exponent.
+    fn float_of_word(&self, w: IntValue<'ctx>) -> inkwell::values::FloatValue<'ctx> {
+        let high = self
+            .builder
+            .build_right_shift(w, self.i64_t.const_int(3, false), false, "high")
+            .unwrap();
+        let low = self
+            .builder
+            .build_left_shift(w, self.i64_t.const_int(61, false), "low")
+            .unwrap();
+        let rotated = self.builder.build_or(high, low, "rotated").unwrap();
+        let bits = self
+            .builder
+            .build_int_sub(rotated, self.i64_t.const_int(FIMM_SHIFT, false), "bits")
+            .unwrap();
+        self.builder
+            .build_bit_cast(bits, self.f64_t, "float")
+            .unwrap()
+            .into_float_value()
+    }
+
+    /// The value word a double has if it can be its own word, and whether it
+    /// can (an i1).
+    fn word_of_float(
+        &self,
+        f: inkwell::values::FloatValue<'ctx>,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let zero = self.i64_t.const_zero();
+        let bits = self
+            .builder
+            .build_bit_cast(f, self.i64_t, "bits")
+            .unwrap()
+            .into_int_value();
+        let shifted = self
+            .builder
+            .build_int_add(bits, self.i64_t.const_int(FIMM_SHIFT, false), "shifted")
+            .unwrap();
+        let high = self
+            .builder
+            .build_left_shift(shifted, self.i64_t.const_int(3, false), "high")
+            .unwrap();
+        let low = self
+            .builder
+            .build_right_shift(shifted, self.i64_t.const_int(61, false), false, "low")
+            .unwrap();
+        let word = self.builder.build_or(high, low, "word").unwrap();
+        let int_bit = self
+            .builder
+            .build_and(word, self.i64_t.const_int(1, false), "int_bit")
+            .unwrap();
+        let not_int = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, int_bit, zero, "not_int")
+            .unwrap();
+        let tag = self
+            .builder
+            .build_and(word, self.i64_t.const_int(6, false), "tag")
+            .unwrap();
+        let tagged = self
+            .builder
+            .build_int_compare(IntPredicate::NE, tag, zero, "tagged")
+            .unwrap();
+        let fits = self.builder.build_and(not_int, tagged, "fits").unwrap();
+        (word, fits)
+    }
+
+    /// `a op b` for a comparison, as an i1: two Ints compare as their words
+    /// do (the tag bit is the same in both), two Floats as doubles, anything
+    /// else in the runtime.
+    fn compare(&mut self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+        let (predicate, float_predicate, name) = match op {
+            PrimOp::Eq => (IntPredicate::EQ, FloatPredicate::OEQ, "rt_eq"),
+            PrimOp::NotEq => (IntPredicate::NE, FloatPredicate::UNE, "rt_neq"),
+            PrimOp::Lt => (IntPredicate::SLT, FloatPredicate::OLT, "rt_lt"),
+            PrimOp::Le => (IntPredicate::SLE, FloatPredicate::OLE, "rt_le"),
+            PrimOp::Gt => (IntPredicate::SGT, FloatPredicate::OGT, "rt_gt"),
+            _ => (IntPredicate::SGE, FloatPredicate::OGE, "rt_ge"),
+        };
+        let ints = self.both_ints(a, b);
+        let fast = self.block("cmp_ints");
+        let other = self.block("cmp_other");
+        let floats_bb = self.block("cmp_floats");
+        let slow = self.block("cmp_any");
+        let merge = self.block("cmp");
+        self.builder.build_conditional_branch(ints, fast, other).unwrap();
+
+        self.builder.position_at_end(fast);
+        let quick = self.builder.build_int_compare(predicate, a, b, "quick").unwrap();
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(other);
+        let floats = self.both_floats(a, b);
+        self.builder.build_conditional_branch(floats, floats_bb, slow).unwrap();
+
+        self.builder.position_at_end(floats_bb);
+        let (x, y) = (self.float_of_word(a), self.float_of_word(b));
+        let of_floats = self
+            .builder
+            .build_float_compare(float_predicate, x, y, "of_floats")
+            .unwrap();
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(slow);
+        let word = self.call_val(name, &[a.into(), b.into()]);
+        let general = self.is_true(word);
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i1_t, "flag").unwrap();
+        phi.add_incoming(&[(&quick, fast), (&of_floats, floats_bb), (&general, slow)]);
+        phi.as_basic_value().into_int_value()
+    }
+
+    /// `a + b`, `a - b`, `a * b` or `a / b`: two Ints here, on their words (an
+    /// Int `n` is the word `2n + 1`, and overflow wraps as the runtime's
+    /// does); two Floats here, as doubles; anything else in the runtime. `/`
+    /// has no case for Ints: its answer is a Float.
+    fn arith(&mut self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+        let name = match op {
+            PrimOp::Add => "rt_add",
+            PrimOp::Sub => "rt_sub",
+            PrimOp::Mul => "rt_mul",
+            _ => "rt_fdiv",
+        };
+        let other = self.block("not_ints");
+        let floats_bb = self.block("floats");
+        let boxed = self.block("boxed");
+        let slow = self.block("numbers");
+        let merge = self.block("arith");
+        let mut incoming: Vec<(IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
+
+        if op == PrimOp::FDiv {
+            self.builder.build_unconditional_branch(other).unwrap();
+        } else {
+            let ints = self.both_ints(a, b);
+            let fast = self.block("ints");
+            self.builder.build_conditional_branch(ints, fast, other).unwrap();
+            self.builder.position_at_end(fast);
+            let one = self.i64_t.const_int(1, false);
+            let quick = match op {
+                // (2x + 1) + (2y + 1) - 1
+                PrimOp::Add => {
+                    let sum = self.builder.build_int_add(a, b, "sum").unwrap();
+                    self.builder.build_int_sub(sum, one, "add").unwrap()
+                }
+                // (2x + 1) - (2y + 1) + 1
+                PrimOp::Sub => {
+                    let difference = self.builder.build_int_sub(a, b, "difference").unwrap();
+                    self.builder.build_int_add(difference, one, "sub").unwrap()
+                }
+                // x * 2y + 1
+                _ => {
+                    let x = self.builder.build_right_shift(a, one, true, "x").unwrap();
+                    let twice_y = self.builder.build_int_sub(b, one, "twice_y").unwrap();
+                    let product = self.builder.build_int_mul(x, twice_y, "product").unwrap();
+                    self.builder.build_int_add(product, one, "mul").unwrap()
+                }
+            };
+            self.builder.build_unconditional_branch(merge).unwrap();
+            incoming.push((quick, fast));
+        }
+
+        self.builder.position_at_end(other);
+        let floats = self.both_floats(a, b);
+        self.builder.build_conditional_branch(floats, floats_bb, slow).unwrap();
+
+        self.builder.position_at_end(floats_bb);
+        let (x, y) = (self.float_of_word(a), self.float_of_word(b));
+        let result = match op {
+            PrimOp::Add => self.builder.build_float_add(x, y, "fadd").unwrap(),
+            PrimOp::Sub => self.builder.build_float_sub(x, y, "fsub").unwrap(),
+            PrimOp::Mul => self.builder.build_float_mul(x, y, "fmul").unwrap(),
+            _ => self.builder.build_float_div(x, y, "fdiv").unwrap(),
+        };
+        let (word, fits) = self.word_of_float(result);
+        self.builder.build_conditional_branch(fits, merge, boxed).unwrap();
+        incoming.push((word, floats_bb));
+
+        // A result that is not its own word (an infinity, a NaN, -0.0, a
+        // magnitude far from 1): the runtime allocates it.
+        self.builder.position_at_end(boxed);
+        let allocated = self.call_val("rt_float", &[result.into()]);
+        self.builder.build_unconditional_branch(merge).unwrap();
+        incoming.push((allocated, boxed));
+
+        self.builder.position_at_end(slow);
+        let general = self.call_val(name, &[a.into(), b.into()]);
+        self.builder.build_unconditional_branch(merge).unwrap();
+        incoming.push((general, slow));
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i64_t, "number").unwrap();
+        for (value, block) in &incoming {
+            phi.add_incoming(&[(value, *block)]);
+        }
+        phi.as_basic_value().into_int_value()
+    }
+
     fn prim(&mut self, op: PrimOp, args: &[Expr]) -> Option<IntValue<'ctx>> {
         // `&&` and `||` short-circuit: the right side is only evaluated
         // when the left does not already decide the result.
         if matches!(op, PrimOp::And | PrimOp::Or) {
             let slot = self.alloca("bool");
             let left = self.gen(&args[0])?;
-            let flag = self.call_bool("rt_is_true", &[left.into()]);
+            let flag = self.is_true(left);
             let eval_right = self.block("right");
             let decided = self.block("decided");
             let merge = self.block("merge");
@@ -1449,6 +1724,32 @@ impl<'ctx> Codegen<'ctx> {
             return Some(
                 self.builder
                     .build_load(self.i64_t, slot, "b")
+                    .unwrap()
+                    .into_int_value(),
+            );
+        }
+
+        // Two Ints or two Floats are the common case of arithmetic and of a
+        // comparison, and nearly every one of either is its own value word:
+        // those are done here, in a few instructions, and only other
+        // operands call the runtime.
+        if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::FDiv) {
+            let a = self.gen(&args[0])?;
+            let b = self.gen(&args[1])?;
+            return Some(self.arith(op, a, b));
+        }
+        if matches!(
+            op,
+            PrimOp::Eq | PrimOp::NotEq | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
+        ) {
+            let a = self.gen(&args[0])?;
+            let b = self.gen(&args[1])?;
+            let flag = self.compare(op, a, b);
+            let yes = self.foreign("rt_true_v");
+            let no = self.foreign("rt_false_v");
+            return Some(
+                self.builder
+                    .build_select(flag, yes, no, "bool")
                     .unwrap()
                     .into_int_value(),
             );

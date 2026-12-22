@@ -4446,3 +4446,153 @@ main =
 "#,
     );
 }
+
+#[test]
+fn floats_of_every_size() {
+    // The native back end keeps a Float in its value word when the number's
+    // exponent allows, and on the heap otherwise: zero, the infinities, NaN
+    // and magnitudes far from 1 are on one side of that line or the other,
+    // and arithmetic and comparisons go between the two forms.
+    assert_str_prog(
+        "floats_every_size",
+        r#"module Test exposing (main)
+
+
+show : Float -> String
+show x =
+    if isNaN x then
+        "nan"
+
+    else if isInfinite x then
+        if x > 0 then
+            "inf"
+
+        else
+            "-inf"
+
+    else
+        String.fromFloat x
+
+
+flag : Bool -> String
+flag b =
+    if b then
+        "T"
+
+    else
+        "F"
+
+
+samples : List Float
+samples =
+    [ 0, 1, -1, 0.5, -0.5, 3.25, 1.0e10, -1.0e10, 1.0e-10, 1.0e76, 1.0e78, -1.0e78, 1.0e-76, 1.0e-78, 1.0e150, 1.0e-150, 1.0e300, -1.0e300, 1.0e-300, 5.0e-324, 1.7976931348623157e308 ]
+
+
+scale : Float -> Int -> Float
+scale x n =
+    if n <= 0 then
+        x
+
+    else
+        scale (x * 1024) (n - 1)
+
+
+shrink : Float -> Int -> Float
+shrink x n =
+    if n <= 0 then
+        x
+
+    else
+        shrink (x / 1024) (n - 1)
+
+
+main : String
+main =
+    let
+        nan =
+            0 / 0
+
+        inf =
+            1 / 0
+
+        negZero =
+            negate 0.0
+    in
+    String.join "|"
+        [ String.join "," (List.map show samples)
+        , String.join "," (List.map (\x -> show (x * x)) samples)
+        , String.join "," (List.map (\x -> show (x + 1)) samples)
+        , String.join "," (List.map (\x -> show (1 / x)) samples)
+        , String.join "," (List.map (\x -> show (x - x)) samples)
+        , String.join "," (List.map (\x -> show (sqrt (abs x))) samples)
+        , String.join "," (List.map show (List.sort samples))
+        , String.join "," (List.map (\x -> flag (x < 1.0e77) ++ flag (x >= 1.0e-77) ++ flag (x == 1.0e78) ++ flag (x /= 0)) samples)
+        , String.join "," (List.map (\n -> show (scale 1.5 n)) [ 0, 1, 20, 25, 26, 60, 102, 103 ])
+        , String.join "," (List.map (\n -> show (shrink 1.5 n)) [ 0, 1, 20, 25, 26, 60, 107, 108 ])
+        , String.join "," (List.map (\n -> show (shrink (scale -2.5 n) n)) [ 0, 1, 20, 25, 26, 60, 102 ])
+        , show nan ++ show inf ++ show (negate inf) ++ show (inf - inf) ++ show (inf * 0) ++ show (1 / negZero)
+        , flag (nan < 1) ++ flag (nan <= 1) ++ flag (nan > 1) ++ flag (nan >= 1) ++ flag (nan == nan) ++ flag (nan /= nan)
+        , flag (1 < nan) ++ flag (1 <= nan) ++ flag (1 > nan) ++ flag (1 >= nan) ++ flag (nan == 1) ++ flag (nan /= 1)
+        , flag (inf > 1.0e300) ++ flag (negate inf < -1.0e300) ++ flag (inf == inf) ++ flag (negZero == 0) ++ flag (negZero < 0)
+        , flag (1.0e300 < 1.0e301) ++ flag (1.0e-300 > 0) ++ flag (5.0e-324 > 0) ++ flag (1.0e300 == 1.0e300) ++ flag (-1.0e300 < 1.0e-300)
+        , show (toFloat (round 2.5)) ++ show (toFloat (floor -2.5)) ++ show (toFloat 7 / 2) ++ show (2 * 3.5) ++ show (3.5 - 4)
+        , show (List.sum samples) ++ show (List.foldl max -1 samples) ++ show (List.foldl min 1 samples)
+        , show (Maybe.withDefault 0 (List.maximum samples)) ++ show (Maybe.withDefault 0 (List.minimum samples))
+        , String.fromInt (List.length (List.filter (\x -> x > 0) samples)) ++ flag (List.member 1.0e150 samples) ++ flag (List.member 2 samples)
+        , show (1.0e200 * 1.0e200) ++ show (1.0e-200 * 1.0e-200) ++ show (-1.0e200 * 1.0e200) ++ show (1.0e200 / 1.0e-200)
+        , show (clamp 0 1 1.0e300) ++ show (clamp 0 1 -1.0e300) ++ show (abs -1.0e300) ++ show (negate 1.0e-300)
+        ]
+"#,
+    );
+}
+
+#[test]
+fn floats_through_generic_code() {
+    // Floats where the runtime does not know it has one until it looks:
+    // as keys, in equality of structures, through Debug.toString and JSON.
+    assert_str_prog(
+        "floats_generic",
+        r#"module Test exposing (main)
+
+import Dict
+import Json.Decode as D
+import Json.Encode as E
+import Set
+
+
+values : List Float
+values =
+    [ 2.5, -1.0e300, 0, 1.0e-300, 1.0e300, -2.5, 0.1, 1.0e90, -1.0e-90, 7 ]
+
+
+main : String
+main =
+    let
+        dict =
+            Dict.fromList (List.indexedMap (\i x -> ( x, i )) values)
+
+        set =
+            Set.fromList (values ++ List.map (\x -> x * 1) values)
+    in
+    String.join "|"
+        [ Debug.toString values
+        , Debug.toString ( 1.5, -1.0e300, [ Just 1.0e-300, Nothing ] )
+        , Debug.toString { x = 0.25, y = 1.0e200, z = -0.0 }
+        , String.join "," (List.map (\( k, v ) -> String.fromFloat k ++ ":" ++ String.fromInt v) (Dict.toList dict))
+        , String.join "," (List.map String.fromFloat (Set.toList set))
+        , String.fromInt (Maybe.withDefault -1 (Dict.get 1.0e300 dict)) ++ String.fromInt (Maybe.withDefault -1 (Dict.get 0.1 dict)) ++ String.fromInt (Maybe.withDefault -1 (Dict.get 3 dict))
+        , E.encode 0 (E.list E.float values)
+        , E.encode 0 (E.object [ ( "a", E.float 1.0e-300 ), ( "b", E.float 2.5 ), ( "c", E.float 1.0e21 ) ])
+        , Debug.toString (D.decodeString (D.list D.float) "[1.5, -2e300, 3e-300, 0, 4, 1e400]")
+        , Debug.toString (List.map String.toFloat [ "1.5", "-1e300", "1e-300", "abc", "0" ])
+        , Debug.toString (List.map round [ 2.5, -2.5, 1.0e15, 0.4 ]) ++ Debug.toString (List.map truncate [ 2.9, -2.9, 1.0e9 ])
+        , Debug.toString (List.map floor [ 2.5, -2.5 ]) ++ Debug.toString (List.map ceiling [ 2.5, -2.5 ])
+        , Debug.toString ([ 1.5, 1.0e300 ] == [ 1.5, 1.0e300 ]) ++ Debug.toString (( 0.5, 1.0e-300 ) == ( 0.5, 1.0e-300 )) ++ Debug.toString (Just 1.0e300 == Just 1.0e299)
+        , Debug.toString (compare 1.0e300 1.0e-300) ++ Debug.toString (compare -1.0e300 2) ++ Debug.toString (compare 0.5 0.5) ++ Debug.toString (compare [ 1.5, 2 ] [ 1.5, 1.0e300 ])
+        , Debug.toString (List.sortBy negate values) ++ Debug.toString (List.sortWith (\a b -> compare (abs a) (abs b)) values)
+        , Debug.toString (List.map (\x -> ( x ^ 2, sqrt (abs x), logBase 10 (abs x + 1) )) [ 2.5, 1.0e160, 1.0e-160 ])
+        , Debug.toString (List.map (\x -> ( min x 1, max x 1, clamp -1 1 x )) values)
+        ]
+"#,
+    );
+}
