@@ -2,16 +2,18 @@
 //! type checking and before code generation, so every backend benefits.
 //!
 //! Passes: constant folding of literal arithmetic / string concat / comparisons,
-//! `negate` of a literal, short-circuit boolean identities, and collapsing an
-//! `if` with a literally-`True`/`False` condition.
+//! `negate` of a literal, short-circuit boolean identities, collapsing an
+//! `if` with a literally-`True`/`False` condition, and a pipeline stage as the
+//! call it is (`apply_pipe`).
 //!
 //! **Type-preservation invariant** (required so the WasmGC monomorphizer, which
 //! types every node by its source `Region`, stays correct): a rewrite may only
 //! (a) splice an existing sub-expression verbatim, keeping its own region, or
 //! (b) replace a whole sub-expression with a new literal stamped with *that
-//! sub-expression's* region. Both keep `node_types[region]` valid because the
-//! replacement has the same type as what it replaced. Never invent a fresh
-//! region. (`ALM_MISSING_NODE=1` flags any violation during a WasmGC build.)
+//! sub-expression's* region, or (c) rebuild a node from its own operands under
+//! its own region, as a form of the same type. All keep `node_types[region]`
+//! valid because the replacement has the same type as what it replaced. Never
+//! invent a fresh region. (`ALM_MISSING_NODE=1` flags any violation during a WasmGC build.)
 //!
 //! `ALM_NO_SIMPLIFY=1` disables the pass (safety switch / benchmark baseline).
 
@@ -125,9 +127,42 @@ fn simplify(e: &mut can::Expr) {
         // Leaves and forms with nothing to fold.
         _ => {}
     }
+    apply_pipe(e);
     while let Some(replacement) = fold(e) {
         *e = replacement;
     }
+}
+
+/// `x |> f a` and `f a <| x` are the call `f a x`, and `x |> .field` is
+/// `x.field`, as elm's own compiler has them. Left as written, each stage of a
+/// pipeline first makes the function `f a` and then calls it: an allocation
+/// and a second call that a back end can only win back by seeing through the
+/// operator again.
+///
+/// The node keeps its region, whose type is the type of the whole
+/// application, and every operand is moved as it stands.
+fn apply_pipe(e: &mut can::Expr) {
+    use can::Expr_::*;
+    let forward = match &e.value {
+        Binop(op, home, _, _, _) if home.as_str() == "Basics" => match op.as_str() {
+            "|>" => true,
+            "<|" => false,
+            _ => return,
+        },
+        _ => return,
+    };
+    let Binop(_, _, _, l, r) = std::mem::replace(&mut e.value, Unit) else {
+        unreachable!()
+    };
+    let (func, arg) = if forward { (*r, *l) } else { (*l, *r) };
+    e.value = match func.value {
+        Call(f, mut args) => {
+            args.push(arg);
+            Call(f, args)
+        }
+        Accessor(field) => Access(Box::new(arg), Located::new(func.region, field)),
+        value => Call(Box::new(Located::new(func.region, value)), vec![arg]),
+    };
 }
 
 /// One local fold of `e`, or `None` if nothing applies. Returns a whole
