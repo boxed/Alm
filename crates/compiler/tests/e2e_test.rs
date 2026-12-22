@@ -639,6 +639,91 @@ main =
 }
 
 #[test]
+fn recursion_that_is_a_loop() {
+    // A call to itself that a function makes last, or conses onto, or has on
+    // the right of `||` or `&&`, is a jump: none of these runs out of stack,
+    // however long the list.
+    let out = run(
+        r#"map f xs =
+    case xs of
+        [] ->
+            []
+
+        x :: rest ->
+            f x :: map f rest
+
+
+keep ok xs =
+    case xs of
+        [] ->
+            []
+
+        x :: rest ->
+            if ok x then
+                x :: keep ok rest
+
+            else
+                keep ok rest
+
+
+join xs ys =
+    case xs of
+        [] ->
+            ys
+
+        x :: rest ->
+            x :: join rest ys
+
+
+between sep xs =
+    case xs of
+        x :: ((_ :: _) as rest) ->
+            x :: sep :: between sep rest
+
+        _ ->
+            xs
+
+
+has wanted xs =
+    case xs of
+        [] ->
+            False
+
+        x :: rest ->
+            x == wanted || has wanted rest
+
+
+sorted xs =
+    case xs of
+        a :: ((b :: _) as rest) ->
+            a <= b && sorted rest
+
+        _ ->
+            True
+
+
+main =
+    let
+        long =
+            List.range 1 300000
+    in
+    [ List.sum (map (\x -> x + 1) long)
+    , List.length (keep (\x -> modBy 3 x == 0) long)
+    , List.length (join long long)
+    , List.length (between 0 long)
+    , if has 300000 long then 1 else 0
+    , if has 0 long then 1 else 0
+    , if sorted long then 1 else 0
+    , if sorted (join long long) then 1 else 0
+    ]
+        |> List.map String.fromInt
+        |> String.join ","
+"#,
+    );
+    assert_eq!(out, "45000450000,100000,600000,599999,1,0,1,0");
+}
+
+#[test]
 fn concat_of_a_long_list() {
     // `List.concat` passed each inner list to `push.apply`, as that many
     // arguments: a few hundred thousand overflowed the stack.

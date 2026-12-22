@@ -5,6 +5,7 @@
 //! types, cons cells for lists, and plain objects for records.
 
 pub mod comments;
+pub(crate) mod list_cursor;
 #[cfg(feature = "native")]
 pub mod native;
 pub mod sourcemap;
@@ -15,6 +16,7 @@ use std::fmt::Write;
 
 use crate::ast::canonical as can;
 use crate::data::Name;
+use crate::generate::list_cursor::{is_self_ref, SelfRef};
 use crate::generate::sourcemap::{region_start, SourceMap};
 use crate::reporting::Region;
 
@@ -125,6 +127,8 @@ fn gen_bundle(
         cur_col: 0,
         scanned: 0,
         src_idx: None,
+        cursors: HashMap::new(),
+        cursor_fn: None,
     };
 
     write_preamble(&mut gen.out);
@@ -174,6 +178,8 @@ fn write_preamble(out: &mut String) {
         cur_col: 0,
         scanned: 0,
         src_idx: None,
+        cursors: HashMap::new(),
+        cursor_fn: None,
     };
     gen.out.push_str("(function () {\n'use strict';\n\n");
     gen.out.push_str(&runtime_source());
@@ -401,6 +407,8 @@ pub fn module_chunk(module: &can::Module) -> (String, Vec<Name>) {
         cur_col: 0,
         scanned: 0,
         src_idx: None,
+        cursors: HashMap::new(),
+        cursor_fn: None,
     };
     let exports = gen.emit_module(module, None);
     (gen.out, exports)
@@ -901,6 +909,88 @@ struct Generator {
     /// Source index of the module currently being emitted; `None` for a module
     /// with no retained source (mappings for its defs are skipped).
     src_idx: Option<u32>,
+    /// The locals in scope that are held as a list cursor (see `list_cursor`)
+    /// rather than in a JS variable of their own name.
+    cursors: HashMap<Name, CursorVar>,
+    /// The function being emitted, when some of its parameters are cursors.
+    cursor_fn: Option<CursorFn>,
+}
+
+/// A local that holds a list, kept as a cursor: the chunk in the JS variable
+/// `n` and the index into it in `o`.
+#[derive(Clone)]
+struct CursorVar {
+    n: String,
+    o: String,
+    held: Held,
+    /// `n` and `o` are variables made for this cursor, which nothing assigns
+    /// again. A parameter's are assigned when the function loops.
+    fixed: bool,
+}
+
+/// Where the list a cursor stands for is, for the uses that need it as a value.
+#[derive(Clone)]
+enum Held {
+    /// Nowhere: it is built at the one place that uses it.
+    Lazy,
+    /// In this variable from its first use on.
+    Memo(String),
+    /// In this variable, built where the cursor was bound.
+    Eager(String),
+}
+
+impl CursorVar {
+    /// The JS expression for the list this cursor stands for.
+    fn value(&self) -> String {
+        match &self.held {
+            Held::Lazy => format!("_List_at({}, {})", self.n, self.o),
+            Held::Memo(v) => format!("({v} || ({v} = _List_at({}, {})))", self.n, self.o),
+            Held::Eager(v) => v.clone(),
+        }
+    }
+}
+
+/// A function some of whose parameters are cursors.
+struct CursorFn {
+    own: list_cursor::Own,
+    /// The JS name of the entry that takes the cursors, when there is one.
+    worker: Option<String>,
+}
+
+/// What a `case` reads: its scrutinee, and the cursors already in JS variables
+/// for the lists found inside it, each known by its path.
+#[derive(Clone)]
+struct Scrutinee {
+    root: Root,
+    known: Vec<(crate::decision::Path, (String, String))>,
+}
+
+#[derive(Clone)]
+enum Root {
+    /// A JS expression that can be read any number of times.
+    Value(String),
+    Cursor(CursorVar),
+}
+
+impl Scrutinee {
+    fn value(js: &str) -> Scrutinee {
+        Scrutinee { root: Root::Value(js.to_string()), known: Vec::new() }
+    }
+
+    /// Whether the list at `path` is held as a cursor, not as a list object.
+    fn is_cursor(&self, path: &[crate::decision::Step]) -> bool {
+        match path.last() {
+            None => matches!(self.root, Root::Cursor(_)),
+            Some(step) => *step == crate::decision::Step::Tail,
+        }
+    }
+}
+
+/// A parameter of a function compiled to a loop: what a call back to the top
+/// assigns.
+enum LoopParam {
+    Plain(String),
+    Cursor(String, String),
 }
 
 impl Generator {
@@ -1126,7 +1216,15 @@ impl Generator {
 
     fn top_level_def(&mut self, def: &can::Def) {
         let var = self.global(&def.name.value);
-        let mut value = self.def_value(def, SelfRef::TopLevel);
+        // A value name never starts with `$`, so no other global is called this.
+        let worker_name = format!("{}$$c", var);
+        let (worker, mut value) = self.def_parts(def, SelfRef::TopLevel, &worker_name);
+        if let Some(mut worker) = worker {
+            worker.lead(def.name.region);
+            write!(self.out, "var {} = ", worker_name).unwrap();
+            self.flush(worker);
+            self.out.push_str(";\n");
+        }
         // The value's start maps to the definition; flush records that plus
         // every sub-expression mapping the body carries. Bytes are identical to
         // `writeln!("var {} = {};")`.
@@ -1204,36 +1302,141 @@ impl Generator {
     }
 
     /// The JS expression for a definition: a function wrapper when it has
-    /// arguments, otherwise its body.
-    fn def_value(&mut self, def: &can::Def, self_ref: SelfRef) -> Mapped {
+    /// arguments, otherwise its body. With it, when the function takes list
+    /// cursors and calls itself with one from outside tail position, the entry
+    /// that takes them, which the caller binds to `worker_name` first.
+    fn def_parts(
+        &mut self,
+        def: &can::Def,
+        self_ref: SelfRef,
+        worker_name: &str,
+    ) -> (Option<Mapped>, Mapped) {
+        let named = Some((&def.name.value, self_ref, worker_name));
         if !def.args.is_empty() {
-            return self.function_named(Some((&def.name.value, self_ref)), &def.args, &def.body);
+            return self.function_named(named, &def.args, &def.body);
         }
         // `f = \a b -> ...` still gets tail-call optimization.
         if let can::Expr_::Lambda(args, body) = &def.body.value {
-            return self.function_named(Some((&def.name.value, self_ref)), args, body);
+            return self.function_named(named, args, body);
         }
-        self.expr(&def.body)
+        (None, self.expr(&def.body))
     }
 
     fn function(&mut self, args: &[can::Pattern], body: &can::Expr) -> Mapped {
-        self.function_named(None, args, body)
+        self.function_named(None, args, body).1
     }
 
     /// Generate a function. When `self_ref` is given and the body contains
     /// tail calls to itself, compile the recursion into a `while` loop —
     /// the port of Elm's TailDef optimization.
+    ///
+    /// A parameter the function walks down as a list (see `list_cursor`) is a
+    /// cursor inside it, `xs$n` and `xs$o` for a parameter `xs`. If every call
+    /// that steps it is a jump back to the top, the cursor is two locals of the
+    /// one function. Otherwise the function is two: the first of the pair
+    /// returned takes the cursors, and the second, the function everyone else
+    /// calls, makes them from the lists it is given.
     fn function_named(
         &mut self,
-        self_ref: Option<(&Name, SelfRef)>,
+        self_ref: Option<(&Name, SelfRef, &str)>,
         args: &[can::Pattern],
         body: &can::Expr,
-    ) -> Mapped {
+    ) -> (Option<Mapped>, Mapped) {
+        let arity = args.len();
+        let is_tail_recursive = self_ref
+            .as_ref()
+            .is_some_and(|(name, self_ref, _)| has_self_tail_call(name, *self_ref, arity, body));
+        // `x :: f rest` in tail position goes round the loop too, having put
+        // `x` at the end of the list the loop is building.
+        let modulo_cons = list_cursor::modulo_cons_enabled()
+            && self_ref
+                .as_ref()
+                .is_some_and(|(name, self_ref, _)| has_cons_tail_call(name, *self_ref, arity, body));
+        let plan = self_ref.as_ref().and_then(|(name, self_ref, _)| {
+            list_cursor::plan(name, *self_ref, args, body, modulo_cons)
+        });
+        let has_worker = plan.as_ref().is_some_and(|plan| plan.worker);
+        let looping = is_tail_recursive || modulo_cons;
+
+        // A nested function sees the locals of this one as plain variables.
+        let outer_cursors = std::mem::take(&mut self.cursors);
+        let outer_fn = self.cursor_fn.take();
+        if let (Some(plan), Some((name, self_ref, worker_name))) = (&plan, &self_ref) {
+            self.cursor_fn = Some(CursorFn {
+                own: list_cursor::Own {
+                    name: (*name).clone(),
+                    kind: *self_ref,
+                    arity,
+                    positions: plan.positions.clone(),
+                    worker: plan.worker,
+                    modulo_cons,
+                },
+                worker: plan.worker.then(|| worker_name.to_string()),
+            });
+        }
+
+        // `outer` is what the function everyone calls takes, `params` what the
+        // body is written against. They differ only when there is a worker.
+        let mut outer = Vec::new();
         let mut params = Vec::new();
+        let mut handed_on = Vec::new();
+        let mut loop_params = Vec::new();
+        let mut before_loop = String::new();
         let mut prelude = String::new();
-        for arg in args {
+        for (i, arg) in args.iter().enumerate() {
             match &arg.value {
-                can::Pattern_::Var(name) => params.push(sanitize(name)),
+                can::Pattern_::Var(name)
+                    if plan.as_ref().is_some_and(|plan| plan.positions.contains(&i)) =>
+                {
+                    let js = sanitize(name);
+                    let (n, o) = (format!("{}$n", js), format!("{}$o", js));
+                    let own = self.cursor_fn.as_ref().map(|f| &f.own);
+                    let uses = list_cursor::uses(name, body, true, own);
+                    let held = if uses.captured {
+                        write!(prelude, "let {} = _List_at({}, {}); ", js, n, o).unwrap();
+                        Held::Eager(js.clone())
+                    } else if uses.value >= 2 {
+                        write!(prelude, "let {}$v; ", js).unwrap();
+                        Held::Memo(format!("{}$v", js))
+                    } else {
+                        Held::Lazy
+                    };
+                    if has_worker {
+                        outer.push(js.clone());
+                        handed_on.push(format!("{js}, {js}.o"));
+                        params.push(n.clone());
+                        params.push(o.clone());
+                    } else {
+                        outer.push(n.clone());
+                        params.push(n.clone());
+                        write!(before_loop, "let {} = {}.o; ", o, n).unwrap();
+                    }
+                    loop_params.push(LoopParam::Cursor(n.clone(), o.clone()));
+                    self.cursors
+                        .insert(name.clone(), CursorVar { n, o, held, fixed: false });
+                }
+                // A function made inside a loop has to see the parameter as it
+                // was on that turn, and a JS closure sees the variable, which the
+                // loop assigns. So a parameter such a function uses is copied on
+                // every turn into a variable of that turn's own.
+                can::Pattern_::Var(name)
+                    if looping && list_cursor::uses(name, body, true, None).captured =>
+                {
+                    let js = sanitize(name);
+                    let param = format!("{}$p", js);
+                    write!(prelude, "let {} = {}; ", js, param).unwrap();
+                    outer.push(param.clone());
+                    handed_on.push(param.clone());
+                    params.push(param.clone());
+                    loop_params.push(LoopParam::Plain(param));
+                }
+                can::Pattern_::Var(name) => {
+                    let js = sanitize(name);
+                    outer.push(js.clone());
+                    handed_on.push(js.clone());
+                    params.push(js.clone());
+                    loop_params.push(LoopParam::Plain(js));
+                }
                 _ => {
                     let temp = self.fresh_temp();
                     let mut bindings = Vec::new();
@@ -1241,26 +1444,28 @@ impl Generator {
                     for (name, path) in bindings {
                         write!(prelude, "let {} = {}; ", sanitize(&name), path).unwrap();
                     }
-                    params.push(temp);
+                    outer.push(temp.clone());
+                    handed_on.push(temp.clone());
+                    params.push(temp.clone());
+                    loop_params.push(LoopParam::Plain(temp));
                 }
             }
         }
-        let arity = params.len();
-
-        let is_tail_recursive = self_ref
-            .as_ref()
-            .is_some_and(|(name, self_ref)| {
-                has_self_tail_call(name, *self_ref, arity, body)
-            });
 
         // Build the body as a Mapped so sub-expression positions survive.
         let mut body_js = Mapped::default();
-        if is_tail_recursive {
-            let (name, self_kind) = self_ref.unwrap();
+        body_js.push_str(&before_loop);
+        if looping {
+            let (name, self_kind, _) = self_ref.unwrap();
+            let onto = modulo_cons.then(|| self.fresh_temp());
+            if let Some(onto) = &onto {
+                body_js.push_str(&format!("let {} = []; ", onto));
+            }
             let tail = Tail::Loop {
                 name: name.clone(),
                 self_kind,
-                params: params.clone(),
+                params: loop_params,
+                onto,
             };
             body_js.push_str("while (true) { ");
             body_js.push_str(&prelude);
@@ -1270,6 +1475,8 @@ impl Generator {
             body_js.push_str(&prelude);
             body_js.push(self.stmts(body, &Tail::Return));
         }
+        self.cursors = outer_cursors;
+        self.cursor_fn = outer_fn;
 
         // Give the function expression a name, so a stack frame says what it is
         // rather than `(anonymous)`. A multi-argument definition is emitted as
@@ -1285,20 +1492,34 @@ impl Generator {
         // name, so naming that one would shadow the curried binding with the raw
         // function and break its arity — those stay anonymous.
         let name = match self_ref {
-            Some((name, SelfRef::TopLevel)) => format!("{} ", sanitize(name)),
+            Some((name, SelfRef::TopLevel, _)) => format!("{} ", sanitize(name)),
             _ => String::new(),
+        };
+        let curried = |inner: Mapped| {
+            if arity == 1 {
+                inner
+            } else {
+                let mut wrapped = Mapped::raw(format!("F{}(", arity));
+                wrapped.push(inner);
+                wrapped.push_str(")");
+                wrapped
+            }
         };
         let mut inner = Mapped::raw(format!("function {}({}) {{ ", name, params.join(", ")));
         inner.push(body_js);
         inner.push_str(" }");
-        if arity == 1 {
-            inner
-        } else {
-            let mut wrapped = Mapped::raw(format!("F{}(", arity));
-            wrapped.push(inner);
-            wrapped.push_str(")");
-            wrapped
+        if !has_worker {
+            return (None, curried(inner));
         }
+        let worker_name = self_ref.unwrap().2;
+        let entry = Mapped::raw(format!(
+            "function {}({}) {{ return {}({}); }}",
+            name,
+            outer.join(", "),
+            worker_name,
+            handed_on.join(", ")
+        ));
+        (Some(inner), curried(entry))
     }
 
     // STATEMENTS — function bodies are statements so that `if`, `case`,
@@ -1338,7 +1559,21 @@ impl Generator {
                 // different — and it keeps the name you wrote in the debugger,
                 // instead of filling the scope with `_v476` for something already
                 // called `msg`, or `model.shared`.
-                let (temp, mut out) = match reusable_path(scrutinee) {
+                if case_opt_enabled() {
+                    let held = match &scrutinee.value {
+                        VarLocal(name) => self.cursors.get(name).cloned(),
+                        _ => None,
+                    };
+                    if let Some(cursor) = held {
+                        let patterns: Vec<can::Pattern> =
+                            branches.iter().map(|(p, _)| p.clone()).collect();
+                        if let Some(tree) = crate::decision::compile(&patterns) {
+                            let read = Scrutinee { root: Root::Cursor(cursor), known: Vec::new() };
+                            return self.emit_decision(&tree, &read, branches, tail);
+                        }
+                    }
+                }
+                let (temp, mut out) = match self.reusable_path(scrutinee) {
                     Some(path) => (path, Mapped::default()),
                     None => {
                         let temp = self.fresh_temp();
@@ -1359,7 +1594,7 @@ impl Generator {
                     let patterns: Vec<can::Pattern> =
                         branches.iter().map(|(p, _)| p.clone()).collect();
                     if let Some(tree) = crate::decision::compile(&patterns) {
-                        out.push(self.emit_decision(&tree, &temp, branches, tail));
+                        out.push(self.emit_decision(&tree, &Scrutinee::value(&temp), branches, tail));
                         return out;
                     }
                 }
@@ -1386,54 +1621,154 @@ impl Generator {
                 out
             }
             Call(func, call_args) => {
-                if let Tail::Loop {
-                    name,
-                    self_kind,
-                    params,
-                } = tail
-                {
+                if let Tail::Loop { name, self_kind, params, .. } = tail {
                     if is_self_ref(func, name, *self_kind) && call_args.len() == params.len() {
-                        // Compute all new arguments before reassigning.
-                        let mut out = Mapped::default();
-                        let mut temps: Vec<String> = Vec::new();
-                        for arg in call_args {
-                            // The temps are here so that assigning one parameter
-                            // cannot disturb an argument still to be read. Only
-                            // parameters are ever assigned, so an argument that is
-                            // some other local is already safe to read in place —
-                            // and one fewer `_v` in the loop's scope.
-                            if let can::Expr_::VarLocal(local) = &arg.value {
-                                let local = sanitize(local);
-                                if !params.contains(&local) {
-                                    temps.push(local);
-                                    continue;
-                                }
+                        return self.jump(call_args, params);
+                    }
+                }
+                self.give_back(expr, tail)
+            }
+            // `a || f x`, with the call the function calling itself: if `a`
+            // settles it there is the answer, and otherwise what is left is
+            // the call, a jump. Likewise `&&`.
+            Binop(op, _, _, left, right)
+                if matches!(op.as_str(), "||" | "&&")
+                    && matches!(tail, Tail::Loop { name, self_kind, params, .. }
+                        if has_self_tail_call(name, *self_kind, params.len(), right)) =>
+            {
+                let mut out = Mapped::raw("if (");
+                out.push(self.expr(left));
+                if op.as_str() == "||" {
+                    out.push_str(") { return true; } else { ");
+                    out.push(self.stmts(right, tail));
+                    out.push_str(" }");
+                } else {
+                    out.push_str(") { ");
+                    out.push(self.stmts(right, tail));
+                    out.push_str(" } else { return false; }");
+                }
+                out
+            }
+            Binop(..) => {
+                if let Tail::Loop { name, self_kind, params, onto: Some(onto) } = tail {
+                    let found =
+                        list_cursor::cons_onto_self(expr, name, *self_kind, params.len());
+                    if let Some((heads, call_args)) = found {
+                        // The elements go on the end of the list being built,
+                        // in the order they would have been worked out in.
+                        let mut out = Mapped::raw(format!("{}.push(", onto));
+                        for (i, head) in heads.into_iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
                             }
-                            let temp = self.fresh_temp();
-                            out.push_str(&format!("let {} = ", temp));
-                            out.push(self.expr(arg));
-                            out.push_str("; ");
-                            temps.push(temp);
+                            out.push(self.expr(head));
                         }
-                        for (param, temp) in params.iter().zip(temps) {
-                            out.push_str(&format!("{} = {}; ", param, temp));
-                        }
-                        out.push_str("continue;");
+                        out.push_str("); ");
+                        out.push(self.jump(call_args, params));
                         return out;
                     }
                 }
-                let mut out = Mapped::raw("return ");
-                out.push(self.expr(expr));
-                out.push_str(";");
-                out
+                self.give_back(expr, tail)
             }
-            _ => {
-                let mut out = Mapped::raw("return ");
+            _ => self.give_back(expr, tail),
+        }
+    }
+
+    /// The statement that ends a function with the value of `expr`. In a
+    /// function that has been building a list on its way round the loop (see
+    /// `cons_onto_self`), that list goes in front of it.
+    fn give_back(&mut self, expr: &can::Expr, tail: &Tail) -> Mapped {
+        let mut out = Mapped::raw("return ");
+        match tail {
+            Tail::Loop { onto: Some(onto), .. } => {
+                out.push_str(&format!("_List_fromArrayOnto({}, ", onto));
                 out.push(self.expr(expr));
-                out.push_str(";");
-                out
+                out.push_str(")");
+            }
+            _ => out.push(self.expr(expr)),
+        }
+        out.push_str(";");
+        out
+    }
+
+    /// A call the function makes to itself from tail position, as a jump back
+    /// to the top of its loop: the parameters assigned, then `continue`.
+    fn jump(&mut self, call_args: &[can::Expr], params: &[LoopParam]) -> Mapped {
+        // Compute all new arguments before reassigning.
+        let mut out = Mapped::default();
+        let mut assign = String::new();
+        let is_param = |js: &str| {
+            params.iter().any(|p| match p {
+                LoopParam::Plain(p) => p == js,
+                LoopParam::Cursor(n, o) => n == js || o == js,
+            })
+        };
+        for (arg, param) in call_args.iter().zip(params) {
+            let held = match &arg.value {
+                can::Expr_::VarLocal(local) => self.cursors.get(local).cloned(),
+                _ => None,
+            };
+            match (param, held) {
+                // The temps are here so that assigning one parameter
+                // cannot disturb an argument still to be read. Only
+                // parameters are ever assigned, so an argument that is
+                // some other local is already safe to read in place —
+                // and one fewer `_v` in the loop's scope.
+                (LoopParam::Plain(param), None) => {
+                    if let can::Expr_::VarLocal(local) = &arg.value {
+                        let local = sanitize(local);
+                        // The parameter handed on as it is.
+                        if local == *param {
+                            continue;
+                        }
+                        if !is_param(&local) {
+                            write!(assign, "{} = {}; ", param, local).unwrap();
+                            continue;
+                        }
+                    }
+                    let temp = self.fresh_temp();
+                    out.push_str(&format!("let {} = ", temp));
+                    out.push(self.expr(arg));
+                    out.push_str("; ");
+                    write!(assign, "{} = {}; ", param, temp).unwrap();
+                }
+                (LoopParam::Plain(param), Some(_)) => {
+                    let temp = self.fresh_temp();
+                    out.push_str(&format!("let {} = ", temp));
+                    out.push(self.expr(arg));
+                    out.push_str("; ");
+                    write!(assign, "{} = {}; ", param, temp).unwrap();
+                }
+                // The cursor the parameter already is.
+                (LoopParam::Cursor(n, o), Some(held))
+                    if held.n == *n && held.o == *o => {}
+                (LoopParam::Cursor(n, o), Some(held)) if held.fixed => {
+                    write!(assign, "{} = {}; {} = {}; ", n, held.n, o, held.o)
+                        .unwrap();
+                }
+                (LoopParam::Cursor(n, o), Some(held)) => {
+                    let (tn, to) = (self.fresh_temp(), self.fresh_temp());
+                    out.push_str(&format!(
+                        "let {} = {}, {} = {}; ",
+                        tn, held.n, to, held.o
+                    ));
+                    write!(assign, "{} = {}; {} = {}; ", n, tn, o, to).unwrap();
+                }
+                // A list from anywhere else: its cursor is itself
+                // and the index it starts at.
+                (LoopParam::Cursor(n, o), None) => {
+                    let temp = self.fresh_temp();
+                    out.push_str(&format!("let {} = ", temp));
+                    out.push(self.expr(arg));
+                    out.push_str("; ");
+                    write!(assign, "{} = {}; {} = {}.o; ", n, temp, o, temp)
+                        .unwrap();
+                }
             }
         }
+        out.push_str(&assign);
+        out.push_str("continue;");
+        out
     }
 
     /// Compile a `case` as a `switch` when every branch dispatches on one shared
@@ -1552,14 +1887,14 @@ impl Generator {
     fn emit_decision(
         &mut self,
         tree: &crate::decision::Tree,
-        root: &str,
+        read: &Scrutinee,
         branches: &[(can::Pattern, can::Expr)],
         tail: &Tail,
     ) -> Mapped {
         let counts = crate::decision::leaf_counts(tree, branches.len());
         let shared: Vec<usize> = (0..branches.len()).filter(|&b| counts[b] > 1).collect();
         if shared.is_empty() {
-            return self.emit_dtree(tree, root, branches, tail, &std::collections::HashMap::new());
+            return self.emit_dtree(tree, read, branches, tail, &std::collections::HashMap::new());
         }
         // A label per shared branch, plus its (identical) leaf bindings.
         let mut labels: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
@@ -1575,15 +1910,162 @@ impl Generator {
         for &b in shared.iter().rev() {
             out.push_str(&format!("{}: {{ ", labels[&b]));
         }
-        out.push(self.emit_dtree(tree, root, branches, tail, &labels));
+        out.push(self.emit_dtree(tree, read, branches, tail, &labels));
         for &b in &shared {
             out.push_str(" } "); // close this branch's block; its body follows
-            for (name, path) in &binds[&b] {
-                out.push_str(&format!("let {} = {}; ", sanitize(name), path_expr(root, path)));
-            }
-            out.push(self.stmts(&branches[b].1, tail));
+            // Out here nothing the tree worked out on its way down is in scope.
+            let mut read = read.clone();
+            out.push(self.leaf(&binds[&b], &mut read, &branches[b].1, tail));
         }
         out
+    }
+
+    /// The end of a path through a decision tree: the branch's variables bound
+    /// to their places in the scrutinee, then the branch.
+    ///
+    /// A variable bound to the tail of a list is where a cursor pays. If the
+    /// branch only matches on it or passes it back to the function being
+    /// emitted, it is never made into a list at all.
+    fn leaf(
+        &mut self,
+        binds: &[(Name, crate::decision::Path)],
+        read: &mut Scrutinee,
+        body: &can::Expr,
+        tail: &Tail,
+    ) -> Mapped {
+        let mut out = Mapped::default();
+        let mut restore: Vec<(Name, Option<CursorVar>)> = Vec::new();
+        for (name, path) in binds {
+            let js = sanitize(name);
+            if !list_cursor::enabled() {
+                let Root::Value(root) = &read.root else { unreachable!("no cursors when off") };
+                out.push_str(&format!("let {} = {}; ", js, path_expr(root, path)));
+                continue;
+            }
+            // Whatever this name meant in a branch emitted earlier, it does not here.
+            restore.push((name.clone(), self.cursors.remove(name)));
+            if !read.is_cursor(path) {
+                let value = self.value_at(read, path, &mut out);
+                out.push_str(&format!("let {} = {}; ", js, value));
+                continue;
+            }
+            let own = self.cursor_fn.as_ref().map(|f| &f.own);
+            let uses = list_cursor::uses(name, body, matches!(tail, Tail::Loop { .. }), own);
+            if uses.cursor == 0 {
+                // Wanted as a list and nothing else: one call makes it.
+                let known = path.is_empty() || read.known.iter().any(|(p, _)| p == path);
+                let value = if known {
+                    self.value_at(read, path, &mut out)
+                } else {
+                    let before = &path[..path.len() - 1];
+                    let stepped = read.is_cursor(before)
+                        || read.known.iter().any(|(p, _)| p.as_slice() == before);
+                    if stepped {
+                        let (n, o) = self.cursor_at(read, before, &mut out);
+                        format!("_List_tailAt({}, {})", n, o)
+                    } else {
+                        format!("_List_tail({})", self.value_at(read, before, &mut out))
+                    }
+                };
+                out.push_str(&format!("let {} = {}; ", js, value));
+                continue;
+            }
+            let fixed = match (&read.root, path.is_empty()) {
+                (Root::Cursor(root), true) => root.fixed,
+                _ => true,
+            };
+            let held = if uses.captured {
+                let value = self.value_at(read, path, &mut out);
+                out.push_str(&format!("let {} = {}; ", js, value));
+                Held::Eager(js)
+            } else if uses.value >= 2 {
+                out.push_str(&format!("let {}$v; ", js));
+                Held::Memo(format!("{}$v", js))
+            } else {
+                Held::Lazy
+            };
+            let (n, o) = self.cursor_at(read, path, &mut out);
+            self.cursors.insert(name.clone(), CursorVar { n, o, held, fixed });
+        }
+        out.push(self.stmts(body, tail));
+        for (name, was) in restore.into_iter().rev() {
+            match was {
+                Some(cursor) => self.cursors.insert(name, cursor),
+                None => self.cursors.remove(&name),
+            };
+        }
+        out
+    }
+
+    /// The cursor for the list at `path`, which the tests so far have shown is
+    /// there to be read. The statements that work it out, if it is not already
+    /// in two variables, go to `out`.
+    fn cursor_at(
+        &mut self,
+        read: &mut Scrutinee,
+        path: &[crate::decision::Step],
+        out: &mut Mapped,
+    ) -> (String, String) {
+        use crate::decision::Step;
+        let Some((last, before)) = path.split_last() else {
+            return match &read.root {
+                Root::Cursor(cursor) => (cursor.n.clone(), cursor.o.clone()),
+                Root::Value(root) => (root.clone(), format!("{}.o", root)),
+            };
+        };
+        if let Some((_, cursor)) = read.known.iter().find(|(p, _)| p == path) {
+            return cursor.clone();
+        }
+        let cursor = if *last == Step::Tail {
+            // One step on: the next index, or the start of the next chunk.
+            let (from, at) = self.cursor_at(read, before, out);
+            let n = self.fresh_temp();
+            let o = format!("{}$o", n);
+            out.push_str(&format!(
+                "let {n} = {from}, {o} = {at} + 1; if ({o} === {n}.d.length) {{ {n} = {n}.b; {o} = {n}.o; }} "
+            ));
+            (n, o)
+        } else {
+            // A list that is an element or a field of something.
+            let value = self.value_at(read, path, out);
+            let n = self.fresh_temp();
+            out.push_str(&format!("let {} = {}; ", n, value));
+            let o = format!("{}.o", n);
+            (n, o)
+        };
+        read.known.push((path.to_vec(), cursor.clone()));
+        cursor
+    }
+
+    /// A JS expression for the value at `path`.
+    fn value_at(
+        &mut self,
+        read: &mut Scrutinee,
+        path: &[crate::decision::Step],
+        out: &mut Mapped,
+    ) -> String {
+        use crate::decision::Step;
+        let Some((last, before)) = path.split_last() else {
+            return match &read.root {
+                Root::Cursor(cursor) => cursor.value(),
+                Root::Value(root) => root.clone(),
+            };
+        };
+        match last {
+            // Constructor args and tuple elements are both `.a`/`.b`/... slots.
+            Step::Arg(i) | Step::Elem(i) => {
+                format!("{}.{}", self.value_at(read, before, out), field_name(*i as usize))
+            }
+            Step::Field(f) => format!("{}.{}", self.value_at(read, before, out), f),
+            Step::Head => {
+                let (n, o) = self.cursor_at(read, before, out);
+                format!("{}.d[{}]", n, o)
+            }
+            Step::Tail => {
+                let (n, o) = self.cursor_at(read, path, out);
+                format!("_List_at({}, {})", n, o)
+            }
+        }
     }
 
     /// Recursive decision-tree walker. `labels` maps a shared branch to the block
@@ -1591,7 +2073,7 @@ impl Generator {
     fn emit_dtree(
         &mut self,
         tree: &crate::decision::Tree,
-        root: &str,
+        read: &Scrutinee,
         branches: &[(can::Pattern, can::Expr)],
         tail: &Tail,
         labels: &std::collections::HashMap<usize, String>,
@@ -1603,28 +2085,39 @@ impl Generator {
                     // Shared: jump to the join point (bindings + body live there).
                     return Mapped::raw(format!("break {};", label));
                 }
-                let mut out = Mapped::default();
-                for (name, path) in binds {
-                    out.push_str(&format!(
-                        "let {} = {}; ",
-                        sanitize(name),
-                        path_expr(root, path)
-                    ));
-                }
-                out.push(self.stmts(&branches[*branch].1, tail));
-                out
+                self.leaf(binds, &mut read.clone(), &branches[*branch].1, tail)
             }
             Tree::Fail => Mapped::raw(
                 "throw new Error('Missing case branch (compiler bug: exhaustiveness checking should have caught this)');",
             ),
             Tree::Switch { path, edges, default } => {
+                // What is worked out here is in scope for everything below.
+                let mut read = read.clone();
+                let read = &mut read;
+                let mut out = Mapped::default();
+                let of_list = matches!(edges.first(), Some((Test::Cons | Test::Nil, _)));
                 // Bind the tested sub-value to a temp — unless it is the
                 // scrutinee itself (empty path), already in `root`.
-                let (d, mut out) = if path.is_empty() {
-                    (root.to_string(), Mapped::default())
+                let d = if !list_cursor::enabled() {
+                    let Root::Value(root) = &read.root else { unreachable!("no cursors when off") };
+                    if path.is_empty() {
+                        root.clone()
+                    } else {
+                        let d = self.fresh_temp();
+                        out.push_str(&format!("let {} = {}; ", d, path_expr(root, path)));
+                        d
+                    }
+                } else if of_list {
+                    // A list is tested through its cursor, whose chunk says
+                    // whether there is anything in it.
+                    self.cursor_at(read, path, &mut out).0
+                } else if path.is_empty() {
+                    self.value_at(read, path, &mut out)
                 } else {
                     let d = self.fresh_temp();
-                    (d.clone(), Mapped::raw(format!("let {} = {}; ", d, path_expr(root, path))))
+                    let value = self.value_at(read, path, &mut out);
+                    out.push_str(&format!("let {} = {}; ", d, value));
+                    d
                 };
                 // Bool dispatches on the raw value; everything else on a tag or a
                 // primitive, which a `switch` turns into a jump table.
@@ -1638,11 +2131,11 @@ impl Generator {
                     let (true_sub, false_sub) = bool_edges(edges, default);
                     out.push_str(&format!("if ({}) {{ ", d));
                     if let Some(t) = true_sub {
-                        out.push(self.emit_dtree(t, root, branches, tail, labels));
+                        out.push(self.emit_dtree(t, read, branches, tail, labels));
                     }
                     out.push_str(" } else { ");
                     if let Some(fsub) = false_sub {
-                        out.push(self.emit_dtree(fsub, root, branches, tail, labels));
+                        out.push(self.emit_dtree(fsub, read, branches, tail, labels));
                     }
                     out.push_str(" }");
                     return out;
@@ -1655,12 +2148,12 @@ impl Generator {
                 out.push_str(&format!("switch ({}) {{ ", disc));
                 for (test, sub) in edges {
                     out.push_str(&format!("case {}: {{ ", test_label(test)));
-                    out.push(self.emit_dtree(sub, root, branches, tail, labels));
+                    out.push(self.emit_dtree(sub, read, branches, tail, labels));
                     out.push_str(" } ");
                 }
                 out.push_str("default: { ");
                 match default {
-                    Some(d) => out.push(self.emit_dtree(d, root, branches, tail, labels)),
+                    Some(d) => out.push(self.emit_dtree(d, read, branches, tail, labels)),
                     None => out.push_str(
                         "throw new Error('Missing case branch (compiler bug: exhaustiveness checking should have caught this)');",
                     ),
@@ -1671,26 +2164,72 @@ impl Generator {
         }
     }
 
+    /// Where `expr` can be read from as often as wanted, if it is such a place
+    /// (see the free function of the same name). A local held as a cursor is one
+    /// only if its list is in a variable too.
+    fn reusable_path(&self, expr: &can::Expr) -> Option<String> {
+        match &expr.value {
+            can::Expr_::VarLocal(name) => match self.cursors.get(name) {
+                Some(CursorVar { held: Held::Eager(v), .. }) => Some(v.clone()),
+                Some(_) => None,
+                None => Some(sanitize(name)),
+            },
+            can::Expr_::Access(record, field) => {
+                Some(format!("{}.{}", self.reusable_path(record)?, field.value))
+            }
+            _ => None,
+        }
+    }
+
+    /// A call the function being emitted makes to itself, written as a call of
+    /// the entry that takes its cursors, when it has one and every cursor
+    /// argument is a local. Any local will do: one that is not held as a cursor
+    /// is a list, and a list is a cursor at its own index.
+    fn worker_call(&mut self, func: &can::Expr, args: &[can::Expr]) -> Option<Mapped> {
+        let cursor_fn = self.cursor_fn.as_ref()?;
+        let worker = cursor_fn.worker.clone()?;
+        let own = &cursor_fn.own;
+        if !is_self_ref(func, &own.name, own.kind) || args.len() != own.arity {
+            return None;
+        }
+        let positions = own.positions.clone();
+        if positions.iter().any(|&i| !matches!(args[i].value, can::Expr_::VarLocal(_))) {
+            return None;
+        }
+        let mut out = Mapped::raw(format!("{}(", worker));
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            match &arg.value {
+                can::Expr_::VarLocal(local) if positions.contains(&i) => {
+                    match self.cursors.get(local) {
+                        Some(cursor) => out.push_str(&format!("{}, {}", cursor.n, cursor.o)),
+                        None => {
+                            let local = sanitize(local);
+                            out.push_str(&format!("{local}, {local}.o"));
+                        }
+                    }
+                }
+                _ => out.push(self.expr(arg)),
+            }
+        }
+        out.push_str(")");
+        Some(out)
+    }
+
     fn let_decl_stmts(&mut self, decl: &can::LetDecl, out: &mut Mapped) {
         match decl {
-            can::LetDecl::Def(def) => {
-                let value = self.def_value(def, SelfRef::Local);
-                out.push_str(&format!("let {} = ", sanitize(&def.name.value)));
-                out.push(value);
-                out.push_str("; ");
-            }
+            can::LetDecl::Def(def) => self.let_def(def, out),
             can::LetDecl::Recursive(defs) => {
                 for def in defs {
-                    let value = self.def_value(def, SelfRef::Local);
-                    out.push_str(&format!("let {} = ", sanitize(&def.name.value)));
-                    out.push(value);
-                    out.push_str("; ");
+                    self.let_def(def, out);
                 }
             }
             can::LetDecl::Destruct(pattern, value) => {
                 // As with `case`: destructuring something already reachable by
                 // name reads it where it stands, rather than aliasing it first.
-                let temp = match reusable_path(value) {
+                let temp = match self.reusable_path(value) {
                     Some(path) => path,
                     None => {
                         let temp = self.fresh_temp();
@@ -1707,6 +2246,20 @@ impl Generator {
                 }
             }
         }
+    }
+
+    fn let_def(&mut self, def: &can::Def, out: &mut Mapped) {
+        let name = sanitize(&def.name.value);
+        let worker_name = format!("{}$c", name);
+        let (worker, value) = self.def_parts(def, SelfRef::Local, &worker_name);
+        if let Some(worker) = worker {
+            out.push_str(&format!("let {} = ", worker_name));
+            out.push(worker);
+            out.push_str("; ");
+        }
+        out.push_str(&format!("let {} = ", name));
+        out.push(value);
+        out.push_str("; ");
     }
 
     // EXPRESSIONS
@@ -1727,7 +2280,10 @@ impl Generator {
                     },
                 )
             }
-            VarLocal(name) => Mapped::raw(sanitize(name)),
+            VarLocal(name) => Mapped::raw(match self.cursors.get(name) {
+                Some(cursor) => cursor.value(),
+                None => sanitize(name),
+            }),
             VarTopLevel(name) => {
                 // Inside a value cycle, a reference to another value member is
                 // a call to its lazy thunk so it is forced on demand.
@@ -1770,6 +2326,11 @@ impl Generator {
                 None => self.function(args, body),
             },
             Call(func, args) => {
+                if let Some(call) = self.worker_call(func, args) {
+                    let mut call = call;
+                    call.mark(expr.region);
+                    return call;
+                }
                 let func_js = self.expr(func);
                 let arg_js: Vec<Mapped> = args.iter().map(|a| self.expr(a)).collect();
                 let mut out = Mapped::default();
@@ -1980,28 +2541,16 @@ impl Generator {
     }
 }
 
-/// How a definition refers to itself in its own body.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SelfRef {
-    TopLevel,
-    Local,
-}
-
 enum Tail {
     Return,
     Loop {
         name: Name,
         self_kind: SelfRef,
-        params: Vec<String>,
+        params: Vec<LoopParam>,
+        /// The JS array the loop is building the front of its result in, when
+        /// `x :: f rest` goes round the loop.
+        onto: Option<String>,
     },
-}
-
-fn is_self_ref(expr: &can::Expr, name: &Name, self_kind: SelfRef) -> bool {
-    match (&expr.value, self_kind) {
-        (can::Expr_::VarTopLevel(n), SelfRef::TopLevel) => n == name,
-        (can::Expr_::VarLocal(n), SelfRef::Local) => n == name,
-        _ => false,
-    }
 }
 
 /// Does the body contain a call to itself in tail position?
@@ -2027,6 +2576,28 @@ fn has_self_tail_call(name: &Name, self_kind: SelfRef, arity: usize, body: &can:
         Case(_, branches) => branches
             .iter()
             .any(|(_, b)| has_self_tail_call(name, self_kind, arity, b)),
+        Binop(op, _, _, _, right) if matches!(op.as_str(), "||" | "&&") => {
+            has_self_tail_call(name, self_kind, arity, right)
+        }
+        _ => false,
+    }
+}
+
+/// Does the body contain, in tail position, a cons onto a call to itself?
+fn has_cons_tail_call(name: &Name, self_kind: SelfRef, arity: usize, body: &can::Expr) -> bool {
+    use can::Expr_::*;
+    match &body.value {
+        Binop(..) => list_cursor::cons_onto_self(body, name, self_kind, arity).is_some(),
+        If(branches, otherwise) => {
+            branches
+                .iter()
+                .any(|(_, b)| has_cons_tail_call(name, self_kind, arity, b))
+                || has_cons_tail_call(name, self_kind, arity, otherwise)
+        }
+        Let(_, inner) => has_cons_tail_call(name, self_kind, arity, inner),
+        Case(_, branches) => branches
+            .iter()
+            .any(|(_, b)| has_cons_tail_call(name, self_kind, arity, b)),
         _ => false,
     }
 }

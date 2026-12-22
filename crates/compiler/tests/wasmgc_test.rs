@@ -45,6 +45,11 @@ fn assert_str_prog(test_name: &str, source: &str) {
 }
 
 fn assert_str_prog_impl(test_name: &str, source: &str, check_native: bool) {
+    str_prog(test_name, source, check_native);
+}
+
+/// What a `main : String` module prints, on every back end alike.
+fn str_prog(test_name: &str, source: &str, check_native: bool) -> String {
     let dir = common::test_dir("alm-wasmgc", test_name);
     let entry = dir.join("Test.elm");
     std::fs::write(&entry, source).expect("write fixture");
@@ -74,6 +79,7 @@ fn assert_str_prog_impl(test_name: &str, source: &str, check_native: bool) {
         }
     }
     assert_eq!(js, wasm_out, "JS and WasmGC backends disagree");
+    js
 }
 
 /// Compile a `main : String` module with the WasmGC backend only and assert its
@@ -4142,6 +4148,19 @@ fn lists_keep_their_representation_across_kernels() {
     // passed as a function — and then takes it apart with a pattern, which
     // traps if the list came back in the wrong form. A third of them did.
     assert_str_prog("list_boundary", include_str!("fixtures/ListBoundary.elm"));
+}
+
+#[test]
+fn lists_walked_by_hand() {
+    // A function that takes a list apart and calls itself with the rest reads
+    // it through a cursor, a chunk and an index, and never builds the rest as
+    // a list unless something wants it as one. One that conses onto its own
+    // result is a loop. The fixture walks lists every way it can think of, over
+    // lists of one chunk and of many, next to something plainer that computes
+    // the same.
+    let out = str_prog("list_walk", include_str!("fixtures/ListWalk.elm"), true);
+    assert!(!out.contains("DIFFERS"), "{out}");
+    assert_eq!(out.lines().count(), 33);
 }
 
 #[test]

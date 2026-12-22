@@ -71,7 +71,8 @@ var _Utils_Tuple0 = { $: '#0' };
 // the node is observable. Nil is `{ $: '[]' }`.
 
 var _List_LIMIT = 8192;
-var _List_Nil = { $: '[]' };
+// `o` is there so that a cursor (see `_List_at`) reads its index off any list.
+var _List_Nil = { $: '[]', o: 0 };
 // cons prepends into the head chunk's front slack IN PLACE when this list owns
 // the frontmost slot (`d.hd` tracks it), so a run of conses shares one backing
 // — amortized O(1) allocation, one chunk per up-to-_List_LIMIT elements, rather
@@ -99,6 +100,14 @@ function _List_head(xs) { return xs.d[xs.o]; }
 function _List_tail(xs) {
     var o = xs.o + 1;
     return o < xs.d.length ? { $: '::', d: xs.d, o: o, b: xs.b } : xs.b;
+}
+// Generated code walks a list with a cursor: a chunk `n` and an index `o` into
+// it, standing for the list that starts at `n.d[o]` (the empty list is
+// `_List_Nil` at 0). Stepping a cursor allocates nothing; these two make the
+// list a cursor stands for, and the tail of it, when one is wanted as a value.
+function _List_at(n, o) { return n.o === o ? n : { $: '::', d: n.d, o: o, b: n.b }; }
+function _List_tailAt(n, o) {
+    return ++o < n.d.length ? { $: '::', d: n.d, o: o, b: n.b } : n.b;
 }
 // Build a list from `arr`, ending in `tail`. A bulk build makes ONE dense chunk
 // over the whole array — no size cap, because the _List_LIMIT cap only bounds
