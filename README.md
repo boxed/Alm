@@ -273,42 +273,51 @@ its targets, with the four results checked to agree. Figures are the median of
 
 | workload | elm | alm-js | alm-wasm | alm-native |
 |---|---|---|---|---|
-| fib 35 | 47.3 ms | 49.1 ms | 47.7 ms | **27.0 ms** |
-| binary-trees d14×60 | 8.8 ms | 9.0 ms | **6.7 ms** | 18.6 ms |
-| list map 1M | 32.9 ms | 10.9 ms | **2.1 ms** | 9.7 ms |
-| list filter 1M | 23.5 ms | 8.7 ms | **2.6 ms** | 8.2 ms |
-| list fold 1M | 13.1 ms | 8.5 ms | **4.4 ms** | 7.1 ms |
-| Dict 100k build+get | 46.0 ms | 29.4 ms | **25.8 ms** | 35.5 ms |
-| mandelbrot 400² | 6.0 ms | **5.6 ms** | 5.7 ms | 54.1 ms |
-| sort 100k ints | 25.4 ms | 9.1 ms | 8.1 ms | **8.0 ms** |
-| float-list sum 1M | 58.5 ms | 23.2 ms | **3.1 ms** | 34.9 ms |
-| list cons + match 500k | 22.5 ms | 23.4 ms | **8.1 ms** | 25.9 ms |
-| list recursion 1k×500 | **9.1 ms** | 13.5 ms | 12.0 ms | 32.8 ms |
-| list append 300k | 21.9 ms | 6.6 ms | 9.1 ms | **6.0 ms** |
-| list of records 300k | 34.3 ms | 16.7 ms | **10.3 ms** | 18.2 ms |
-| list of strings 200k | 19.7 ms | 13.0 ms | **7.1 ms** | 10.8 ms |
-| list foldr cons 500k | 21.2 ms | 10.7 ms | **4.5 ms** | 14.7 ms |
-| list zip/unzip 300k | 60.3 ms | 34.2 ms | 27.2 ms | **23.4 ms** |
-| list sortBy 100k | 71.7 ms | 44.8 ms | **29.6 ms** | 59.1 ms |
-| list search 1k×2000 | 56.9 ms | **10.3 ms** | 15.0 ms | 46.1 ms |
-| list take/drop 300k | 17.1 ms | 4.7 ms | **2.0 ms** | 5.4 ms |
-| list named fns 500k | 41.6 ms | 17.0 ms | **15.7 ms** | 17.8 ms |
-| list filterMap 500k | 36.1 ms | 8.1 ms | **8.0 ms** | 10.6 ms |
-| list of lists 500k | 19.0 ms | 8.5 ms | **5.6 ms** | 5.6 ms |
+| fib 35 | 46.0 ms | 46.2 ms | 43.8 ms | **25.4 ms** |
+| binary-trees d14×60 | 8.5 ms | 8.7 ms | **6.4 ms** | 18.3 ms |
+| list map 1M | 25.4 ms | 10.8 ms | **1.9 ms** | 9.0 ms |
+| list filter 1M | 22.4 ms | 8.2 ms | **2.4 ms** | 7.9 ms |
+| list fold 1M | 13.0 ms | 8.2 ms | **4.3 ms** | 6.9 ms |
+| Dict 100k build+get | 43.8 ms | 28.3 ms | **25.4 ms** | 34.7 ms |
+| mandelbrot 400² | 5.8 ms | 5.6 ms | **5.4 ms** | 52.1 ms |
+| sort 100k ints | 24.1 ms | 8.8 ms | **7.7 ms** | **7.7 ms** |
+| float-list sum 1M | 57.8 ms | 23.1 ms | **3.4 ms** | 34.1 ms |
+| list cons + match 500k | 23.8 ms | 19.8 ms | **8.2 ms** | 8.9 ms |
+| list recursion 1k×500 | 8.8 ms | **5.6 ms** | 9.1 ms | 12.3 ms |
+| list append 300k | 21.2 ms | 8.3 ms | 8.8 ms | **5.7 ms** |
+| list of records 300k | 32.3 ms | 15.7 ms | **11.3 ms** | 17.8 ms |
+| list of strings 200k | 22.2 ms | 13.2 ms | **8.9 ms** | 10.5 ms |
+| list foldr cons 500k | 21.1 ms | 10.4 ms | **4.6 ms** | 14.0 ms |
+| list zip/unzip 300k | 59.2 ms | 34.9 ms | 26.5 ms | **22.8 ms** |
+| list sortBy 100k | 69.5 ms | 45.0 ms | **28.3 ms** | 57.2 ms |
+| list search 1k×2000 | 56.6 ms | **10.6 ms** | 15.5 ms | 45.6 ms |
+| list take/drop 300k | 16.2 ms | 4.8 ms | **1.9 ms** | 5.1 ms |
+| list named fns 500k | 43.4 ms | 16.1 ms | **14.9 ms** | 17.6 ms |
+| list filterMap 500k | 32.6 ms | 7.9 ms | **7.6 ms** | 10.0 ms |
+| list of lists 500k | 18.6 ms | 7.9 ms | **5.5 ms** | **5.5 ms** |
 
-Against elm's JavaScript, alm's JavaScript is faster on 18 of the 22 (1.96x as a
-geometric mean), its wasm-gc on 20 (3.16x) and its native code on 18 (1.55x).
+Against elm's JavaScript, alm's JavaScript is faster on 20 of the 22 (2.01x as a
+geometric mean), its wasm-gc on 21 (3.13x) and its native code on 19 (1.71x).
 
 Most of that is `List`. alm keeps a list as chunks of a dense array where elm
 has a cell per element, so the kernels (`map`, `filter`, `foldl`, `append`,
 `sort`, `take`, ...) run over arrays, and on wasm-gc a `List Int` or
-`List Float` holds its numbers unboxed. The same choice is why the rows that
-walk a list by hand are the ones alm does not win: `x :: rest` has to make a
-view of the rest of the chunk, where elm follows a pointer. `list recursion`
-(the textbook non-tail-recursive `map` and `filter`) is 1.5x slower than elm on
-JavaScript and 1.3x on wasm-gc, and `list cons + match` is level on JavaScript.
-`fib` and `binary-trees`, which touch no list, come out the same as elm's on
-JavaScript, as they should: it is the same code.
+`List Float` holds its numbers unboxed. `fib` and `binary-trees`, which touch
+no list, come out the same as elm's on JavaScript, as they should: it is the
+same code.
+
+The same choice makes walking a list by hand the hard case: the `rest` of
+`x :: rest` is not a pointer that is already there, as it is in elm, but a view
+of the remainder of a chunk. So a function that walks a list is compiled to do
+it without one. It holds the list as a cursor, a chunk and an index, and only
+makes the view where the list is wanted as a value (JavaScript and native). And
+`x :: f rest`, where `f` is the function itself and nothing is left to do after
+it, is a loop that fills the chunk the result will be, not a call (all three):
+the textbook `map`, written by hand, runs in constant stack, so on a list of a
+million elements it returns where elm's overflows. `list recursion` is that
+`map`, a `filter` and a `sum`: 1.6x elm on JavaScript, level with it on wasm-gc,
+and 1.4x slower in native code, where calling the function the `map` is given
+costs more than the walk does.
 
 Native code is the youngest of the three. Values are uniformly boxed and most
 operations call into the runtime library, which is what `mandelbrot` shows:
