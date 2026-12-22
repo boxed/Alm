@@ -2630,6 +2630,42 @@ pub unsafe extern "C" fn rt_record_set(
     }
 }
 
+/// Make `record`, whose type says it has the `n` fields `shape` names, a
+/// record of that shape: one that points to those very names, with its
+/// values in their order. Generated code asks for this where it finds a
+/// record that points to other names, which is one the runtime made (a URL,
+/// a regex match, a vector); from then on the record is read like any other
+/// of its type. Nothing can tell: the names are the same names, and a
+/// record is not changed after it is made, so what order its values are
+/// kept in is nobody's to see.
+///
+/// A record of other fields than its type gives it is a mistake of the
+/// compiler's, and says so here.
+#[no_mangle]
+pub unsafe extern "C" fn rt_record_adopt(record: u64, shape: *const *const u8, n: u64) {
+    let n = n as usize;
+    let Some((names, values)) = record_fields(record) else {
+        crash!("record: not a record");
+    };
+    if names.len() != n {
+        crash!("record: not of the shape its type gives it");
+    }
+    let shape = std::slice::from_raw_parts(shape, n);
+    let same = |a: *const u8, b: *const u8| a == b || ceq(a, b);
+    if !names.iter().zip(shape).all(|(&a, &b)| same(a, b)) {
+        // The same fields in another order.
+        let mut ordered = Vec::with_capacity(n);
+        for &name in shape {
+            match names.iter().position(|&held| same(held, name)) {
+                Some(i) => ordered.push(values[i]),
+                None => crash!("record: not of the shape its type gives it"),
+            }
+        }
+        values.copy_from_slice(&ordered);
+    }
+    *((record as usize + 8) as *mut *const *const u8) = shape.as_ptr();
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rt_record_clone(record: u64) -> u64 {
     match deref(record) {

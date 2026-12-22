@@ -4641,7 +4641,11 @@ fn records_are_their_names_and_their_values() {
     // the fields, through one that names only some, through an accessor
     // function and through a pattern; a record the runtime makes (a URL)
     // read and updated the same ways; equality of records made
-    // in different places; and `Debug.toString` of all of it.
+    // in different places; and `Debug.toString` of all of it. What is found
+    // out about a record (that it is of its shape, what a field of it is)
+    // is kept for the code that follows and no other: so records read in
+    // one arm of an `if` and after it, in a loop that makes a new one each
+    // turn, in the branches of a `case`, and on either side of `&&`.
     assert_str_prog(
         "records_shapes",
         r##"module Test exposing (main)
@@ -4742,6 +4746,72 @@ describe { name, age } =
     name ++ "/" ++ String.fromInt age
 
 
+type alias Pair =
+    { x : Int, y : Int }
+
+
+pick : Bool -> Pair -> Pair -> Int
+pick flag a b =
+    let
+        chosen =
+            if flag then
+                a
+
+            else
+                b
+    in
+    (if flag then
+        a.x
+
+     else
+        b.y
+    )
+        + chosen.x * 10
+        + a.y * 100
+        + b.x * 1000
+        + chosen.y * 10000
+
+
+walk : Int -> Pair -> Int -> Int
+walk n r acc =
+    if n <= 0 then
+        acc + r.x
+
+    else if modBy 3 n == 0 && r.y > 2 then
+        walk (n - 1) { r | y = r.x - r.y } (acc + r.y)
+
+    else
+        walk (n - 1) { r | x = r.x + r.y, y = n } (acc + r.y * 2)
+
+
+viaCase : Maybe Pair -> Pair -> Int
+viaCase maybe d =
+    case maybe of
+        Just r ->
+            r.x + d.y * 10 + (if r.y > d.x || r.x > 3 then r.y else d.x) * 100
+
+        Nothing ->
+            d.x + (if d.y > 0 && d.x > 3 then d.y else d.x) * 10
+
+
+urlBits : Bool -> Url.Url -> String
+urlBits flag url =
+    (if flag then
+        url.host
+
+     else
+        ""
+    )
+        ++ url.path
+        ++ (if String.isEmpty url.host && flag then
+                "?"
+
+            else
+                url.host
+           )
+        ++ Maybe.withDefault "-" url.query
+
+
 ints : List Int -> String
 ints items =
     String.join "," (List.map String.fromInt items)
@@ -4768,6 +4838,8 @@ terms =
     , \_ -> String.join " " [ named { name = "a" }, named { name = "b", age = 3 }, named { zebra = 1, name = "c", apple = 2 }, named (renamed "re" { name = "d", id = 9 }), Debug.toString (renamed "x" { name = "y" }), Debug.toString (renamed "x" { aa = 1, name = "y", zz = 2 }) ]
     , \_ -> Debug.toString (older { name = "n", age = 1 }) ++ Debug.toString (older { name = "n", age = 1, extra = [ 1.5 ] }) ++ describe (older { age = 41, name = "m" }) ++ " " ++ String.join "," (List.map .name [ { name = "p", age = 1 }, { age = 2, name = "q" } ]) ++ " " ++ ints (List.map .age [ { name = "p", age = 1 }, older { age = 2, name = "q" } ])
     , \_ -> Debug.toString [ { x = 1, y = 2 } == { y = 2, x = 1 }, { x = 1, y = 2 } == { x = 1, y = 3 }, start 3 == start 3, start 3 == start 4, step (start 3) == step (start 3), { p = { q = [ 1 ] } } == { p = { q = [ 1 ] } }, {} == {} ]
+    , \_ -> ints [ pick True { x = 1, y = 2 } { x = 3, y = 4 }, pick False { x = 1, y = 2 } { x = 3, y = 4 }, walk 10 { x = 1, y = 1 } 0, walk 31 { y = 5, x = 2 } 7, viaCase (Just { x = 1, y = 2 }) { x = 3, y = 4 }, viaCase (Just { x = 5, y = 0 }) { x = 3, y = 4 }, viaCase Nothing { x = 3, y = 4 }, viaCase Nothing { x = 5, y = 6 } ]
+    , \_ -> String.join " " (List.filterMap (Maybe.map (\url -> urlBits True url ++ "|" ++ urlBits False url ++ "|" ++ urlBits True { url | host = "" })) [ Url.fromString "http://a.b/c?d", Url.fromString "https://e/f", Url.fromString "nope" ])
     , \_ ->
         case Url.fromString "https://example.com:8042/over/there?name=ferret#nose" of
             Just url ->

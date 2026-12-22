@@ -702,6 +702,32 @@ enum Binding<'ctx> {
     Both(IntValue<'ctx>, FloatValue<'ctx>),
 }
 
+/// What generated code has found out about the records it holds, where it
+/// is: that one is of a shape (the names it points to are the ones its type
+/// gives it), and what a field of one is. A record never changes, so what
+/// was found out of one stays so; what is asked is only whether the finding
+/// out came before, on every way here.
+#[derive(Default, Clone)]
+struct Known<'ctx> {
+    shapes: HashMap<IntValue<'ctx>, PointerValue<'ctx>>,
+    fields: HashMap<(IntValue<'ctx>, u32), IntValue<'ctx>>,
+}
+
+impl<'ctx> Known<'ctx> {
+    fn is_empty(&self) -> bool {
+        self.shapes.is_empty() && self.fields.is_empty()
+    }
+
+    /// Room for one more thing to know: not much is kept, since all of it
+    /// is copied wherever the code forks.
+    fn room(&mut self) {
+        if self.shapes.len() + self.fields.len() >= 96 {
+            self.shapes.clear();
+            self.fields.clear();
+        }
+    }
+}
+
 struct Codegen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
@@ -753,6 +779,14 @@ struct Codegen<'ctx> {
     /// records are made and read here at all (`ALM_NO_INLINE_RECORD`).
     alloc_fn: Option<FunctionValue<'ctx>>,
     inline_record: bool,
+    /// What is known of the records in hand where code is being generated
+    /// (`known`), for the block `known_in`, and what has been said to hold
+    /// where each of some blocks begins (`carry_to`). `ALM_NO_KNOWN_RECORD`
+    /// has nothing remembered.
+    known: Known<'ctx>,
+    known_in: Option<inkwell::basic_block::BasicBlock<'ctx>>,
+    carried: HashMap<inkwell::basic_block::BasicBlock<'ctx>, Known<'ctx>>,
+    know_records: bool,
 
     // Per-function state.
     cur_fn: Option<FunctionValue<'ctx>>,
@@ -797,6 +831,10 @@ impl<'ctx> Codegen<'ctx> {
             shapes: HashMap::new(),
             alloc_fn: None,
             inline_record: std::env::var_os("ALM_NO_INLINE_RECORD").is_none(),
+            known: Known::default(),
+            known_in: None,
+            carried: HashMap::new(),
+            know_records: std::env::var_os("ALM_NO_KNOWN_RECORD").is_none(),
             cur_fn: None,
             locals: HashMap::new(),
             slots: Vec::new(),
@@ -837,6 +875,7 @@ impl<'ctx> Codegen<'ctx> {
             ("rt_record_clone", Value, &[Val]),
             ("rt_record_replace", Void, &[Val, P, Val]),
             ("rt_access", Value, &[Val, P]),
+            ("rt_record_adopt", Void, &[Val, P, Val]),
             ("rt_access_at", Value, &[Val, P, P]),
             ("rt_record_replace_at", Void, &[Val, P, Val, P]),
             ("rt_ctor_arg", Value, &[Val, I32]),
@@ -1136,6 +1175,9 @@ impl<'ctx> Codegen<'ctx> {
         otherwise: Option<FunctionValue<'ctx>>,
     ) {
         self.cur_fn = Some(fv);
+        self.known = Known::default();
+        self.known_in = None;
+        self.carried.clear();
         self.locals.clear();
         self.slots.clear();
         self.steady.clear();
@@ -1228,6 +1270,86 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     // HELPERS
+
+    /// What is known of records where code is being generated now. It is
+    /// known of the block being written, from where it was found out to the
+    /// end of that block; a block begins with nothing known unless it was
+    /// said what holds there (`carry_to`).
+    fn known(&mut self) -> &mut Known<'ctx> {
+        let here = self.builder.get_insert_block();
+        if self.known_in != here {
+            self.known = here.and_then(|block| self.carried.remove(&block)).unwrap_or_default();
+            self.known_in = here;
+        }
+        &mut self.known
+    }
+
+    /// What is known here is known in `block` too. To be said only of a
+    /// block that nothing reaches but by way of here: the two arms of a
+    /// test made here, and the block they meet in.
+    fn carry_to(&mut self, block: inkwell::basic_block::BasicBlock<'ctx>) {
+        let known = self.known();
+        if !known.is_empty() {
+            let known = known.clone();
+            self.carried.insert(block, known);
+        }
+    }
+
+    /// `record` is of `shape` from here on.
+    fn know_shape(&mut self, record: IntValue<'ctx>, shape: PointerValue<'ctx>) {
+        if self.know_records {
+            let known = self.known();
+            known.room();
+            known.shapes.insert(record, shape);
+        }
+    }
+
+    /// The field at `place` of `record` is `value`.
+    fn know_field(&mut self, record: IntValue<'ctx>, place: u32, value: IntValue<'ctx>) {
+        if self.know_records {
+            let known = self.known();
+            known.room();
+            known.fields.insert((record, place), value);
+        }
+    }
+
+    /// `record`, whose type gives it the fields `shape` names, as a record
+    /// of that shape (see the runtime's `rt_record_adopt`): asked of it once,
+    /// and known from there on.
+    fn shaped(&mut self, record: IntValue<'ctx>, shape: &[crate::data::Name]) -> PointerValue<'ctx> {
+        let names: Vec<&str> = shape.iter().map(|name| name.as_str()).collect();
+        let expected = self.shape(&names);
+        if self.known().shapes.get(&record) == Some(&expected) {
+            return expected;
+        }
+        let found = self.load_ptr_at(record, RECORD_NAMES_AT, "names");
+        let same = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, found, expected, "shape")
+            .unwrap();
+        let adopt = self.block("adopt");
+        let done = self.block("shaped");
+        self.carry_to(done);
+        self.branch(same, done, adopt, true);
+        self.builder.position_at_end(adopt);
+        let n = self.i64_t.const_int(names.len() as u64, false);
+        self.call_void("rt_record_adopt", &[record.into(), expected.into(), n.into()]);
+        self.builder.build_unconditional_branch(done).unwrap();
+        self.builder.position_at_end(done);
+        self.know_shape(record, expected);
+        expected
+    }
+
+    /// The field at `place` of `record`, which is of the shape its type
+    /// gives it: read from its place, once.
+    fn field(&mut self, record: IntValue<'ctx>, place: u32) -> IntValue<'ctx> {
+        if let Some(&value) = self.known().fields.get(&(record, place)) {
+            return value;
+        }
+        let value = self.load_at(record, RECORD_VALUES_AT + 8 * place as u64, self.i64_t, "field");
+        self.know_field(record, place, value);
+        value
+    }
 
     fn block(&mut self, base: &str) -> inkwell::basic_block::BasicBlock<'ctx> {
         self.blk_id += 1;
@@ -1659,8 +1781,10 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 let shape = self.shape(&names);
                 let record = self.record(fields.len(), shape);
+                self.know_shape(record, shape);
                 for (place, value) in values {
                     self.store_at(record, RECORD_VALUES_AT + 8 * place as u64, value.into());
+                    self.know_field(record, place as u32, value);
                 }
                 Some(record)
             }
@@ -1683,30 +1807,15 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     return Some(clone);
                 };
-                // The record's type says what fields it has. If it is of the
-                // shape generated code gives such a record, which the names it
-                // points to say, the copy is made here: room for it, the
-                // fields that stay, and the new ones in their places. A record
-                // of those fields made some other way (the runtime makes a
-                // few) is the runtime's to copy and to find the fields in.
+                // The record's type says what fields it has, and so where each
+                // is: the copy is made here, room for it, the fields that
+                // stay, and the new ones in their places.
                 let mut values = Vec::with_capacity(fields.len());
-                for (name, value) in fields.iter() {
-                    values.push((name, self.gen(value)?));
+                for (_, value) in fields.iter() {
+                    values.push(self.gen(value)?);
                 }
-                let names: Vec<&str> = shape.iter().map(|name| name.as_str()).collect();
-                let expected = self.shape(&names);
-                let found = self.load_ptr_at(base, RECORD_NAMES_AT, "names");
-                let same = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, found, expected, "shape")
-                    .unwrap();
-                let here = self.block("copy");
-                let there = self.block("clone");
-                let done = self.block("updated");
-                self.branch(same, here, there, true);
-
-                self.builder.position_at_end(here);
-                let n = names.len();
+                let expected = self.shaped(base, shape);
+                let n = shape.len();
                 let copy = self.record(n, expected);
                 if n > RECORD_COPY_INLINE {
                     let from = self.address(base, RECORD_VALUES_AT);
@@ -1716,75 +1825,36 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     for place in 0..n as u32 {
                         if !places.contains(&place) {
-                            let at = RECORD_VALUES_AT + 8 * place as u64;
-                            let kept = self.load_at(base, at, self.i64_t, "kept");
-                            self.store_at(copy, at, kept.into());
+                            let kept = self.field(base, place);
+                            self.store_at(copy, RECORD_VALUES_AT + 8 * place as u64, kept.into());
+                            self.know_field(copy, place, kept);
                         }
                     }
                 }
-                for (place, (_, value)) in places.iter().zip(&values) {
+                self.know_shape(copy, expected);
+                for (place, value) in places.iter().zip(&values) {
                     self.store_at(copy, RECORD_VALUES_AT + 8 * *place as u64, (*value).into());
+                    self.know_field(copy, *place, *value);
                 }
-                let here = self.builder.get_insert_block().unwrap();
-                self.builder.build_unconditional_branch(done).unwrap();
-
-                self.builder.position_at_end(there);
-                let clone = self.call_val("rt_record_clone", &[base.into()]);
-                for (name, value) in &values {
-                    let name_ptr = self.cstring(name.as_str());
-                    let remembered = self.field_place();
-                    self.call_void(
-                        "rt_record_replace_at",
-                        &[clone.into(), name_ptr.into(), (*value).into(), remembered.into()],
-                    );
-                }
-                let there = self.builder.get_insert_block().unwrap();
-                self.builder.build_unconditional_branch(done).unwrap();
-
-                self.builder.position_at_end(done);
-                let phi = self.builder.build_phi(self.i64_t, "record").unwrap();
-                phi.add_incoming(&[(&copy, here), (&clone, there)]);
-                Some(phi.as_basic_value().into_int_value())
+                Some(copy)
             }
             Expr::Access { record, field, at, shape } => {
                 let r = self.gen(record)?;
-                let name_ptr = self.cstring(field.as_str());
                 let typed = match (at, shape) {
                     (Some(place), Some(shape)) if self.inline_record => Some((*place, shape)),
                     _ => None,
                 };
                 let Some((place, shape)) = typed else {
+                    let name_ptr = self.cstring(field.as_str());
                     let remembered = self.field_place();
                     return Some(self.call_val(
                         "rt_access_at",
                         &[r.into(), name_ptr.into(), remembered.into()],
                     ));
                 };
-                // The type says where the field is, in a record of the shape
-                // generated code gives one of that type: if the names the
-                // record points to are that shape's, the field is read from
-                // its place. If not, the runtime looks it up.
-                let names: Vec<&str> = shape.iter().map(|name| name.as_str()).collect();
-                let expected = self.shape(&names);
-                let found = self.load_ptr_at(r, RECORD_NAMES_AT, "names");
-                let same = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, found, expected, "shape")
-                    .unwrap();
-                let direct = self.block("field");
-                let search = self.block("search");
-                let done = self.block("read");
-                self.branch(same, direct, search, true);
-                self.builder.position_at_end(direct);
-                let here = self.load_at(r, RECORD_VALUES_AT + 8 * place as u64, self.i64_t, "field");
-                self.builder.build_unconditional_branch(done).unwrap();
-                self.builder.position_at_end(search);
-                let looked_up = self.call_val("rt_access", &[r.into(), name_ptr.into()]);
-                self.builder.build_unconditional_branch(done).unwrap();
-                self.builder.position_at_end(done);
-                let phi = self.builder.build_phi(self.i64_t, "field").unwrap();
-                phi.add_incoming(&[(&here, direct), (&looked_up, search)]);
-                Some(phi.as_basic_value().into_int_value())
+                // The type says where the field is.
+                self.shaped(r, shape);
+                Some(self.field(r, place))
             }
             Expr::GetField { of, step } => {
                 let v = self.gen(of)?;
@@ -1988,10 +2058,17 @@ impl<'ctx> Codegen<'ctx> {
         let merge = self.block("merge");
         let mut merged = false;
 
-        for (condition, branch) in branches {
+        for (i, (condition, branch)) in branches.iter().enumerate() {
             let flag = self.gen_cond(condition)?;
             let then_bb = self.block("then");
             let else_bb = self.block("else");
+            // What the condition found out holds in both arms, and what the
+            // first found out holds after the whole of it.
+            self.carry_to(then_bb);
+            self.carry_to(else_bb);
+            if i == 0 {
+                self.carry_to(merge);
+            }
             self.builder
                 .build_conditional_branch(flag, then_bb, else_bb)
                 .unwrap();
@@ -2444,6 +2521,9 @@ impl<'ctx> Codegen<'ctx> {
         let decided = self.builder.get_insert_block().unwrap();
         let right_bb = self.block("right");
         let merge = self.block("either");
+        // The left side is done whichever way this goes.
+        self.carry_to(right_bb);
+        self.carry_to(merge);
         match op {
             PrimOp::And => self.builder.build_conditional_branch(left, right_bb, merge).unwrap(),
             _ => self.builder.build_conditional_branch(left, merge, right_bb).unwrap(),
@@ -2969,6 +3049,7 @@ impl<'ctx> Codegen<'ctx> {
     fn float_word(&mut self, double: FloatValue<'ctx>) -> IntValue<'ctx> {
         let boxed = self.block("boxed");
         let merge = self.block("float");
+        self.carry_to(merge);
         let (word, fits) = self.word_of_float(double);
         let from = self.builder.get_insert_block().unwrap();
         self.branch(fits, merge, boxed, true);
@@ -2999,6 +3080,7 @@ impl<'ctx> Codegen<'ctx> {
         let int_bb = self.block("is_int");
         let slow = self.block("allocated");
         let merge = self.block("double");
+        self.carry_to(merge);
 
         let int_bit = self.builder.build_and(w, self.i64_t.const_int(1, false), "int_bit").unwrap();
         let is_int = self.builder.build_int_compare(IntPredicate::NE, int_bit, zero, "is_int").unwrap();
@@ -3204,6 +3286,7 @@ impl<'ctx> Codegen<'ctx> {
         let floats_bb = self.block("cmp_floats");
         let slow = self.block("cmp_any");
         let merge = self.block("cmp");
+        self.carry_to(merge);
         self.branch(ints, fast, other, int);
 
         self.builder.position_at_end(fast);
@@ -3249,6 +3332,7 @@ impl<'ctx> Codegen<'ctx> {
         let boxed = self.block("boxed");
         let slow = self.block("numbers");
         let merge = self.block("arith");
+        self.carry_to(merge);
         let mut incoming: Vec<(IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
 
         if op == PrimOp::FDiv {
