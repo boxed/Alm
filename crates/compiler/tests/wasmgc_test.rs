@@ -4160,7 +4160,7 @@ fn lists_walked_by_hand() {
     // the same.
     let out = str_prog("list_walk", include_str!("fixtures/ListWalk.elm"), true);
     assert!(!out.contains("DIFFERS"), "{out}");
-    assert_eq!(out.lines().count(), 45);
+    assert_eq!(out.lines().count(), 46);
 }
 
 #[test]

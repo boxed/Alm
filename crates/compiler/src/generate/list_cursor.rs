@@ -309,6 +309,119 @@ pub(crate) fn uses(var: &Name, expr: &can::Expr, tail: bool, own: Option<&Own>) 
     found
 }
 
+/// A kernel that calls the functions it is given while it runs and keeps none
+/// of them: how many arguments it takes, and for each function among them,
+/// where it is and how many arguments the kernel calls it with.
+fn calls_at_once(module: &str, name: &str) -> Option<(usize, &'static [(usize, usize)])> {
+    const ONE: &[(usize, usize)] = &[(0, 1)];
+    const TWO: &[(usize, usize)] = &[(0, 2)];
+    const THREE: &[(usize, usize)] = &[(0, 3)];
+    Some(match (module, name) {
+        ("List", "map" | "filter" | "filterMap" | "any" | "all" | "concatMap" | "sortBy" | "partition")
+        | ("Maybe" | "Result", "map" | "andThen")
+        | ("Result", "mapError")
+        | ("Set" | "Array" | "String", "map" | "filter")
+        | ("Set", "partition")
+        | ("String", "any" | "all")
+        | ("Tuple", "mapFirst" | "mapSecond") => (2, ONE),
+        ("List" | "Array", "indexedMap") | ("List", "sortWith") | ("Dict", "map" | "filter" | "partition") => {
+            (2, TWO)
+        }
+        ("List" | "Set" | "Array" | "String", "foldl" | "foldr") => (3, TWO),
+        ("List" | "Maybe" | "Result", "map2") => (3, TWO),
+        ("List" | "Maybe" | "Result", "map3") => (4, THREE),
+        ("List" | "Maybe" | "Result", "map4") => (5, &[(0, 4)]),
+        ("List" | "Maybe" | "Result", "map5") => (6, &[(0, 5)]),
+        ("Dict", "foldl" | "foldr") => (3, THREE),
+        ("Dict", "update") => (3, &[(1, 1)]),
+        ("Array", "initialize") => (2, &[(1, 1)]),
+        ("Tuple", "mapBoth") => (3, &[(0, 1), (1, 1)]),
+        _ => return None,
+    })
+}
+
+/// Is `var` used inside a function, nested in `expr`, that can still be
+/// called after `expr` has been evaluated?
+///
+/// This is what decides whether a loop has to give such a function a variable
+/// of its own turn (see the JS generator): only one that outlives the turn can
+/// see the next turn's value. Most do not. `List.map (\x -> x + n) xs` calls
+/// its function then and there and keeps nothing of it, and neither can what
+/// the function returns, as long as it is given all its arguments (short of
+/// them, the list would be of partial applications, each holding the function)
+/// and makes no function of its own that uses `var`. Every other nested
+/// function is taken to outlive the turn.
+pub(crate) fn outlives_turn(var: &Name, expr: &can::Expr) -> bool {
+    used_later(var, expr, false)
+}
+
+/// The arguments of a call of the kernel `func` that are functions it calls
+/// at once: `lambdas[i]` is whether `args[i]` is one. `missing` is how many
+/// arguments the call is short of (a `|>` supplies the last).
+fn called_at_once(func: &can::Expr, args: &[can::Expr], missing: usize) -> Vec<bool> {
+    use can::Expr_::*;
+    let mut at_once = vec![false; args.len()];
+    if let VarForeign(module, name) = &func.value {
+        if let Some((arity, functions)) = calls_at_once(module.as_str(), name.as_str()) {
+            if args.len() + missing == arity {
+                for &(at, takes) in functions {
+                    if let Some(Lambda(params, _)) = args.get(at).map(|arg| &arg.value) {
+                        at_once[at] = params.len() == takes;
+                    }
+                }
+            }
+        }
+    }
+    at_once
+}
+
+fn used_later(var: &Name, expr: &can::Expr, later: bool) -> bool {
+    use can::Expr_::*;
+    let go = |e: &can::Expr| used_later(var, e, later);
+    let call = |func: &can::Expr, args: &[can::Expr], missing: usize| {
+        let at_once = called_at_once(func, args, missing);
+        go(func)
+            || args.iter().zip(at_once).any(|(arg, at_once)| match &arg.value {
+                // Called now: its body is part of this turn.
+                Lambda(_, body) if at_once => go(body),
+                _ => go(arg),
+            })
+    };
+    match &expr.value {
+        VarLocal(name) => later && name == var,
+        VarTopLevel(_) | VarForeign(..) | VarCtor(..) | Chr(_) | Str(_) | Int(_) | Float(_)
+        | Accessor(_) | Unit | Shader(_) => false,
+        List(items) => items.iter().any(go),
+        Negate(inner) => go(inner),
+        // `xs |> List.map f` and `List.map f <| xs`: the call is complete.
+        Binop(op, _, _, left, right) => match (op.as_str(), &left.value, &right.value) {
+            ("|>", _, Call(func, args)) => go(left) || call(func, args, 1),
+            ("<|", Call(func, args), _) => call(func, args, 1) || go(right),
+            _ => go(left) || go(right),
+        },
+        Lambda(_, body) => used_later(var, body, true),
+        Call(func, args) => call(func, args, 0),
+        If(branches, otherwise) => {
+            branches.iter().any(|(condition, branch)| go(condition) || go(branch)) || go(otherwise)
+        }
+        Let(decls, body) => {
+            decls.iter().any(|decl| match decl {
+                can::LetDecl::Def(def) if def.args.is_empty() => go(&def.body),
+                can::LetDecl::Def(def) => used_later(var, &def.body, true),
+                can::LetDecl::Recursive(defs) => {
+                    defs.iter().any(|def| used_later(var, &def.body, true))
+                }
+                can::LetDecl::Destruct(_, bound) => go(bound),
+            }) || go(body)
+        }
+        Case(scrutinee, branches) => go(scrutinee) || branches.iter().any(|(_, branch)| go(branch)),
+        Access(record, _) => go(record),
+        Update(record, fields) => go(record) || fields.iter().any(|(_, e)| go(e)),
+        Record(fields) => fields.iter().any(|(_, e)| go(e)),
+        Tuple(a, b, rest) => go(a) || go(b) || rest.iter().any(go),
+    }
+}
+
 /// Which parameters of the function `name`, with these parameters and this
 /// body, are to be cursors: the ones the body takes apart with a `case`, if
 /// some call it makes to itself is given the tail of a list for one of them.

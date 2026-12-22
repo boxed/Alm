@@ -1418,9 +1418,12 @@ impl Generator {
                 // A function made inside a loop has to see the parameter as it
                 // was on that turn, and a JS closure sees the variable, which the
                 // loop assigns. So a parameter such a function uses is copied on
-                // every turn into a variable of that turn's own.
-                can::Pattern_::Var(name)
-                    if looping && list_cursor::uses(name, body, true, None).captured =>
+                // every turn into a variable of that turn's own — if the function
+                // can still be called after the turn; one that a kernel calls
+                // then and there never sees the assignment, and the copy is not
+                // free (a context for every turn, and a loop the engine no
+                // longer flattens: a fifth of the time of a loop of such calls).
+                can::Pattern_::Var(name) if looping && list_cursor::outlives_turn(name, body) =>
                 {
                     let js = sanitize(name);
                     let param = format!("{}$p", js);

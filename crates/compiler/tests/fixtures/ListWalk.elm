@@ -344,6 +344,41 @@ countdown acc step n =
         countdown ((\() -> n * step) :: acc) step (n - step)
 
 
+{-| The functions a loop makes, of three kinds that are still there after the
+turn that made them, and one kind that is not. Each has to see `n` as it was
+on its own turn.
+
+  - `List.map` given a function of two arguments makes a list of functions,
+    each holding the one it was given.
+  - a function that returns a function.
+  - a function that is only passed along, by name.
+  - and the one called then and there, which makes nothing that lasts.
+
+(A fourth kind, a function that is where a fold starts and so is what the fold
+returns, is in the JavaScript tests: wasm-gc cannot yet call a function that
+has been through a kernel as a plain value.)
+
+-}
+keepers : List (Int -> Int) -> Int -> List (Int -> Int)
+keepers acc n =
+    if n <= 0 then
+        acc
+
+    else
+        let
+            scaled =
+                \y -> y * n
+        in
+        keepers
+            (List.map (\x y -> x + y + n) [ 100 ]
+                ++ List.map (\x -> \y -> x + y - n) [ 200 ]
+                ++ List.map (always scaled) [ 0 ]
+                ++ [ always (List.sum (List.map (\x -> x * n) [ 1, 2, 3 ]) + ([ 4, 5 ] |> List.filter (\x -> x > n) |> List.length)) ]
+                ++ acc
+            )
+            (n - 1)
+
+
 {-| The whole list under another name. -}
 lastTwo : List a -> List a
 lastTwo xs =
@@ -561,6 +596,7 @@ main =
         , each "suffixes" (suffixes []) (\xs -> List.reverse (List.map (\i -> List.drop i xs) (List.range 1 (List.length xs))))
         , each "laters" (\xs -> List.map (\later -> later ()) (laters [] xs)) (\xs -> List.reverse (List.indexedMap (\i x -> x + 2 * (List.length xs - i) - 1) xs))
         , same "countdown" (List.map (\later -> later ()) (countdown [] 2 9)) [ 2, 6, 10, 14, 18 ]
+        , same "keepers" (List.map (\keeper -> keeper 1) (keepers [] 3)) [ 102, 200, 1, 8, 103, 199, 2, 14, 104, 198, 3, 20 ]
         , each "lastTwo" lastTwo (\xs -> List.drop (max 0 (List.length xs - 2)) xs)
         , each "member" (\xs -> ( member 7 xs, member -3 xs )) (\xs -> ( List.member 7 xs, List.member -3 xs ))
         , each "allBelow" (\xs -> ( allBelow 41 xs, allBelow 100000 xs )) (\xs -> ( List.all (\x -> x < 41) xs, True ))

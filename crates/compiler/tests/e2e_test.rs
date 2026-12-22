@@ -639,6 +639,46 @@ main =
 }
 
 #[test]
+fn a_function_made_in_a_loop_sees_its_own_turn() {
+    // A tail call is a jump that assigns the parameters, and a JS closure sees
+    // the variable, not the value: a function made on one turn of the loop and
+    // called after it must still see that turn's `n`. The parameter is copied
+    // per turn for those, and only for those: the last element is a function
+    // that `List.map` calls there and then, which needs no copy.
+    let out = run(
+        r#"keepers : List (Int -> Int) -> Int -> List (Int -> Int)
+keepers acc n =
+    if n <= 0 then
+        acc
+
+    else
+        let
+            scaled =
+                \y -> y * n
+        in
+        keepers
+            (List.map (\x y -> x + y + n) [ 100 ]
+                ++ List.map (\x -> \y -> x + y - n) [ 200 ]
+                ++ [ List.foldl (\_ f -> f) (\y -> y + 1000 * n) [ 1, 2 ] ]
+                ++ List.map (always scaled) [ 0 ]
+                ++ [ [ 5, 6 ] |> List.map (\x y -> x * y * n) |> List.foldl (\f g -> \y -> f y + g y) identity ]
+                ++ [ always (List.sum (List.map (\x -> x * n) [ 1, 2, 3 ]) + ([ 4, 5 ] |> List.filter (\x -> x > n) |> List.length)) ]
+                ++ acc
+            )
+            (n - 1)
+
+
+main : String
+main =
+    keepers [] 3
+        |> List.map (\keeper -> String.fromInt (keeper 1))
+        |> String.join ","
+"#,
+    );
+    assert_eq!(out, "102,200,1001,1,12,8,103,199,2001,2,23,14,104,198,3001,3,34,20");
+}
+
+#[test]
 fn recursion_that_is_a_loop() {
     // A call to itself that a function makes last, or conses onto, or has on
     // the right of `||` or `&&`, is a jump: none of these runs out of stack,
