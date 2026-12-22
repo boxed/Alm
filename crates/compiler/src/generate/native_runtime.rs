@@ -109,10 +109,11 @@ static mut IMMIX_THRESHOLD_FIXED: bool = false;
 /// megabytes fit in the processor's cache, and a collection costs what is
 /// alive: so the pace goes up steeply with what is alive, and a program with
 /// more than a few megabytes of it collects as rarely as it always did. The
-/// first collection is as late as it always was, too: nothing is known then
-/// about how much is alive, and a program still building up what it will
-/// keep has nothing to give back (collecting at 64 MB cost a program that
-/// parses JSON a fifth of its run, once).
+/// first collection comes at the least of them, when nothing is known yet
+/// about how much is alive: it is the one that finds out, and costs a
+/// program that builds a few megabytes and keeps them about a millisecond.
+/// (Any later and a program allocating less than that in all, which most
+/// short ones do, never gets a pace of its own.)
 const IMMIX_PACE_MIN: usize = 16 << 20;
 const IMMIX_PACE_MAX: usize = 256 << 20;
 const IMMIX_PACE_TIMES: usize = 64;
