@@ -81,11 +81,28 @@ const IMMIX_N_BLOCKS: usize = IMMIX_HEAP_MAX / IMMIX_BLOCK;
 /// The most objects the heap can hold: the smallest is a size word and a word.
 const IMMIX_WL_ENTRIES: usize = IMMIX_HEAP_MAX / 16;
 
-static mut IMMIX_BASE: usize = 0;
-static mut IMMIX_CUR: usize = 0; // bump cursor in the current block
-static mut IMMIX_CUR_END: usize = 0; // end of the current block
+/// What an allocation reads and writes when there is room in the current
+/// block, which is nearly every time. Generated code allocates there itself
+/// (`alm.alloc` in the code generator, which is `immix_alloc_as` again and
+/// knows this layout), so these are together, in this order, under a name it
+/// can link to.
+#[repr(C)]
+pub struct AlmHeap {
+    /// The bump cursor in the current block.
+    cur: usize,
+    /// The end of the current block.
+    cur_end: usize,
+    /// Bytes allocated since the last collection, counted where a block is
+    /// taken (`immix_alloc_slow`).
+    since_gc: usize,
+    /// The object-start bits.
+    obj_bm: *mut u8,
+    base: usize,
+}
+#[no_mangle]
+pub static mut ALM_HEAP: AlmHeap =
+    AlmHeap { cur: 0, cur_end: 0, since_gc: 0, obj_bm: std::ptr::null_mut(), base: 0 };
 static mut IMMIX_NEXT_FRESH: usize = 0; // next never-used block index
-static mut IMMIX_OBJ_BM: *mut u8 = std::ptr::null_mut(); // object-start bits
 static mut IMMIX_MARK_BM: *mut u8 = std::ptr::null_mut(); // mark bits
 static mut IMMIX_BSTATE: *mut u8 = std::ptr::null_mut(); // 0 free,1 small,2 large-cont,3 large-head
 static mut IMMIX_FREE: *mut u32 = std::ptr::null_mut(); // reclaimed free-block stack
@@ -95,7 +112,6 @@ static mut IMMIX_WL_TOP: usize = 0;
 static mut IMMIX_STACK_BASE: usize = 0;
 static mut IMMIX_DATA_LO: usize = 0;
 static mut IMMIX_DATA_HI: usize = 0;
-static mut IMMIX_SINCE_GC: usize = 0; // bytes allocated since last GC
 /// How much is allocated between collections. A collection sets it, from
 /// what it found alive (`immix_pace`), unless `ALM_IMMIX_GC_MB` fixed it.
 static mut IMMIX_THRESHOLD: usize = IMMIX_PACE_MIN;
@@ -167,9 +183,9 @@ unsafe fn immix_ensure_init() {
         return;
     }
     IMMIX_INITED = true;
-    IMMIX_BASE = immix_mmap(IMMIX_HEAP_MAX) as usize;
+    ALM_HEAP.base = immix_mmap(IMMIX_HEAP_MAX) as usize;
     // 1 bit per 8-byte granule.
-    IMMIX_OBJ_BM = immix_mmap(IMMIX_HEAP_MAX / 8 / 8);
+    ALM_HEAP.obj_bm = immix_mmap(IMMIX_HEAP_MAX / 8 / 8);
     IMMIX_MARK_BM = immix_mmap(IMMIX_HEAP_MAX / 8 / 8);
     IMMIX_BSTATE = immix_mmap(IMMIX_N_BLOCKS);
     IMMIX_FREE = immix_mmap(IMMIX_N_BLOCKS * 4) as *mut u32;
@@ -180,8 +196,8 @@ unsafe fn immix_ensure_init() {
     // elements than that, each an object, was more than it held.)
     IMMIX_WL = immix_mmap(IMMIX_WL_ENTRIES * 8) as *mut usize;
     IMMIX_NEXT_FRESH = 0;
-    IMMIX_CUR = 0;
-    IMMIX_CUR_END = 0;
+    ALM_HEAP.cur = 0;
+    ALM_HEAP.cur_end = 0;
     // How much is allocated between collections, and how large the heap may
     // get: a collection is tried before it is given up on.
     if let Some(bytes) = immix_env_mb(b"ALM_IMMIX_GC_MB\0") {
@@ -205,18 +221,18 @@ unsafe fn immix_ensure_init() {
 /// Grab a fresh/recycled block and point the bump cursor at it.
 #[inline(never)]
 unsafe fn immix_new_block() {
-    if IMMIX_SINCE_GC >= IMMIX_THRESHOLD {
+    if ALM_HEAP.since_gc >= IMMIX_THRESHOLD {
         immix_collect_roots();
-        IMMIX_SINCE_GC = 0;
+        ALM_HEAP.since_gc = 0;
     }
     let idx = loop {
         if IMMIX_FREE_TOP == 0 {
             let i = IMMIX_NEXT_FRESH;
-            if i >= IMMIX_LIMIT && IMMIX_SINCE_GC > 0 {
+            if i >= IMMIX_LIMIT && ALM_HEAP.since_gc > 0 {
                 // No room: collect, whatever has been allocated since the
                 // last time, and look again.
                 immix_collect_roots();
-                IMMIX_SINCE_GC = 0;
+                ALM_HEAP.since_gc = 0;
                 continue;
             }
             assert!(i < IMMIX_LIMIT, "immix: heap exhausted");
@@ -232,8 +248,8 @@ unsafe fn immix_new_block() {
         }
     };
     *IMMIX_BSTATE.add(idx as usize) = 1; // small-occupied
-    IMMIX_CUR = IMMIX_BASE + idx as usize * IMMIX_BLOCK;
-    IMMIX_CUR_END = IMMIX_CUR + IMMIX_BLOCK;
+    ALM_HEAP.cur = ALM_HEAP.base + idx as usize * IMMIX_BLOCK;
+    ALM_HEAP.cur_end = ALM_HEAP.cur + IMMIX_BLOCK;
 }
 
 /// Where the search for a run of free blocks starts: after the last one found,
@@ -267,9 +283,9 @@ unsafe fn immix_free_run(nblocks: usize, from: usize, to: usize) -> Option<usize
 unsafe fn immix_large(total: usize) -> *mut u8 {
     // An allocation is where a collection can happen, and for a program that
     // makes nothing small this is the only one.
-    if IMMIX_SINCE_GC >= IMMIX_THRESHOLD {
+    if ALM_HEAP.since_gc >= IMMIX_THRESHOLD {
         immix_collect_roots();
-        IMMIX_SINCE_GC = 0;
+        ALM_HEAP.since_gc = 0;
     }
     let nblocks = (total + IMMIX_BLOCK - 1) / IMMIX_BLOCK;
     let head = loop {
@@ -291,21 +307,21 @@ unsafe fn immix_large(total: usize) -> *mut u8 {
             break head;
         }
         // No room: collect, unless that has just been done, and look again.
-        assert!(IMMIX_SINCE_GC > 0, "immix: heap exhausted (large)");
+        assert!(ALM_HEAP.since_gc > 0, "immix: heap exhausted (large)");
         immix_collect_roots();
-        IMMIX_SINCE_GC = 0;
+        ALM_HEAP.since_gc = 0;
     };
     *IMMIX_BSTATE.add(head) = 3; // large-head
     for k in 1..nblocks {
         *IMMIX_BSTATE.add(head + k) = 2; // large-cont
     }
-    (IMMIX_BASE + head * IMMIX_BLOCK) as *mut u8
+    (ALM_HEAP.base + head * IMMIX_BLOCK) as *mut u8
 }
 
 #[inline]
 unsafe fn immix_set_obj_bit(obj: usize) {
-    let g = (obj - IMMIX_BASE) >> 3;
-    *IMMIX_OBJ_BM.add(g >> 3) |= 1 << (g & 7);
+    let g = (obj - ALM_HEAP.base) >> 3;
+    *ALM_HEAP.obj_bm.add(g >> 3) |= 1 << (g & 7);
 }
 
 /// Allocate `size` bytes preceded by an 8-byte size header, with the object
@@ -337,41 +353,51 @@ unsafe fn immix_alloc_as(size: usize, align: usize, flag: usize) -> *mut u8 {
     // block is empty (both ends 0), nothing fits, and the slow path sets it
     // up. Asking was a call, at every allocation.
     let align = if align < 8 { 8 } else { align };
-    let cur = *std::ptr::addr_of!(IMMIX_CUR);
+    let cur = *std::ptr::addr_of!(ALM_HEAP.cur);
     let obj = (cur + 8 + align - 1) & !(align - 1); // 8-byte header, then aligned
     let new = (obj + size + 7) & !7;
-    if new <= *std::ptr::addr_of!(IMMIX_CUR_END) {
+    if new <= *std::ptr::addr_of!(ALM_HEAP.cur_end) {
         *((obj - 8) as *mut usize) = size | flag;
         immix_set_obj_bit(obj);
-        *std::ptr::addr_of_mut!(IMMIX_CUR) = new;
-        *std::ptr::addr_of_mut!(IMMIX_SINCE_GC) += size + 8;
+        *std::ptr::addr_of_mut!(ALM_HEAP.cur) = new;
         return obj as *mut u8;
     }
     immix_alloc_slow(size, align, flag)
 }
 
+/// What generated code calls when its own allocation finds no room.
+#[no_mangle]
+pub unsafe extern "C" fn rt_alloc_slow(size: u64) -> u64 {
+    immix_alloc_slow(size as usize, 8, 0) as u64
+}
+
 #[inline(never)]
 unsafe fn immix_alloc_slow(size: usize, align: usize, flag: usize) -> *mut u8 {
     immix_ensure_init();
-    IMMIX_SINCE_GC += size + 8;
+    // What has been allocated since the last collection is counted here, a
+    // block at a time for small objects, and not at each of them: the count
+    // is only read where a block is taken, and adding to it was a load, an
+    // add and a store in every allocation there is.
     if size + 8 + align >= IMMIX_BLOCK {
+        ALM_HEAP.since_gc += size + 8;
         let base = immix_large(size + 8 + align) as usize;
         let obj = (base + 8 + align - 1) & !(align - 1);
         *((obj - 8) as *mut usize) = size | flag;
         immix_set_obj_bit(obj);
         return obj as *mut u8;
     }
+    ALM_HEAP.since_gc += IMMIX_BLOCK;
     immix_new_block();
-    let obj = (IMMIX_CUR + 8 + align - 1) & !(align - 1);
+    let obj = (ALM_HEAP.cur + 8 + align - 1) & !(align - 1);
     *((obj - 8) as *mut usize) = size | flag;
     immix_set_obj_bit(obj);
-    IMMIX_CUR = (obj + size + 7) & !7;
+    ALM_HEAP.cur = (obj + size + 7) & !7;
     obj as *mut u8
 }
 
 #[inline]
 unsafe fn immix_test_obj_bit(g: usize) -> bool {
-    *IMMIX_OBJ_BM.add(g >> 3) & (1 << (g & 7)) != 0
+    *ALM_HEAP.obj_bm.add(g >> 3) & (1 << (g & 7)) != 0
 }
 #[inline]
 unsafe fn immix_test_mark(g: usize) -> bool {
@@ -398,10 +424,10 @@ unsafe fn immix_set_mark(g: usize) {
 /// it points into; that is a few objects kept too long, never one lost.
 #[inline]
 unsafe fn immix_try_mark(word: usize) {
-    if word < IMMIX_BASE {
+    if word < ALM_HEAP.base {
         return;
     }
-    let top = IMMIX_BASE + IMMIX_NEXT_FRESH * IMMIX_BLOCK;
+    let top = ALM_HEAP.base + IMMIX_NEXT_FRESH * IMMIX_BLOCK;
     if word >= top {
         // Just past the end of the heap is just past the end of its last
         // object, if that ends there.
@@ -410,7 +436,7 @@ unsafe fn immix_try_mark(word: usize) {
         }
         return;
     }
-    let g = (word - IMMIX_BASE) >> 3;
+    let g = (word - ALM_HEAP.base) >> 3;
     if word & 7 == 0 && immix_test_obj_bit(g) {
         immix_mark_object(word, g);
         return;
@@ -465,7 +491,7 @@ unsafe fn immix_mark_ending_at(block: usize) {
             let first_byte = (before * PER_BLOCK) >> 3;
             let mut byte = ((block * PER_BLOCK) >> 3) - 1;
             loop {
-                let bits = *IMMIX_OBJ_BM.add(byte);
+                let bits = *ALM_HEAP.obj_bm.add(byte);
                 if bits != 0 {
                     break (byte << 3) + 7 - bits.leading_zeros() as usize;
                 }
@@ -481,8 +507,8 @@ unsafe fn immix_mark_ending_at(block: usize) {
         },
         _ => return,
     };
-    let obj = IMMIX_BASE + (start << 3);
-    if immix_end(obj) == IMMIX_BASE + block * IMMIX_BLOCK {
+    let obj = ALM_HEAP.base + (start << 3);
+    if immix_end(obj) == ALM_HEAP.base + block * IMMIX_BLOCK {
         immix_mark_object(obj, start);
     }
 }
@@ -511,14 +537,14 @@ unsafe fn immix_mark_interior(word: usize, g: usize) {
         1 => {
             // The word before the object that starts at the next granule.
             if (g + 1) % PER_BLOCK != 0 && immix_test_obj_bit(g + 1) {
-                immix_mark_object(IMMIX_BASE + ((g + 1) << 3), g + 1);
+                immix_mark_object(ALM_HEAP.base + ((g + 1) << 3), g + 1);
             }
             // The nearest start at or before `word`. Objects do not cross
             // blocks, so the search ends at this one's first granule, a byte
             // of the bitmap at a time.
             let first_byte = (block * PER_BLOCK) >> 3;
             let mut byte = g >> 3;
-            let mut bits = *IMMIX_OBJ_BM.add(byte) & (0xFFu8 >> (7 - (g & 7)));
+            let mut bits = *ALM_HEAP.obj_bm.add(byte) & (0xFFu8 >> (7 - (g & 7)));
             loop {
                 if bits != 0 {
                     break (byte << 3) + 7 - bits.leading_zeros() as usize;
@@ -527,7 +553,7 @@ unsafe fn immix_mark_interior(word: usize, g: usize) {
                     return;
                 }
                 byte -= 1;
-                bits = *IMMIX_OBJ_BM.add(byte);
+                bits = *ALM_HEAP.obj_bm.add(byte);
             }
         }
         // A span of blocks holding one large object.
@@ -537,7 +563,7 @@ unsafe fn immix_mark_interior(word: usize, g: usize) {
         },
         _ => return,
     };
-    let obj = IMMIX_BASE + (start << 3);
+    let obj = ALM_HEAP.base + (start << 3);
     if word + 8 >= obj && word < immix_end(obj) + 8 {
         immix_mark_object(obj, start);
     }
@@ -603,11 +629,11 @@ pub unsafe extern "C" fn immix_mark_and_sweep(sp: *mut u8) {
     let mut idx = 0;
     while idx < IMMIX_NEXT_FRESH {
         let state = *IMMIX_BSTATE.add(idx);
-        let bstart = IMMIX_BASE + idx * IMMIX_BLOCK;
+        let bstart = ALM_HEAP.base + idx * IMMIX_BLOCK;
         // Free and continuation blocks have nothing to decide; and the block
         // being bumped into stays.
         let decide = match state {
-            1 => !(IMMIX_CUR >= bstart && IMMIX_CUR < bstart + IMMIX_BLOCK),
+            1 => !(ALM_HEAP.cur >= bstart && ALM_HEAP.cur < bstart + IMMIX_BLOCK),
             3 => true,
             _ => false,
         };
@@ -622,7 +648,7 @@ pub unsafe extern "C" fn immix_mark_and_sweep(sp: *mut u8) {
             if !live {
                 // Its object starts go, and it is free. A large object has
                 // its one start in its first block.
-                std::ptr::write_bytes(IMMIX_OBJ_BM.add(idx * WORDS * 8), 0, WORDS * 8);
+                std::ptr::write_bytes(ALM_HEAP.obj_bm.add(idx * WORDS * 8), 0, WORDS * 8);
                 *IMMIX_BSTATE.add(idx) = 0;
                 if state == 3 {
                     while idx + 1 < IMMIX_NEXT_FRESH && *IMMIX_BSTATE.add(idx + 1) == 2 {
@@ -766,9 +792,16 @@ pub enum Value {
         applied: u32,
         args: Vec<u64>,
     },
+    /// A record: how many fields it has and what they are called, in order
+    /// of name, and behind those two words the value of each (`record_fields`).
+    /// The names are one array for every record of a shape that generated
+    /// code makes, so they also say which shape it is: a read of `.x` from a
+    /// record whose type is known is a look at that pointer and a load.
+    /// Its number is the one generated code writes: `RECORD_TAG`.
     Record {
-        fields: Vec<(*const u8, u64)>,
-    },
+        len: u32,
+        names: *const *const u8,
+    } = 12,
     Tuple(Vec<u64>),
     /// A dictionary: the root of a persistent weight-balanced tree keyed by
     /// `value_cmp` (0 = empty). Immutable; updates path-copy O(log n) nodes and
@@ -1746,25 +1779,106 @@ unsafe fn cons(head: u64, tail: u64) -> u64 {
 /// Calls `visit` on each element of `xs`, head first, until it answers
 /// `false`. `true` when it never did. Copies nothing.
 ///
-/// `visit` may allocate, and so collect. Nothing is borrowed from the list
-/// across a call to it: each element is read through its chunk's backing
-/// object, which `data` keeps alive — the collector takes a pointer to the
-/// start of an object as a root, and a reference into the backing's buffer is
-/// not one. Nothing moves, so the index stays good.
+/// `visit` may allocate, and so collect. A chunk's elements are read where
+/// they are, through a pointer to the first of them that is found once: the
+/// collector keeps an object for a pointer anywhere into it (and one word
+/// before, and just past the end, which is what a loop like this one is
+/// compiled to hold), nothing moves, and a backing that grows in the meantime
+/// (a `cons` onto it) leaves the elements a list already has where they were,
+/// in a buffer that stays as long as something points into it. This asked the
+/// chunk for its backing and the backing for its buffer at every element.
 #[inline(always)]
 unsafe fn list_each(xs: u64, mut visit: impl FnMut(u64) -> bool) -> bool {
     let mut cur = xs;
     while let Value::List { data, off, len, next } = deref(cur) {
         let (data, off, len, next) = (*data, *off as usize, *len as usize, *next);
-        for i in off..off + len {
-            let Value::LBack { buf, .. } = deref(data) else { break };
-            if !visit(buf[i]) {
-                return false;
+        if let Value::LBack { buf, .. } = deref(data) {
+            let items = buf.as_ptr().add(off);
+            for i in 0..len {
+                if !visit(*items.add(i)) {
+                    return false;
+                }
             }
         }
         cur = next;
     }
     true
+}
+
+/// A function value that is about to be given one argument, many times: what
+/// `ap1` finds out at every call (that it is a closure, of how many, with
+/// what captured) found out once. `call` is then the call of the function on
+/// what it captured and the argument, and `ap1` only for a function that is
+/// not waiting for exactly one more.
+struct Call1 {
+    f: u64,
+    func: *const (),
+    captured: [u64; 3],
+    /// How many words the function takes, 0 if `ap1` is to work that out.
+    takes: u8,
+}
+
+impl Call1 {
+    #[inline(always)]
+    unsafe fn of(f: u64) -> Call1 {
+        let mut call = Call1 { f, func: std::ptr::null(), captured: [0; 3], takes: 0 };
+        if let Value::Closure { func, arity, applied, args } = deref(f) {
+            let had = *applied as usize;
+            if !*std::ptr::addr_of!(FLAG_ARG_CHECK) && *arity as usize == had + 1 && had <= 3 && args.len() >= had {
+                call.func = *func;
+                copy_words(args.as_ptr(), call.captured.as_mut_ptr(), had);
+                call.takes = had as u8 + 1;
+            }
+        }
+        call
+    }
+
+    #[inline(always)]
+    unsafe fn call(&self, a: u64) -> u64 {
+        let c = &self.captured;
+        match self.takes {
+            1 => (std::mem::transmute::<_, Fn1>(self.func))(a),
+            2 => (std::mem::transmute::<_, Fn2>(self.func))(c[0], a),
+            3 => (std::mem::transmute::<_, Fn3>(self.func))(c[0], c[1], a),
+            4 => (std::mem::transmute::<_, Fn4>(self.func))(c[0], c[1], c[2], a),
+            _ => ap1(self.f, a),
+        }
+    }
+}
+
+/// `Call1`, for two arguments.
+struct Call2 {
+    f: u64,
+    func: *const (),
+    captured: [u64; 2],
+    takes: u8,
+}
+
+impl Call2 {
+    #[inline(always)]
+    unsafe fn of(f: u64) -> Call2 {
+        let mut call = Call2 { f, func: std::ptr::null(), captured: [0; 2], takes: 0 };
+        if let Value::Closure { func, arity, applied, args } = deref(f) {
+            let had = *applied as usize;
+            if !*std::ptr::addr_of!(FLAG_ARG_CHECK) && *arity as usize == had + 2 && had <= 2 && args.len() >= had {
+                call.func = *func;
+                copy_words(args.as_ptr(), call.captured.as_mut_ptr(), had);
+                call.takes = had as u8 + 2;
+            }
+        }
+        call
+    }
+
+    #[inline(always)]
+    unsafe fn call(&self, a: u64, b: u64) -> u64 {
+        let c = &self.captured;
+        match self.takes {
+            2 => (std::mem::transmute::<_, Fn2>(self.func))(a, b),
+            3 => (std::mem::transmute::<_, Fn3>(self.func))(c[0], a, b),
+            4 => (std::mem::transmute::<_, Fn4>(self.func))(c[0], c[1], a, b),
+            _ => ap2(self.f, a, b),
+        }
+    }
 }
 
 /// Appends the elements of `xs` to `out`, head first. Allocates only if `out`
@@ -2410,32 +2524,93 @@ pub unsafe extern "C" fn rt_closure_set(closure: u64, i: i32, value: u64) {
     }
 }
 
-// Generated code reads and writes a record's fields where they are: behind
-// the `Value`, a name and a value word to each (`RECORD_FIELDS_AT` in the
-// code generator). Every record is made by `rt_record_new` or
-// `rt_record_clone`, which put them there.
+// Generated code makes records, and reads and writes their fields where they
+// are (`RECORD_*` in the code generator): the `Value`, which is the number of
+// fields and the names, and then a value word for each field. A record was a
+// `Vec` of pairs of a name and a value behind a whole `Value`: 96 bytes for
+// `{ x, y }` with the allocator's word, where this is 64, and 144 for one of
+// five fields, where this is 64 too.
 const _: () = assert!(std::mem::size_of::<Value>() == 56);
-const _: () = assert!(std::mem::size_of::<(*const u8, u64)>() == 16);
+const RECORD_VALUES_AT: usize = 16;
 
-/// A field is its name and then its value, which is how generated code
-/// takes it to be and not something the language promises of a pair.
+/// The size of a record of `n` fields: never less than a `Value`, so that a
+/// reference to one is a reference to memory that is all its own.
+#[inline(always)]
+fn record_size(n: usize) -> usize {
+    (RECORD_VALUES_AT + 8 * n).max(std::mem::size_of::<Value>())
+}
+
+/// The names and the values of the fields of a record, in order of name;
+/// nothing for a word that is not a record.
+#[inline(always)]
+unsafe fn record_fields<'a>(record: u64) -> Option<(&'a [*const u8], &'a mut [u64])> {
+    if let Value::Record { len, names } = deref(record) {
+        let n = *len as usize;
+        return Some((
+            std::slice::from_raw_parts(*names, n),
+            std::slice::from_raw_parts_mut((record as usize + RECORD_VALUES_AT) as *mut u64, n),
+        ));
+    }
+    None
+}
+
+/// Room for a record of `n` fields called `names`, its values yet to be
+/// written: the caller writes every one before anything else can allocate.
+///
+/// The size the allocator is told the record has is that of what it uses,
+/// which for a record of few fields is less than the room it has. The
+/// collector reads all of an object, by that size, and takes every word that
+/// looks like a pointer for one; what a record does not use is what the
+/// memory last held, which in a block that is being used again is as often
+/// as not the fields of a record that is dead. Read as part of this one,
+/// each dead record kept so kept others, and a program that made nothing but
+/// short-lived records spent four fifths of its time collecting.
+#[inline(always)]
+unsafe fn record_alloc(n: usize, names: *const *const u8) -> u64 {
+    let record = immix_alloc(record_size(n), std::mem::align_of::<Value>());
+    *(record as *mut usize).sub(1) = RECORD_VALUES_AT + 8 * n;
+    std::ptr::write(record as *mut Value, Value::Record { len: n as u32, names });
+    record as u64
+}
+
+/// The layout generated code takes a record to have.
 unsafe fn record_layout_check() {
-    let field: (*const u8, u64) = (1 as *const u8, 2);
-    let words: [u64; 2] = std::mem::transmute(field);
-    if words != [1, 2] {
-        crash!("a record field is not laid out as generated code expects");
+    let record = rt_record_new(2);
+    rt_record_set(record, 0, b"a\0".as_ptr(), 0x33);
+    rt_record_set(record, 1, b"b\0".as_ptr(), 0x55);
+    let words = record as *const u64;
+    let names = *words.add(1) as *const *const u8;
+    let good = *(record as *const u8) == 12
+        && *(record as *const u32).add(1) == 2
+        && *names.add(1) == b"b\0".as_ptr()
+        && *words.add(2) == 0x33
+        && *words.add(3) == 0x55
+        && rt_access(record, b"b\0".as_ptr()) == 0x55;
+    if !good {
+        crash!("a record is not laid out as generated code expects");
     }
 }
 
+/// A record of `n` fields with no names yet and no values: the runtime's own
+/// way of making one, a field at a time with `rt_record_set`. Its names are
+/// an array of its own, where a record generated code makes shares one.
 #[no_mangle]
 pub unsafe extern "C" fn rt_record_new(n: i32) -> u64 {
     let n = n.max(0) as usize;
-    let (value, behind) = alloc_behind::<(*const u8, u64)>(n);
+    let names: *mut *const u8 = if n == 0 {
+        std::ptr::NonNull::dangling().as_ptr()
+    } else {
+        immix_alloc(n * 8, 8) as *mut *const u8
+    };
     for i in 0..n {
-        std::ptr::write(behind.add(i), (std::ptr::null(), 0u64));
+        *names.add(i) = std::ptr::null();
     }
-    std::ptr::write(value, Value::Record { fields: Vec::from_raw_parts(behind, n, n) });
-    value as u64
+    let record = record_alloc(n, names);
+    let values = (record as usize + RECORD_VALUES_AT) as *mut u64;
+    for i in 0..n {
+        *values.add(i) = 0;
+    }
+    record
 }
 
 #[no_mangle]
@@ -2445,20 +2620,28 @@ pub unsafe extern "C" fn rt_record_set(
     name: *const u8,
     value: u64,
 ) {
-    if let Value::Record { fields } = deref_mut(record) {
-        fields[i as usize] = (name, value);
+    if let Some((names, values)) = record_fields(record) {
+        let i = i as usize;
+        // The names of a record made here are this record's to write.
+        if names[i] != name {
+            *(names.as_ptr() as *mut *const u8).add(i) = name;
+        }
+        values[i] = value;
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_record_clone(record: u64) -> u64 {
     match deref(record) {
-        Value::Record { fields } => {
-            let n = fields.len();
-            let (value, behind) = alloc_behind::<(*const u8, u64)>(n);
-            std::ptr::copy_nonoverlapping(fields.as_ptr(), behind, n);
-            std::ptr::write(value, Value::Record { fields: Vec::from_raw_parts(behind, n, n) });
-            value as u64
+        Value::Record { len, names } => {
+            let (n, names) = (*len as usize, *names);
+            let clone = record_alloc(n, names);
+            copy_words(
+                (record as usize + RECORD_VALUES_AT) as *const u64,
+                (clone as usize + RECORD_VALUES_AT) as *mut u64,
+                n,
+            );
+            clone
         }
         _ => crash!("record clone: not a record"),
     }
@@ -2466,10 +2649,10 @@ pub unsafe extern "C" fn rt_record_clone(record: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_record_replace(record: u64, name: *const u8, value: u64) {
-    if let Value::Record { fields } = deref_mut(record) {
-        for field in fields.iter_mut() {
-            if ceq(field.0, name) {
-                field.1 = value;
+    if let Some((names, values)) = record_fields(record) {
+        for (i, &field_name) in names.iter().enumerate() {
+            if ceq(field_name, name) {
+                values[i] = value;
                 return;
             }
         }
@@ -2486,18 +2669,15 @@ pub unsafe extern "C" fn rt_record_replace(record: u64, name: *const u8, value: 
 /// the long way and remembered.
 #[no_mangle]
 pub unsafe extern "C" fn rt_access_at(record: u64, name: *const u8, at: *mut usize) -> u64 {
-    if let Value::Record { fields } = deref(record) {
+    if let Some((names, values)) = record_fields(record) {
         let guess = *at;
-        if guess < fields.len() {
-            let (field_name, value) = *fields.get_unchecked(guess);
-            if field_name == name {
-                return value;
-            }
+        if guess < names.len() && *names.get_unchecked(guess) == name {
+            return *values.get_unchecked(guess);
         }
-        for (i, &(field_name, value)) in fields.iter().enumerate() {
+        for (i, &field_name) in names.iter().enumerate() {
             if ceq(field_name, name) {
                 *at = i;
-                return value;
+                return values[i];
             }
         }
     }
@@ -2512,15 +2692,15 @@ pub unsafe extern "C" fn rt_record_replace_at(
     value: u64,
     at: *mut usize,
 ) {
-    if let Value::Record { fields } = deref_mut(record) {
+    if let Some((names, values)) = record_fields(record) {
         let guess = *at;
-        if guess < fields.len() && fields.get_unchecked(guess).0 == name {
-            fields.get_unchecked_mut(guess).1 = value;
+        if guess < names.len() && *names.get_unchecked(guess) == name {
+            *values.get_unchecked_mut(guess) = value;
             return;
         }
-        for (i, field) in fields.iter_mut().enumerate() {
-            if ceq(field.0, name) {
-                field.1 = value;
+        for (i, &field_name) in names.iter().enumerate() {
+            if ceq(field_name, name) {
+                values[i] = value;
                 *at = i;
                 return;
             }
@@ -2532,10 +2712,10 @@ pub unsafe extern "C" fn rt_record_replace_at(
 #[no_mangle]
 #[inline]
 pub unsafe extern "C" fn rt_access(record: u64, name: *const u8) -> u64 {
-    if let Value::Record { fields } = deref(record) {
-        for &(field_name, value) in fields {
+    if let Some((names, values)) = record_fields(record) {
+        for (i, &field_name) in names.iter().enumerate() {
             if ceq(field_name, name) {
-                return value;
+                return values[i];
             }
         }
     }
@@ -3189,8 +3369,17 @@ unsafe fn value_eq(a: u64, b: u64) -> bool {
         (Value::Tuple(x), Value::Tuple(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(&p, &q)| value_eq(p, q))
         }
-        (Value::Record { fields }, Value::Record { .. }) => {
-            fields.iter().all(|&(name, value)| value_eq(value, rt_access(b, name)))
+        (Value::Record { names: a_names, .. }, Value::Record { names: b_names, .. }) => {
+            let same_shape = a_names == b_names;
+            let (Some((names, values)), Some((_, others))) = (record_fields(a), record_fields(b)) else {
+                return false;
+            };
+            if same_shape {
+                // Field for field: they are in the same places.
+                values.iter().zip(others.iter()).all(|(&p, &q)| value_eq(p, q))
+            } else {
+                names.iter().zip(values.iter()).all(|(&name, &value)| value_eq(value, rt_access(b, name)))
+            }
         }
         // Dict/Set are balanced trees whose shape isn't canonical (same
         // contents, different rotations), so compare by in-order contents.
@@ -3676,8 +3865,9 @@ unsafe extern "C" fn list_range(lo: u64, hi: u64) -> u64 {
 #[export_name = "rtb$List$map"]
 unsafe extern "C" fn list_map(f: u64, xs: u64) -> u64 {
     let mut out: Vec<u64> = Vec::with_capacity(list_len(xs));
+    let f = Call1::of(f);
     list_each(xs, |x| {
-        out.push(ap1(f, x));
+        out.push(f.call(x));
         true
     });
     list_from_vec(out)
@@ -3693,8 +3883,9 @@ unsafe extern "C" fn list_indexed_map(f: u64, xs: u64) -> u64 {
 }
 #[export_name = "rtb$List$foldl"]
 unsafe extern "C" fn list_foldl(f: u64, mut acc: u64, xs: u64) -> u64 {
+    let f = Call2::of(f);
     list_each(xs, |x| {
-        acc = ap2(f, x, acc);
+        acc = f.call(x, acc);
         true
     });
     acc
@@ -3721,8 +3912,10 @@ unsafe extern "C" fn list_foldr(f: u64, mut acc: u64, xs: u64) -> u64 {
 #[export_name = "rtb$List$filter"]
 unsafe extern "C" fn list_filter(is_good: u64, xs: u64) -> u64 {
     let mut out: Vec<u64> = Vec::new();
+    // There is one `True`, and generated code answers with it.
+    let (is_good, yes) = (Call1::of(is_good), tru());
     list_each(xs, |x| {
-        if rt_is_true(ap1(is_good, x)) {
+        if is_good.call(x) == yes {
             out.push(x);
         }
         true
@@ -3732,8 +3925,9 @@ unsafe extern "C" fn list_filter(is_good: u64, xs: u64) -> u64 {
 #[export_name = "rtb$List$filterMap"]
 unsafe extern "C" fn list_filter_map(f: u64, xs: u64) -> u64 {
     let mut out: Vec<u64> = Vec::new();
+    let f = Call1::of(f);
     list_each(xs, |x| {
-        let m = ap1(f, x);
+        let m = f.call(x);
         if is_ctor0(m) {
             out.push(rt_ctor_arg(m, 0));
         }
@@ -3753,13 +3947,22 @@ unsafe extern "C" fn list_reverse(xs: u64) -> u64 {
 }
 #[export_name = "rtb$List$member"]
 unsafe extern "C" fn list_member(y: u64, xs: u64) -> u64 {
+    // An Int is the one that is looked for if it is the same word, and is
+    // not if it is another Int: no need to ask what either is, which is what
+    // `value_eq` begins by doing. Anything else (a Float that is that whole
+    // number, among them) is its to say.
+    if is_int(y) {
+        return rt_bool(!list_each(xs, |x| x != y && (is_int(x) || !value_eq(y, x))));
+    }
     rt_bool(!list_each(xs, |x| !value_eq(y, x)))
 }
 unsafe extern "C" fn list_all(is_good: u64, xs: u64) -> u64 {
-    rt_bool(list_each(xs, |x| rt_is_true(ap1(is_good, x))))
+    let (is_good, yes) = (Call1::of(is_good), tru());
+    rt_bool(list_each(xs, |x| is_good.call(x) == yes))
 }
 unsafe extern "C" fn list_any(is_good: u64, xs: u64) -> u64 {
-    rt_bool(!list_each(xs, |x| !rt_is_true(ap1(is_good, x))))
+    let (is_good, yes) = (Call1::of(is_good), tru());
+    rt_bool(!list_each(xs, |x| is_good.call(x) != yes))
 }
 /// The element that `keep(candidate, best)` holds on to, or `Nothing`.
 #[inline(always)]
@@ -3776,11 +3979,24 @@ unsafe fn list_best(xs: u64, keep: impl Fn(u64, u64) -> bool) -> u64 {
         None => nothing(),
     }
 }
+// Two Ints are in the order their value words are.
 unsafe extern "C" fn list_maximum(xs: u64) -> u64 {
-    list_best(xs, |x, best| value_cmp(x, best) > 0)
+    list_best(xs, |x, best| {
+        if is_int(x) && is_int(best) {
+            (x as i64) > (best as i64)
+        } else {
+            value_cmp(x, best) > 0
+        }
+    })
 }
 unsafe extern "C" fn list_minimum(xs: u64) -> u64 {
-    list_best(xs, |x, best| value_cmp(x, best) < 0)
+    list_best(xs, |x, best| {
+        if is_int(x) && is_int(best) {
+            (x as i64) < (best as i64)
+        } else {
+            value_cmp(x, best) < 0
+        }
+    })
 }
 #[export_name = "rtb$List$sum"]
 unsafe extern "C" fn list_sum(xs: u64) -> u64 {
@@ -4736,12 +4952,18 @@ unsafe fn debug_fmt(out: &mut String, v: u64) {
             }
             out.push(')');
         }
-        Value::Record { fields } => {
-            out.push_str("{ ");
+        Value::Record { .. } => {
             // elm renders record fields in alphabetical order, not definition order.
-            let mut sorted: Vec<&(*const u8, u64)> = fields.iter().collect();
+            let (names, values) = record_fields(v).unwrap();
+            if names.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{ ");
+            let mut sorted: Vec<(*const u8, u64)> =
+                names.iter().copied().zip(values.iter().copied()).collect();
             sorted.sort_by(|a, b| cname(a.0).cmp(cname(b.0)));
-            for (i, &&(name, value)) in sorted.iter().enumerate() {
+            for (i, &(name, value)) in sorted.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }

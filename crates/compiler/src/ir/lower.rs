@@ -382,6 +382,19 @@ impl Lowerer<'_> {
     /// Where `field` is among the fields of the record the expression at
     /// `region` is, in order of name: known when the checker gave that
     /// expression a record type with no row variable.
+    /// Every field of the record the expression at `region` is, in order of
+    /// name, when the checker gave it a record type with no row variable.
+    fn record_shape(&self, region: Region) -> Option<std::rc::Rc<[Name]>> {
+        match self.types?.get(&region)? {
+            can::Type::Record(fields, None) => {
+                let mut names: Vec<Name> = fields.iter().map(|(name, _)| name.clone()).collect();
+                names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                Some(names.into())
+            }
+            _ => None,
+        }
+    }
+
     fn field_place(&self, region: Region, field: &Name) -> Option<u32> {
         match self.types?.get(&region)? {
             can::Type::Record(fields, None) => {
@@ -965,6 +978,7 @@ impl Lowerer<'_> {
                 record: Box::new(self.expr(record, &TailCtx::No, false)),
                 field: field.value.clone(),
                 at: self.field_place(record.region, &field.value),
+                shape: self.record_shape(record.region),
             },
             Update(record, fields) => Expr::Update {
                 record: Box::new(self.expr(record, &TailCtx::No, false)),
@@ -972,6 +986,7 @@ impl Lowerer<'_> {
                     .iter()
                     .map(|(name, _)| self.field_place(record.region, &name.value))
                     .collect(),
+                shape: self.record_shape(record.region),
                 fields: self.fields(fields),
             },
             Record(fields) => Expr::Record(self.fields(fields)),
@@ -1079,6 +1094,7 @@ impl Lowerer<'_> {
                     record: Box::new(Expr::Local("r".to_string())),
                     field: field.clone(),
                     at: None,
+                    shape: None,
                 },
             });
         }
@@ -1546,6 +1562,7 @@ impl Lowerer<'_> {
                             record: Box::new(subject.clone()),
                             field: field.value.clone(),
                             at: None,
+                            shape: None,
                         },
                     ));
                 }

@@ -146,6 +146,8 @@ pub enum Expr {
         /// Where each of `fields` is in the record, when the type checker
         /// knows every field the record has: see `Access::at`.
         at: Option<Vec<u32>>,
+        /// Every field the record has, in order of name, when `at` is known.
+        shape: Option<std::rc::Rc<[Name]>>,
     },
     Access {
         record: Box<Expr>,
@@ -155,6 +157,9 @@ pub enum Expr {
         /// is a record with no row variable). A backend that lays a record's
         /// fields out in that order finds the field there.
         at: Option<u32>,
+        /// Every field the record has, in order of name, when `at` is known:
+        /// what a backend that marks a record with its shape looks for.
+        shape: Option<std::rc::Rc<[Name]>>,
     },
     /// Structural access produced by pattern compilation.
     GetField {

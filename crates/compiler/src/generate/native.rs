@@ -625,6 +625,24 @@ const CTOR_TAG: u64 = 10;
 const CTOR_INDEX_AT: u64 = 16;
 const CTOR_ARG0_AT: u64 = 24;
 
+/// A record (`Value::Record` in the runtime, which checks all of this when it
+/// starts: `record_layout_check`): its number, how many fields it has four
+/// bytes in, then the names of its fields, one array for every record of a
+/// shape, and then the value of each field in order of name. It is never
+/// smaller than a `Value`.
+const RECORD_TAG: u64 = 12;
+const RECORD_NAMES_AT: u64 = 8;
+const RECORD_VALUES_AT: u64 = 16;
+const VALUE_SIZE: u64 = 56;
+
+fn record_size(fields: usize) -> u64 {
+    (RECORD_VALUES_AT + 8 * fields as u64).max(VALUE_SIZE)
+}
+
+/// A record of more fields than this is copied by `memcpy`, and not a field
+/// at a time.
+const RECORD_COPY_INLINE: usize = 16;
+
 /// A closure: the byte that says the `Value` is one, where its function is,
 /// and where the two counts are that say how many arguments it takes and how
 /// many it has (read as one word: it takes `n` and has none where that word
@@ -728,6 +746,13 @@ struct Codegen<'ctx> {
     /// (`ALM_NO_STEADY_INTS`).
     steady: HashSet<String>,
     steady_loops: bool,
+    /// The names of the fields of each shape of record the program makes, in
+    /// order: a constant array that every record of the shape points to.
+    shapes: HashMap<Vec<String>, PointerValue<'ctx>>,
+    /// The function that allocates (`alloc`), once there is one, and whether
+    /// records are made and read here at all (`ALM_NO_INLINE_RECORD`).
+    alloc_fn: Option<FunctionValue<'ctx>>,
+    inline_record: bool,
 
     // Per-function state.
     cur_fn: Option<FunctionValue<'ctx>>,
@@ -769,6 +794,9 @@ impl<'ctx> Codegen<'ctx> {
             float_entry: std::env::var_os("ALM_NO_FLOAT_ENTRY").is_none(),
             steady: HashSet::new(),
             steady_loops: std::env::var_os("ALM_NO_STEADY_INTS").is_none(),
+            shapes: HashMap::new(),
+            alloc_fn: None,
+            inline_record: std::env::var_os("ALM_NO_INLINE_RECORD").is_none(),
             cur_fn: None,
             locals: HashMap::new(),
             slots: Vec::new(),
@@ -851,6 +879,19 @@ impl<'ctx> Codegen<'ctx> {
             };
             let f = self.module.add_function(name, fn_type, Some(Linkage::External));
             self.runtime.insert(name, f);
+        }
+        // These two only read: the double of a Float that is allocated, and a
+        // field looked up by name. Saying so lets the optimizer keep what it
+        // knows of memory across a call of one, which is the way seldom gone
+        // at every read of a Float and every read of a field: without it, a
+        // record was asked its shape again after each field read from it.
+        // (`memory(read)`: a read, 1, of each of the three kinds of memory
+        // the attribute tells apart, two bits to each.)
+        let reads = self
+            .ctx
+            .create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id("memory"), 0b01_01_01);
+        for name in ["rt_num", "rt_access"] {
+            self.runtime[name].add_attribute(AttributeLoc::Function, reads);
         }
         // Singleton values loaded directly by generated code (i64 words).
         for name in ["rt_true_v", "rt_false_v", "rt_unit_v"] {
@@ -1422,6 +1463,13 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 Some(self.divide(division, n, by))
             }
+            // `not`: the other of the two Bools there are.
+            Expr::CallBuiltin { symbol, args } if symbol == "rtk$Basics$not" && args.len() == 1 => {
+                let flag = self.gen_cond(&args[0])?;
+                let yes = self.foreign("rt_true_v");
+                let no = self.foreign("rt_false_v");
+                Some(self.builder.build_select(flag, no, yes, "not").unwrap().into_int_value())
+            }
             // `abs`, `min` and `max` of Ints: a compare and a choice, where a
             // call was. Of anything else (Floats, and for the last two
             // whatever can be compared) the runtime's.
@@ -1585,93 +1633,153 @@ impl<'ctx> Codegen<'ctx> {
                 // they are written (and evaluated) in: a record of a given
                 // type has each field in one place, which is what lets a
                 // read of one go straight there (`Expr::Access::at`).
-                let record =
-                    self.call_val("rt_record_new", &[self.i32c(fields.len() as u32).into()]);
+                let mut names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+                names.sort_unstable();
+                if !self.inline_record {
+                    let record =
+                        self.call_val("rt_record_new", &[self.i32c(fields.len() as u32).into()]);
+                    for (name, value) in fields.iter() {
+                        let v = self.gen(value)?;
+                        let place = names.binary_search(&name.as_str()).unwrap();
+                        let name_ptr = self.cstring(name.as_str());
+                        self.call_void(
+                            "rt_record_set",
+                            &[record.into(), self.i32c(place as u32).into(), name_ptr.into(), v.into()],
+                        );
+                    }
+                    return Some(record);
+                }
+                // Every value first: working one out may allocate, and what
+                // is allocated here is not a record until all of it is
+                // written.
+                let mut values = Vec::with_capacity(fields.len());
                 for (name, value) in fields.iter() {
-                    let v = self.gen(value)?;
-                    let place =
-                        fields.iter().filter(|(other, _)| other.as_str() < name.as_str()).count();
-                    let name_ptr = self.cstring(name.as_str());
-                    let (name_slot, value_slot) = self.field_slots(record, place as u32);
-                    self.builder.build_store(name_slot, name_ptr).unwrap();
-                    self.builder.build_store(value_slot, v).unwrap();
+                    let place = names.binary_search(&name.as_str()).unwrap();
+                    values.push((place, self.gen(value)?));
+                }
+                let shape = self.shape(&names);
+                let record = self.record(fields.len(), shape);
+                for (place, value) in values {
+                    self.store_at(record, RECORD_VALUES_AT + 8 * place as u64, value.into());
                 }
                 Some(record)
             }
-            Expr::Update { record, fields, at } => {
+            Expr::Update { record, fields, at, shape } => {
                 let base = self.gen(record)?;
-                let clone = self.call_val("rt_record_clone", &[base.into()]);
-                for (i, (name, value)) in fields.iter().enumerate() {
-                    let v = self.gen(value)?;
-                    let name_ptr = self.cstring(name.as_str());
-                    let remembered = self.field_place();
-                    let Some(place) = at.as_ref().map(|places| places[i]) else {
+                let typed = match (at, shape) {
+                    (Some(places), Some(shape)) if self.inline_record => Some((places, shape)),
+                    _ => None,
+                };
+                let Some((places, shape)) = typed else {
+                    let clone = self.call_val("rt_record_clone", &[base.into()]);
+                    for (name, value) in fields.iter() {
+                        let v = self.gen(value)?;
+                        let name_ptr = self.cstring(name.as_str());
+                        let remembered = self.field_place();
                         self.call_void(
                             "rt_record_replace_at",
                             &[clone.into(), name_ptr.into(), v.into(), remembered.into()],
                         );
-                        continue;
-                    };
-                    // The field is where its type says, and the name there
-                    // says so too; were it ever not, the runtime finds it.
-                    let direct = self.block("field");
-                    let search = self.block("search");
-                    let done = self.block("replaced");
-                    let (name_slot, value_slot) = self.field_slots(clone, place);
-                    let found = self.builder.build_load(self.ptr_t, name_slot, "name").unwrap();
-                    let same = self
-                        .builder
-                        .build_int_compare(
-                            IntPredicate::EQ,
-                            found.into_pointer_value(),
-                            name_ptr,
-                            "same",
-                        )
-                        .unwrap();
-                    self.builder.build_conditional_branch(same, direct, search).unwrap();
-                    self.builder.position_at_end(direct);
-                    self.builder.build_store(value_slot, v).unwrap();
-                    self.builder.build_unconditional_branch(done).unwrap();
-                    self.builder.position_at_end(search);
+                    }
+                    return Some(clone);
+                };
+                // The record's type says what fields it has. If it is of the
+                // shape generated code gives such a record, which the names it
+                // points to say, the copy is made here: room for it, the
+                // fields that stay, and the new ones in their places. A record
+                // of those fields made some other way (the runtime makes a
+                // few) is the runtime's to copy and to find the fields in.
+                let mut values = Vec::with_capacity(fields.len());
+                for (name, value) in fields.iter() {
+                    values.push((name, self.gen(value)?));
+                }
+                let names: Vec<&str> = shape.iter().map(|name| name.as_str()).collect();
+                let expected = self.shape(&names);
+                let found = self.load_ptr_at(base, RECORD_NAMES_AT, "names");
+                let same = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, found, expected, "shape")
+                    .unwrap();
+                let here = self.block("copy");
+                let there = self.block("clone");
+                let done = self.block("updated");
+                self.branch(same, here, there, true);
+
+                self.builder.position_at_end(here);
+                let n = names.len();
+                let copy = self.record(n, expected);
+                if n > RECORD_COPY_INLINE {
+                    let from = self.address(base, RECORD_VALUES_AT);
+                    let to = self.address(copy, RECORD_VALUES_AT);
+                    let size = self.i64_t.const_int(8 * n as u64, false);
+                    self.builder.build_memcpy(to, 8, from, 8, size).unwrap();
+                } else {
+                    for place in 0..n as u32 {
+                        if !places.contains(&place) {
+                            let at = RECORD_VALUES_AT + 8 * place as u64;
+                            let kept = self.load_at(base, at, self.i64_t, "kept");
+                            self.store_at(copy, at, kept.into());
+                        }
+                    }
+                }
+                for (place, (_, value)) in places.iter().zip(&values) {
+                    self.store_at(copy, RECORD_VALUES_AT + 8 * *place as u64, (*value).into());
+                }
+                let here = self.builder.get_insert_block().unwrap();
+                self.builder.build_unconditional_branch(done).unwrap();
+
+                self.builder.position_at_end(there);
+                let clone = self.call_val("rt_record_clone", &[base.into()]);
+                for (name, value) in &values {
+                    let name_ptr = self.cstring(name.as_str());
+                    let remembered = self.field_place();
                     self.call_void(
                         "rt_record_replace_at",
-                        &[clone.into(), name_ptr.into(), v.into(), remembered.into()],
+                        &[clone.into(), name_ptr.into(), (*value).into(), remembered.into()],
                     );
-                    self.builder.build_unconditional_branch(done).unwrap();
-                    self.builder.position_at_end(done);
                 }
-                Some(clone)
+                let there = self.builder.get_insert_block().unwrap();
+                self.builder.build_unconditional_branch(done).unwrap();
+
+                self.builder.position_at_end(done);
+                let phi = self.builder.build_phi(self.i64_t, "record").unwrap();
+                phi.add_incoming(&[(&copy, here), (&clone, there)]);
+                Some(phi.as_basic_value().into_int_value())
             }
-            Expr::Access { record, field, at } => {
+            Expr::Access { record, field, at, shape } => {
                 let r = self.gen(record)?;
                 let name_ptr = self.cstring(field.as_str());
-                let remembered = self.field_place();
-                let Some(place) = at else {
+                let typed = match (at, shape) {
+                    (Some(place), Some(shape)) if self.inline_record => Some((*place, shape)),
+                    _ => None,
+                };
+                let Some((place, shape)) = typed else {
+                    let remembered = self.field_place();
                     return Some(self.call_val(
                         "rt_access_at",
                         &[r.into(), name_ptr.into(), remembered.into()],
                     ));
                 };
-                // The type says where the field is: read it there. The name
-                // kept with it is checked all the same, and the runtime
-                // looks the field up if it is not the one.
+                // The type says where the field is, in a record of the shape
+                // generated code gives one of that type: if the names the
+                // record points to are that shape's, the field is read from
+                // its place. If not, the runtime looks it up.
+                let names: Vec<&str> = shape.iter().map(|name| name.as_str()).collect();
+                let expected = self.shape(&names);
+                let found = self.load_ptr_at(r, RECORD_NAMES_AT, "names");
+                let same = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, found, expected, "shape")
+                    .unwrap();
                 let direct = self.block("field");
                 let search = self.block("search");
                 let done = self.block("read");
-                let (name_slot, value_slot) = self.field_slots(r, *place);
-                let found = self.builder.build_load(self.ptr_t, name_slot, "name").unwrap();
-                let same = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, found.into_pointer_value(), name_ptr, "same")
-                    .unwrap();
-                self.builder.build_conditional_branch(same, direct, search).unwrap();
+                self.branch(same, direct, search, true);
                 self.builder.position_at_end(direct);
-                let here =
-                    self.builder.build_load(self.i64_t, value_slot, "field").unwrap().into_int_value();
+                let here = self.load_at(r, RECORD_VALUES_AT + 8 * place as u64, self.i64_t, "field");
                 self.builder.build_unconditional_branch(done).unwrap();
                 self.builder.position_at_end(search);
-                let looked_up =
-                    self.call_val("rt_access_at", &[r.into(), name_ptr.into(), remembered.into()]);
+                let looked_up = self.call_val("rt_access", &[r.into(), name_ptr.into()]);
                 self.builder.build_unconditional_branch(done).unwrap();
                 self.builder.position_at_end(done);
                 let phi = self.builder.build_phi(self.i64_t, "field").unwrap();
@@ -2294,6 +2402,17 @@ impl<'ctx> Codegen<'ctx> {
     /// The condition of an `if`, as an i1. A comparison is worked out as one
     /// and never becomes a Bool value on the way.
     fn gen_cond(&mut self, condition: &Expr) -> Option<IntValue<'ctx>> {
+        match condition {
+            Expr::Bool(flag) => return Some(self.i1_t.const_int(*flag as u64, false)),
+            Expr::Prim { op: op @ (PrimOp::And | PrimOp::Or), args, .. } => {
+                return self.either(*op, args);
+            }
+            Expr::CallBuiltin { symbol, args } if symbol == "rtk$Basics$not" && args.len() == 1 => {
+                let flag = self.gen_cond(&args[0])?;
+                return Some(self.builder.build_not(flag, "not").unwrap());
+            }
+            _ => {}
+        }
         if let Expr::Prim { op, args, float, int } = condition {
             if matches!(
                 op,
@@ -2313,6 +2432,37 @@ impl<'ctx> Codegen<'ctx> {
         }
         let w = self.gen(condition)?;
         Some(self.is_true(w))
+    }
+
+    /// `a && b` or `a || b`, as an i1: the right side is only evaluated when
+    /// the left does not already decide it, and neither is made a Bool value
+    /// to be asked which Bool it is. (It was: the left side chosen from the
+    /// two Bools and then compared with `True`, which the optimizer cannot
+    /// undo, not knowing that `True` and `False` are different words.)
+    fn either(&mut self, op: PrimOp, args: &[Expr]) -> Option<IntValue<'ctx>> {
+        let left = self.gen_cond(&args[0])?;
+        let decided = self.builder.get_insert_block().unwrap();
+        let right_bb = self.block("right");
+        let merge = self.block("either");
+        match op {
+            PrimOp::And => self.builder.build_conditional_branch(left, right_bb, merge).unwrap(),
+            _ => self.builder.build_conditional_branch(left, merge, right_bb).unwrap(),
+        };
+        self.builder.position_at_end(right_bb);
+        let right = self.gen_cond(&args[1]);
+        let from_right = self.builder.get_insert_block().unwrap();
+        if right.is_some() {
+            self.builder.build_unconditional_branch(merge).unwrap();
+        }
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i1_t, "flag").unwrap();
+        // Decided by the left: `False` for `&&`, `True` for `||`.
+        let early = self.i1_t.const_int((op == PrimOp::Or) as u64, false);
+        phi.add_incoming(&[(&early, decided)]);
+        if let Some(right) = right {
+            phi.add_incoming(&[(&right, from_right)]);
+        }
+        Some(phi.as_basic_value().into_int_value())
     }
 
     /// Are the value words `a` and `b` both Ints (the low bit set in each)?
@@ -2638,23 +2788,180 @@ impl<'ctx> Codegen<'ctx> {
         tipe: inkwell::types::IntType<'ctx>,
         name: &str,
     ) -> IntValue<'ctx> {
-        let at = self.i64_t.const_int(at, false);
-        let at = self.builder.build_int_add(of, at, "at").unwrap();
-        let slot = self.builder.build_int_to_ptr(at, self.ptr_t, "slot").unwrap();
+        let slot = self.address(of, at);
         self.builder.build_load(tipe, slot, name).unwrap().into_int_value()
     }
 
-    /// Where field number `place` of the record `record` has its name and
-    /// its value: see `RECORD_FIELDS_AT`.
-    fn field_slots(&self, record: IntValue<'ctx>, place: u32) -> (PointerValue<'ctx>, PointerValue<'ctx>) {
-        let name_at = self.i64_t.const_int(RECORD_FIELDS_AT + 16 * place as u64, false);
-        let value_at = self.i64_t.const_int(RECORD_FIELDS_AT + 16 * place as u64 + 8, false);
-        let name = self.builder.build_int_add(record, name_at, "name_at").unwrap();
-        let value = self.builder.build_int_add(record, value_at, "value_at").unwrap();
-        (
-            self.builder.build_int_to_ptr(name, self.ptr_t, "name_slot").unwrap(),
-            self.builder.build_int_to_ptr(value, self.ptr_t, "value_slot").unwrap(),
-        )
+    /// The address `at` bytes into the object `of`: so many bytes from the
+    /// pointer the word is, and said that way. The optimizer then knows two
+    /// places in one object apart, so that what was stored in one or read
+    /// from it is still known after a store to another; the sum of the word
+    /// and the offset made into a pointer told it nothing, and a field just
+    /// written was read back, and a record asked its shape before each of
+    /// three reads in a row.
+    fn address(&self, of: IntValue<'ctx>, at: u64) -> PointerValue<'ctx> {
+        let object = self.builder.build_int_to_ptr(of, self.ptr_t, "object").unwrap();
+        if at == 0 {
+            return object;
+        }
+        unsafe {
+            self.builder
+                .build_in_bounds_gep(self.ctx.i8_type(), object, &[self.i64_t.const_int(at, false)], "slot")
+                .unwrap()
+        }
+    }
+
+    fn store_at(&self, of: IntValue<'ctx>, at: u64, value: inkwell::values::BasicValueEnum<'ctx>) {
+        let slot = self.address(of, at);
+        self.builder.build_store(slot, value).unwrap();
+    }
+
+    fn load_ptr_at(&self, of: IntValue<'ctx>, at: u64, name: &str) -> PointerValue<'ctx> {
+        let slot = self.address(of, at);
+        self.builder.build_load(self.ptr_t, slot, name).unwrap().into_pointer_value()
+    }
+
+    /// A new record of `fields` fields of the shape `shape`, the values of
+    /// its fields yet to be written: its number and, four bytes in, how many
+    /// fields it has, and the names. The allocator is told the size of what
+    /// the record uses, not of the room it has: see the runtime's
+    /// `record_alloc`, which this is.
+    fn record(&mut self, fields: usize, shape: PointerValue<'ctx>) -> IntValue<'ctx> {
+        let record = self.alloc(record_size(fields), RECORD_VALUES_AT + 8 * fields as u64);
+        let header = self.i64_t.const_int(RECORD_TAG | (fields as u64) << 32, false);
+        self.store_at(record, 0, header.into());
+        self.store_at(record, RECORD_NAMES_AT, shape.into());
+        record
+    }
+
+    /// The names of the fields of a record, in order: the one array of them
+    /// for the shape, which is how a record says what shape it is.
+    fn shape(&mut self, names: &[&str]) -> PointerValue<'ctx> {
+        let key: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        if let Some(shape) = self.shapes.get(&key) {
+            return *shape;
+        }
+        // Never an array of none: a record of no fields has names too, to
+        // point at.
+        let mut pointers: Vec<PointerValue<'ctx>> = names.iter().map(|name| self.cstring(name)).collect();
+        if pointers.is_empty() {
+            pointers.push(self.ptr_t.const_null());
+        }
+        let array = self.ptr_t.const_array(&pointers);
+        let global = self.module.add_global(array.get_type(), None, "shape");
+        global.set_linkage(Linkage::Internal);
+        global.set_constant(true);
+        global.set_initializer(&array);
+        let shape = global.as_pointer_value();
+        self.shapes.insert(key, shape);
+        shape
+    }
+
+    /// Room for an object of `room` bytes, a multiple of 8, of which it uses
+    /// the first `used`, which is what the collector will read of it: the
+    /// runtime's `immix_alloc_as`, here. Where there is room in the current
+    /// block, which is nearly every time, that is a dozen instructions and no
+    /// call: the size in the word before the object, a bit set to say an
+    /// object starts there, and the block's cursor moved past it. Every word
+    /// of the `used` is the caller's to write, before anything else is
+    /// allocated.
+    fn alloc(&mut self, room: u64, used: u64) -> IntValue<'ctx> {
+        debug_assert!(room % 8 == 0 && used <= room);
+        let function = match self.alloc_fn {
+            Some(function) => function,
+            None => {
+                let function = self.emit_alloc();
+                self.alloc_fn = Some(function);
+                function
+            }
+        };
+        let (room, used) = (self.i64_t.const_int(room, false), self.i64_t.const_int(used, false));
+        self.builder
+            .build_call(function, &[room.into(), used.into()], "new")
+            .unwrap()
+            .try_as_basic_value()
+            .left()
+            .unwrap()
+            .into_int_value()
+    }
+
+    /// `alm.alloc`: see `alloc`. The runtime's `AlmHeap` is five words, of
+    /// which this reads the cursor, the end of the block, the bits that say
+    /// where objects start, and where the heap begins.
+    fn emit_alloc(&mut self) -> FunctionValue<'ctx> {
+        let heap_type = self.i64_t.array_type(5);
+        let heap = self.module.add_global(heap_type, None, "ALM_HEAP").as_pointer_value();
+        let slow_fn = self.module.add_function(
+            "rt_alloc_slow",
+            self.i64_t.fn_type(&[self.i64_t.into()], false),
+            Some(Linkage::External),
+        );
+        let function = self.module.add_function(
+            "alm.alloc",
+            self.i64_t.fn_type(&[self.i64_t.into(), self.i64_t.into()], false),
+            Some(Linkage::Internal),
+        );
+        let b = self.ctx.create_builder();
+        let entry = self.ctx.append_basic_block(function, "entry");
+        let fast = self.ctx.append_basic_block(function, "room");
+        let slow = self.ctx.append_basic_block(function, "none");
+        b.position_at_end(entry);
+        let room = function.get_nth_param(0).unwrap().into_int_value();
+        let used = function.get_nth_param(1).unwrap().into_int_value();
+        let word = |b: &Builder<'ctx>, i: u64, name: &str| unsafe {
+            b.build_in_bounds_gep(
+                heap_type,
+                heap,
+                &[self.i64_t.const_zero(), self.i64_t.const_int(i, false)],
+                name,
+            )
+            .unwrap()
+        };
+        let (cur_at, end_at) = (word(&b, 0, "cur_at"), word(&b, 1, "end_at"));
+        let (bits_at, base_at) = (word(&b, 3, "bits_at"), word(&b, 4, "base_at"));
+        let eight = self.i64_t.const_int(8, false);
+        let cur = b.build_load(self.i64_t, cur_at, "cur").unwrap().into_int_value();
+        let object = b.build_int_add(cur, eight, "object").unwrap();
+        let next = b.build_int_add(object, room, "next").unwrap();
+        let end = b.build_load(self.i64_t, end_at, "end").unwrap().into_int_value();
+        let fits = b.build_int_compare(IntPredicate::ULE, next, end, "fits").unwrap();
+        let branch = b.build_conditional_branch(fits, fast, slow).unwrap();
+        let weights = self.ctx.metadata_node(&[
+            self.ctx.metadata_string("branch_weights").into(),
+            self.i32_t.const_int(1 << 20, false).into(),
+            self.i32_t.const_int(1, false).into(),
+        ]);
+        branch.set_metadata(weights, self.ctx.get_kind_id("prof")).unwrap();
+
+        b.position_at_end(fast);
+        // The size, in the word before the object.
+        let header = b.build_int_to_ptr(cur, self.ptr_t, "header").unwrap();
+        b.build_store(header, used).unwrap();
+        // An object starts here: one bit for each eight bytes of the heap.
+        let base = b.build_load(self.i64_t, base_at, "base").unwrap().into_int_value();
+        let bits = b.build_load(self.i64_t, bits_at, "bits").unwrap().into_int_value();
+        let from_base = b.build_int_sub(object, base, "from_base").unwrap();
+        let granule = b.build_right_shift(from_base, self.i64_t.const_int(3, false), false, "granule").unwrap();
+        let byte = b.build_right_shift(granule, self.i64_t.const_int(3, false), false, "byte").unwrap();
+        let byte_at = b.build_int_add(bits, byte, "byte_at").unwrap();
+        let byte_at = b.build_int_to_ptr(byte_at, self.ptr_t, "byte_slot").unwrap();
+        let i8_t = self.ctx.i8_type();
+        let old = b.build_load(i8_t, byte_at, "old").unwrap().into_int_value();
+        let which = b.build_and(granule, self.i64_t.const_int(7, false), "which").unwrap();
+        let which = b.build_int_truncate(which, i8_t, "which8").unwrap();
+        let bit = b.build_left_shift(i8_t.const_int(1, false), which, "bit").unwrap();
+        b.build_store(byte_at, b.build_or(old, bit, "set").unwrap()).unwrap();
+        b.build_store(cur_at, next).unwrap();
+        b.build_return(Some(&object)).unwrap();
+
+        b.position_at_end(slow);
+        let call = b.build_call(slow_fn, &[room.into()], "made").unwrap();
+        let made = call.try_as_basic_value().left().unwrap().into_int_value();
+        let header = b.build_int_sub(made, eight, "header_at").unwrap();
+        let header = b.build_int_to_ptr(header, self.ptr_t, "header").unwrap();
+        b.build_store(header, used).unwrap();
+        b.build_return(Some(&made)).unwrap();
+        function
     }
 
     /// The value word of a double: the double itself, rotated, for nearly
@@ -3009,40 +3316,12 @@ impl<'ctx> Codegen<'ctx> {
                 return Some(self.builder.build_select(flag, yes, no, "bool").unwrap().into_int_value());
             }
         }
-        // `&&` and `||` short-circuit: the right side is only evaluated
-        // when the left does not already decide the result.
+        // `&&` and `||` short-circuit (`either`); the Bool is chosen at the end.
         if matches!(op, PrimOp::And | PrimOp::Or) {
-            let slot = self.alloca("bool");
-            let left = self.gen(&args[0])?;
-            let flag = self.is_true(left);
-            let eval_right = self.block("right");
-            let decided = self.block("decided");
-            let merge = self.block("merge");
-            let (on_true, on_false) = match op {
-                PrimOp::And => (eval_right, decided),
-                _ => (decided, eval_right),
-            };
-            self.builder
-                .build_conditional_branch(flag, on_true, on_false)
-                .unwrap();
-
-            self.builder.position_at_end(decided);
-            self.builder.build_store(slot, left).unwrap();
-            self.builder.build_unconditional_branch(merge).unwrap();
-
-            self.builder.position_at_end(eval_right);
-            if let Some(right) = self.gen(&args[1]) {
-                self.builder.build_store(slot, right).unwrap();
-                self.builder.build_unconditional_branch(merge).unwrap();
-            }
-
-            self.builder.position_at_end(merge);
-            return Some(
-                self.builder
-                    .build_load(self.i64_t, slot, "b")
-                    .unwrap()
-                    .into_int_value(),
-            );
+            let flag = self.either(op, args)?;
+            let yes = self.foreign("rt_true_v");
+            let no = self.foreign("rt_false_v");
+            return Some(self.builder.build_select(flag, yes, no, "bool").unwrap().into_int_value());
         }
 
         // Two Ints or two Floats are the common case of arithmetic and of a

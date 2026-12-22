@@ -4630,6 +4630,273 @@ main =
 }
 
 #[test]
+fn records_are_their_names_and_their_values() {
+    // In native code a record is how many fields it has, one array of their
+    // names that every record of its shape points to, and their values in
+    // order of name; generated code makes one, copies one with some fields
+    // new, and reads a field from its place when the type says what the
+    // record's fields are. So: records written in every order of field, of
+    // none, one, five, six and twenty fields; updates of one field and of
+    // several, of the first and the last; reads through a type that names
+    // the fields, through one that names only some, through an accessor
+    // function and through a pattern; a record the runtime makes (a URL)
+    // read and updated the same ways; equality of records made
+    // in different places; and `Debug.toString` of all of it.
+    assert_str_prog(
+        "records_shapes",
+        r##"module Test exposing (main)
+
+import Url
+
+
+type alias Vec =
+    { x : Float, y : Float }
+
+
+type alias Particle =
+    { pos : Vec, vel : Vec, mass : Float, bounces : Int, alive : Bool }
+
+
+type alias Wide =
+    { a : Int, b : Int, c : Int, d : Int, e : Int, f : Int, g : Int, h : Int, i : Int, j : Int, k : Int, l : Int, m : Int, n : Int, o : Int, p : Int, q : Int, r : Int, s : Int, t : Int }
+
+
+wide : Int -> Wide
+wide z =
+    { t = z + 19, a = z, s = z + 18, b = z + 1, r = z + 17, c = z + 2, q = z + 16, d = z + 3, p = z + 15, e = z + 4, o = z + 14, f = z + 5, n = z + 13, g = z + 6, m = z + 12, h = z + 7, l = z + 11, i = z + 8, k = z + 10, j = z + 9 }
+
+
+sumWide : Wide -> Int
+sumWide w =
+    w.a + 2 * w.b + 3 * w.c + w.d + w.e + w.f + w.g + w.h + w.i + w.j + w.k + w.l + w.m + w.n + w.o + w.p + w.q + w.r + 5 * w.s + 7 * w.t
+
+
+start : Int -> Particle
+start i =
+    { alive = True
+    , pos = { y = toFloat (modBy 37 i), x = toFloat (modBy 100 i) }
+    , bounces = 0
+    , vel = { x = toFloat (modBy 7 i) - 3, y = toFloat (modBy 5 i) - 2 }
+    , mass = 1 + toFloat (modBy 3 i)
+    }
+
+
+add : Vec -> Vec -> Vec
+add a b =
+    { x = a.x + b.x, y = a.y + b.y }
+
+
+scale : Float -> Vec -> Vec
+scale k v =
+    { x = v.x * k, y = v.y * k }
+
+
+step : Particle -> Particle
+step p =
+    let
+        moved =
+            { p | pos = add p.pos (scale 0.5 p.vel) }
+
+        vel =
+            moved.vel
+    in
+    if moved.pos.x < 0 || moved.pos.x > 100 then
+        { moved | vel = { vel | x = negate vel.x }, bounces = moved.bounces + 1 }
+
+    else if moved.pos.y < 0 || moved.pos.y > 100 then
+        { moved | vel = { vel | y = negate vel.y }, bounces = moved.bounces + 1 }
+
+    else if moved.bounces > 3 then
+        { moved | alive = False }
+
+    else
+        { moved | vel = { vel | y = vel.y - 0.25 / moved.mass } }
+
+
+run : Int -> Particle -> Particle
+run steps p =
+    if steps <= 0 || not p.alive then
+        p
+
+    else
+        run (steps - 1) (step p)
+
+
+named : { r | name : String } -> String
+named thing =
+    thing.name ++ "!"
+
+
+renamed : String -> { r | name : String } -> { r | name : String }
+renamed to thing =
+    { thing | name = to ++ thing.name }
+
+
+older : { r | age : Int, name : String } -> { r | age : Int, name : String }
+older who =
+    { who | age = who.age + 1, name = who.name ++ "+" }
+
+
+describe : { name : String, age : Int } -> String
+describe { name, age } =
+    name ++ "/" ++ String.fromInt age
+
+
+ints : List Int -> String
+ints items =
+    String.join "," (List.map String.fromInt items)
+
+
+terms : List (() -> String)
+terms =
+    [ \_ -> Debug.toString (start 7) ++ " " ++ Debug.toString { b = 1, a = "x", c = [ { z = 1, y = 2 } ] } ++ " " ++ Debug.toString {}
+    , \_ -> Debug.toString (List.map (\n -> run n (start 131)) [ 0, 1, 2, 10, 60, 300 ])
+    , \_ -> Debug.toString (List.map (\i -> (run 200 (start i)).bounces) (List.range 1 12)) ++ " " ++ Debug.toString (List.map (\i -> round (run 50 (start i)).pos.x) (List.range 1 12))
+    , \_ -> ints [ sumWide (wide 0), sumWide (wide 100), (wide 3).a, (wide 3).j, (wide 3).t ] ++ " " ++ Debug.toString (wide 1)
+    , \_ ->
+        let
+            w =
+                wide 10
+
+            changed =
+                { w | a = -1, t = -2, k = -3 }
+
+            again =
+                { changed | b = 0 }
+        in
+        ints [ sumWide changed, sumWide again, changed.a, changed.k, changed.t, again.b, again.c, w.a, w.t ] ++ " " ++ Debug.toString (again == changed) ++ Debug.toString ({ again | b = 11 } == changed)
+    , \_ -> String.join " " [ named { name = "a" }, named { name = "b", age = 3 }, named { zebra = 1, name = "c", apple = 2 }, named (renamed "re" { name = "d", id = 9 }), Debug.toString (renamed "x" { name = "y" }), Debug.toString (renamed "x" { aa = 1, name = "y", zz = 2 }) ]
+    , \_ -> Debug.toString (older { name = "n", age = 1 }) ++ Debug.toString (older { name = "n", age = 1, extra = [ 1.5 ] }) ++ describe (older { age = 41, name = "m" }) ++ " " ++ String.join "," (List.map .name [ { name = "p", age = 1 }, { age = 2, name = "q" } ]) ++ " " ++ ints (List.map .age [ { name = "p", age = 1 }, older { age = 2, name = "q" } ])
+    , \_ -> Debug.toString [ { x = 1, y = 2 } == { y = 2, x = 1 }, { x = 1, y = 2 } == { x = 1, y = 3 }, start 3 == start 3, start 3 == start 4, step (start 3) == step (start 3), { p = { q = [ 1 ] } } == { p = { q = [ 1 ] } }, {} == {} ]
+    , \_ ->
+        case Url.fromString "https://example.com:8042/over/there?name=ferret#nose" of
+            Just url ->
+                String.join " " [ url.host, url.path, Debug.toString url.port_, Debug.toString url.query, Debug.toString url.fragment, Url.toString { url | path = "/here", query = Nothing }, named { name = url.host }, Debug.toString (url == url), Debug.toString ({ url | host = "h" } == url), Debug.toString { host = url.host, path = url.path, port_ = url.port_, query = url.query, fragment = url.fragment } ]
+
+            Nothing ->
+                "no url"
+    , \_ ->
+        let
+            make n =
+                { id = n, tags = List.repeat n "t", inner = { id = n * 2, on = modBy 2 n == 0 } }
+
+            all =
+                List.map make (List.range 0 400)
+
+            bumped =
+                List.map (\r -> { r | inner = let i = r.inner in { i | id = i.id + r.id } }) all
+        in
+        ints [ List.sum (List.map (\r -> r.inner.id) bumped), List.length (List.filter (\r -> r.inner.on) bumped), List.sum (List.map (\r -> List.length r.tags) all) ]
+    ]
+
+
+main : String
+main =
+    String.join "\n" (List.map (\term -> term ()) terms)
+"##,
+    );
+}
+
+#[test]
+fn lists_are_searched_without_asking_each_time() {
+    // The native kernels that ask a question of a list (`member`, `any`,
+    // `all`, `maximum`, `minimum`) and those that call a function on each
+    // element (`map`, `filter`, `filterMap`, `foldl`) find out what the
+    // function is once, read a chunk's elements where they are, and compare
+    // Ints as the words they are. So: lists of one chunk and of several, of
+    // Ints, of Floats, of whole numbers that are Floats, of strings, of
+    // lists and of records; functions that captured nothing, one thing, four
+    // and five, that are kernel functions, that are given fewer arguments
+    // than they take and answer a function, and that allocate.
+    assert_str_prog(
+        "list_search",
+        r##"module Test exposing (main)
+
+
+chunked : List Int
+chunked =
+    List.concat [ [ 5, 3 ], [], List.foldl (::) [] (List.range 1 6), List.range 40 44 ] ++ [ -7 ] ++ List.drop 2 (List.range 1 5)
+
+
+halves : List Float
+halves =
+    List.map (\n -> toFloat n / 2) (List.range 0 9)
+
+
+between : Int -> Int -> Int -> Bool
+between lo hi x =
+    lo <= x && x <= hi
+
+
+within : Int -> Int -> Int -> Int -> Int -> Bool
+within a b c d x =
+    a + b <= x && x <= c + d
+
+
+within5 : Int -> Int -> Int -> Int -> Int -> Int -> Bool
+within5 a b c d e x =
+    a + b + e <= x && x <= c + d + e
+
+
+add3 : Int -> Int -> Int -> Int
+add3 a b c =
+    a + b + c
+
+
+weigh : Int -> Int -> Int -> Int -> Int
+weigh a b x acc =
+    acc * a + x * b
+
+
+bools : List Bool -> String
+bools flags =
+    String.join "" (List.map (\flag -> if flag then "T" else "F") flags)
+
+
+ints : List Int -> String
+ints items =
+    String.join "," (List.map String.fromInt items)
+
+
+floats : List Float -> String
+floats items =
+    String.join "," (List.map String.fromFloat items)
+
+
+terms : List (() -> String)
+terms =
+    [ \_ -> bools (List.map (\n -> List.member n chunked) [ 5, 3, 1, 6, 44, -7, 0, 45, 4, 2 ]) ++ " " ++ bools [ List.member 1 [], List.member 1 [ 1 ], List.member 2 [ 1 ] ]
+    , \_ -> bools [ List.member 2 halves, List.member 2.5 halves, List.member 5 halves, List.member 0 halves, List.member 3 [ 1.5, 3, 4.5 ], List.member 3.0 [ 1, 2, 3 ], List.member (0 / 0) [ 0 / 0 ], List.member (1 / 0) [ 1, 1 / 0 ] ]
+    , \_ -> bools [ List.member "b" [ "a", "b" ], List.member "c" [ "a", "b" ], List.member [ 1, 2 ] [ [ 1 ], [ 1, 2 ] ], List.member { x = 1 } [ { x = 2 }, { x = 1 } ], List.member ( 1, "a" ) [ ( 1, "b" ) ], List.member 'x' (String.toList "xyz"), List.member (Just 3) [ Nothing, Just 3 ] ]
+    , \_ -> Debug.toString [ List.maximum chunked, List.minimum chunked, List.maximum [], List.minimum [ 9 ], List.maximum [ 3, 3, 3 ], List.maximum (List.range -5 -1), List.minimum (List.range -5 -1) ]
+    , \_ -> Debug.toString [ List.maximum halves, List.minimum halves, List.maximum [ 1, 2.5, 2 ], List.minimum [ 3, 2.5, 4 ], List.maximum [ 2.5, 3 ], List.minimum [ -0.5, -1 ] ] ++ Debug.toString [ List.maximum [ "b", "abc", "c" ], List.minimum [ "b", "abc", "c" ] ] ++ Debug.toString (List.maximum [ ( 1, 'a' ), ( 1, 'b' ), ( 0, 'z' ) ]) ++ Debug.toString (List.minimum [ [ 2 ], [ 1, 9 ], [ 1 ] ])
+    , \_ -> bools [ List.any (\x -> x > 43) chunked, List.any (\x -> x > 44) chunked, List.all (\x -> x > -8) chunked, List.all (\x -> x > -7) chunked, List.any (\x -> x == 0) [], List.all (\x -> x == 0) [], List.any (between 41 42) chunked, List.all (between -7 44) chunked, List.all (between -6 44) chunked ]
+    , \_ -> bools [ List.any (within 20 20 1 40) chunked, List.any (within 20 30 1 40) chunked, List.all (within -3 -4 22 22) chunked, List.any (within5 10 10 1 20 20) chunked, List.all (within5 -1 -2 20 20 -4) chunked, List.any (within5 0 0 0 0 100) chunked ]
+    , \_ -> bools [ List.any Char.isDigit (String.toList "ab1"), List.all Char.isDigit (String.toList "ab1"), List.any String.isEmpty [ "a", "" ], List.all (String.contains "a") [ "ab", "ba" ], List.any not [ True, True ], List.all identity [ True, False ] ]
+    , \_ -> ints (List.filter (\x -> modBy 2 x == 0) chunked) ++ " " ++ ints (List.filter (between 2 5) chunked) ++ " " ++ ints (List.filter (within5 1 1 1 1 40) chunked) ++ " " ++ floats (List.filter (\x -> x > 3) halves) ++ " " ++ String.join "" (List.filter (String.startsWith "a") [ "ab", "ba", "a" ]) ++ ints (List.filter (always False) chunked)
+    , \_ -> ints (List.map (add3 1 2) chunked) ++ " " ++ ints (List.map (\f -> f 10) (List.map (add3 1) [ 1, 2 ])) ++ " " ++ ints (List.map (\f -> f 1 1) (List.map add3 [ 5, 6 ])) ++ " " ++ String.join "," (List.map String.fromInt chunked) ++ " " ++ ints (List.map String.length (List.map (String.repeat 3) [ "ab", "" ]))
+    , \_ -> ints (List.filterMap (\x -> if x > 4 then Just (x * 2) else Nothing) chunked) ++ " " ++ ints (List.filterMap String.toInt [ "1", "x", "22" ]) ++ " " ++ ints (List.filterMap List.head [ [], [ 3 ], [ 4, 5 ] ])
+    , \_ -> ints [ List.foldl (+) 0 chunked, List.foldl (weigh 3 2) 1 [ 1, 2, 3 ], List.foldl (\x acc -> acc * 2 + x) 0 [ 1, 0, 1, 1 ], List.foldl max 0 chunked, List.length (List.foldl (::) [] chunked), List.foldl (\x acc -> acc + String.length x) 0 [ "ab", "c" ] ] ++ " " ++ ints (List.foldl (\x acc -> x :: List.map (\y -> y + x) acc) [] [ 1, 2, 3 ])
+    , \_ ->
+        let
+            big =
+                List.range 1 3000
+
+            lists =
+                List.map (\n -> List.range n (n + 3)) (List.range 1 300)
+        in
+        ints [ List.length (List.filter (\x -> List.member x [ 7, 77, 777, 2999, 3001 ]) big), List.length (List.filter (List.any (\x -> modBy 97 x == 0)) lists), List.length (List.filter (List.all (\x -> modBy 5 x /= 0)) lists), List.sum (List.filterMap List.maximum lists), List.sum (List.map (\xs -> String.length (String.join "" (List.map String.fromInt xs))) lists) ]
+    ]
+
+
+main : String
+main =
+    String.join "\n" (List.map (\term -> term ()) terms)
+"##,
+    );
+}
+
+#[test]
 fn loops_of_numbers_keep_them_as_numbers() {
     // Native code holds a loop's numbers as what they are: a top-level
     // number written out is that number where it is used; a parameter that
