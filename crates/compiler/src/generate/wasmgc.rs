@@ -223,7 +223,7 @@ fn tree_shake(bytes: &[u8]) -> (Vec<u8>, std::collections::HashSet<usize>) {
 }
 
 mod json;
-use json::{JsonTypes, G_JFAIL, JSON_GLOBALS, JX_ARR_MAP, JX_ARR_OF_LIST, JX_COUNT, JX_NUMBER, JX_OBJ_EQ, JX_OBJ_OF_LIST, J_OBJ};
+use json::{Asm, JsonTypes, G_JFAIL, JSON_GLOBALS, JX_ARR_MAP, JX_ARR_OF_LIST, JX_COUNT, JX_NUMBER, JX_OBJ_EQ, JX_OBJ_OF_LIST, J_OBJ};
 
 const T_INT: u32 = 0; // struct { i64 }
 const T_FLOAT: u32 = 1; // struct { f64 }
@@ -10622,86 +10622,60 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    /// str_indexes(sub, s) : ascending list of the byte offsets where `sub`
-    /// occurs in `s` (empty `sub` → []). Byte-indexed — exact for ASCII (which
-    /// is where it's used); JS returns UTF-16 indices for astral text.
+    /// str_indexes(sub, s) : where `sub` is in `s`, each place counted as JS
+    /// counts it, in UTF-16 units, and looked for from the end of the one
+    /// before (an empty `sub` is nowhere).
     fn emit_str_indexes(&self) -> Function {
-        // params sub(0), s(1). locals: subS(2),sS(3):ref T_STR;
-        //   sublen(4),slen(5),i(6),k(7),ok(8):i32; acc(9):eqref
-        let mut f = Function::new([(2, ref_to(T_STR)), (5, ValType::I32), (1, eqref())]);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&cast_to(T_STR));
-        f.instruction(&Instruction::LocalSet(2));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&cast_to(T_STR));
-        f.instruction(&Instruction::LocalSet(3));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::ArrayLen);
-        f.instruction(&Instruction::LocalSet(4)); // sublen
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::ArrayLen);
-        f.instruction(&Instruction::LocalSet(5)); // slen
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::LocalSet(9)); // acc
-        // empty sub → []
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(6)); // i
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        // while i + sublen <= slen
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::BrIf(1));
-        // ok = 1; for k in 0..sublen: if sS[i+k] != subS[k] { ok=0; break }
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::LocalSet(8));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(7));
-        loop_head(&mut f, 7, 4);
-        f.instruction(&Instruction::LocalGet(3)); // sS
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::ArrayGetU(T_STR));
-        f.instruction(&Instruction::LocalGet(2)); // subS
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::ArrayGetU(T_STR));
-        f.instruction(&Instruction::I32Ne);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(8));
-        f.instruction(&Instruction::Br(2)); // break inner
-        f.instruction(&Instruction::End);
-        loop_tail(&mut f, 7);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // if ok: acc = cons(box(i), acc)
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::I64ExtendI32S);
-        f.instruction(&Instruction::Call(self.box_int_idx));
-        f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::LocalSet(9));
-        f.instruction(&Instruction::End);
-        loop_tail(&mut f, 6);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // reverse (we prepended) → ascending
-        f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.list_reverse_idx));
-        f.instruction(&Instruction::End);
-        f
+        // params sub(0), s(1)
+        let mut a = Asm::new(2);
+        let (sublen, slen, i, k, units, sub_units, count, n, b) =
+            (a.i32(), a.i32(), a.i32(), a.i32(), a.i32(), a.i32(), a.i32(), a.i32(), a.i32());
+        let (sub, s) = (a.s(), a.s());
+        let data = a.arr();
+        a.get(0).cast(T_STR).tee(sub).alen().set(sublen);
+        a.get(1).cast(T_STR).tee(s).alen().set(slen);
+        a.get(sublen).eqz().if_();
+        push_empty_list(&mut a.f);
+        a.ret().end();
+        a.get(0).call(self.str_length_idx).call(self.unbox_int_idx).op(Instruction::I32WrapI64).set(sub_units);
+        // Counted, then written into a list made the size it is to be.
+        for filling in [false, true] {
+            if filling {
+                a.get(count).eqz().if_();
+                push_empty_list(&mut a.f);
+                a.ret().end();
+                a.get(count).anew(T_ARR).set(data);
+            }
+            a.c(0).set(i).c(0).set(units);
+            a.block().loop_();
+            a.get(i).get(sublen).add().get(slen).gt().br_if(1);
+            a.c(0).set(k);
+            a.block().loop_();
+            a.get(k).get(sublen).ge().br_if(1);
+            a.get(s).get(i).get(k).add().byte().get(sub).get(k).byte().ne().br_if(1);
+            a.bump(k, 1).br(0);
+            a.end().end();
+            a.get(k).get(sublen).eq_().if_();
+            if filling {
+                a.get(data).get(n).get(units).op(Instruction::I64ExtendI32U).call(self.box_int_idx).aset();
+                a.bump(n, 1);
+            } else {
+                a.bump(count, 1);
+            }
+            a.get(units).get(sub_units).add().set(units);
+            a.get(i).get(sublen).add().set(i);
+            a.else_();
+            // A byte on: a unit where a character begins, and one more where
+            // it is a character of four bytes.
+            a.get(s).get(i).byte().set(b);
+            a.get(units).get(b).c(0xC0).and().c(0x80).ne().add().get(b).c(0xF0).op(Instruction::I32GeU).add().set(units);
+            a.bump(i, 1);
+            a.end();
+            a.br(0);
+            a.end().end();
+        }
+        a.list_of(count, data);
+        a.finish()
     }
 
     /// str_from_float(x) : String.fromFloat — the host renders `String(x)` into
@@ -11741,105 +11715,80 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    /// str_range(n, s) : byte-range slice implementing left/right/dropLeft/
-    /// dropRight (ASCII-correct; byte-indexed, so non-ASCII parity is partial).
-    /// The half-open range [a, b) is `from_end`/`drop`-selected then clamped.
+    /// str_range(n, s) : left, right, dropLeft and dropRight. `n` counts as
+    /// JS counts, in UTF-16 units: a character of four bytes is two, any other
+    /// one. A count that ends between the two units of one character ends
+    /// before that character, which UTF-8 cannot hold half of.
     fn emit_str_range(&self, from_end: bool, drop: bool) -> Function {
-        // params: n(0), s(1). locals: sstr(2):str, nval(3), len(4), a(5), b(6), i(7):i32, out(8):str
-        let mut f = Function::new([
-            (1, ref_to(T_STR)),
-            (5, ValType::I32),
-            (1, ref_to(T_STR)),
-        ]);
-        str_arg_len(&mut f, 1, 2, 4);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.unbox_int_idx));
-        f.instruction(&Instruction::I32WrapI64);
-        f.instruction(&Instruction::LocalSet(3));
-        // a
-        match (from_end, drop) {
-            (false, _) => {
-                f.instruction(&Instruction::I32Const(0)); // left / dropRight
-            }
-            (true, false) => {
-                f.instruction(&Instruction::LocalGet(4)); // right: len - n
-                f.instruction(&Instruction::LocalGet(3));
-                f.instruction(&Instruction::I32Sub);
-            }
-            (true, true) => {
-                f.instruction(&Instruction::LocalGet(3)); // dropLeft: n
-            }
+        // params: n(0), s(1)
+        let mut a = Asm::new(2);
+        let (n, len, at, i, lead) = (a.i32(), a.i32(), a.i32(), a.i32(), a.i32());
+        let n64 = a.i64();
+        let (s, out) = (a.s(), a.s());
+        a.get(1).cast(T_STR).tee(s).alen().set(len);
+        // n within [0, len]: there are no more units than bytes.
+        a.get(0).call(self.unbox_int_idx).tee(n64).c64(0).op(Instruction::I64LeS).if_();
+        a.c(0).set(n);
+        a.else_();
+        a.get(n64).get(len).op(Instruction::I64ExtendI32U).op(Instruction::I64GtS).if_();
+        a.get(len).set(n);
+        a.else_();
+        a.get(n64).op(Instruction::I32WrapI64).set(n);
+        a.end();
+        a.end();
+        if from_end == drop {
+            // left, dropLeft: `at` is the byte the first n units end at.
+            a.block().loop_();
+            a.get(n).c(0).le().br_if(1);
+            a.get(at).get(len).ge().br_if(1);
+            a.get(s).get(at).byte().tee(lead).c(0xF0).op(Instruction::I32GeU).if_();
+            a.get(n).c(2).lt().br_if(2);
+            a.bump(n, -2).bump(at, 4);
+            a.else_();
+            a.bump(n, -1);
+            a.get(at).c(1).add();
+            a.get(lead).c(0xC0).op(Instruction::I32GeU).add();
+            a.get(lead).c(0xE0).op(Instruction::I32GeU).add().set(at);
+            a.end();
+            a.br(0);
+            a.end().end();
+            a.get(at).get(len).gt().if_().get(len).set(at).end();
+        } else {
+            // right, dropRight: `at` is the byte the last n units begin at.
+            a.get(len).set(at);
+            a.block().loop_();
+            a.get(n).c(0).le().br_if(1);
+            a.get(at).c(0).le().br_if(1);
+            // Back to the byte that begins the character before.
+            a.get(at).set(i);
+            a.block().loop_();
+            a.bump(i, -1);
+            a.get(i).c(0).le().br_if(1);
+            a.get(s).get(i).byte().c(0xC0).and().c(0x80).eq_().br_if(0);
+            a.end().end();
+            a.get(s).get(i).byte().c(0xF0).op(Instruction::I32GeU).if_();
+            a.get(n).c(2).lt().br_if(2);
+            a.bump(n, -2);
+            a.else_();
+            a.bump(n, -1);
+            a.end();
+            a.get(i).set(at);
+            a.br(0);
+            a.end().end();
         }
-        f.instruction(&Instruction::LocalSet(5));
-        // b
-        match (from_end, drop) {
-            (false, false) => {
-                f.instruction(&Instruction::LocalGet(3)); // left: n
-            }
-            (false, true) => {
-                f.instruction(&Instruction::LocalGet(4)); // dropRight: len - n
-                f.instruction(&Instruction::LocalGet(3));
-                f.instruction(&Instruction::I32Sub);
-            }
-            (true, _) => {
-                f.instruction(&Instruction::LocalGet(4)); // right / dropLeft: len
-            }
+        if from_end {
+            // right, dropLeft: from `at` to the end.
+            a.get(at).eqz().if_().get(s).ret().end();
+            a.get(len).get(at).sub().tee(n).anew(T_STR).set(out);
+            a.get(out).c(0).get(s).get(at).get(n).acopy(T_STR);
+        } else {
+            // left, dropRight: up to `at`.
+            a.get(at).get(len).eq_().if_().get(s).ret().end();
+            a.get(at).anew(T_STR).set(out);
+            a.get(out).c(0).get(s).c(0).get(at).acopy(T_STR);
         }
-        f.instruction(&Instruction::LocalSet(6));
-        // clamp a and b into [0, len]; then a = min(a, b)
-        for slot in [5u32, 6] {
-            f.instruction(&Instruction::LocalGet(slot));
-            f.instruction(&Instruction::LocalGet(4));
-            f.instruction(&Instruction::I32GtS);
-            f.instruction(&Instruction::If(BlockType::Empty));
-            f.instruction(&Instruction::LocalGet(4));
-            f.instruction(&Instruction::LocalSet(slot));
-            f.instruction(&Instruction::End);
-            f.instruction(&Instruction::LocalGet(slot));
-            f.instruction(&Instruction::I32Const(0));
-            f.instruction(&Instruction::I32LtS);
-            f.instruction(&Instruction::If(BlockType::Empty));
-            f.instruction(&Instruction::I32Const(0));
-            f.instruction(&Instruction::LocalSet(slot));
-            f.instruction(&Instruction::End);
-        }
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalSet(5));
-        f.instruction(&Instruction::End);
-        // out = new(b - a); copy sstr[a + i]
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::ArrayNewDefault(T_STR));
-        f.instruction(&Instruction::LocalSet(8));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(7));
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::I32GeS);
-        f.instruction(&Instruction::BrIf(1));
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::ArrayGetU(T_STR));
-        f.instruction(&Instruction::ArraySet(T_STR));
-        loop_tail(&mut f, 7);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::End);
-        f
+        a.get(out);
+        a.finish()
     }
 
     /// str_to_int(s) : parse to `Maybe Int` (optional leading +/-, then ASCII

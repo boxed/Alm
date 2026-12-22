@@ -4630,6 +4630,75 @@ main =
 }
 
 #[test]
+fn strings_are_made_once() {
+    // Native code makes a string in one allocation, text with it; looks for a
+    // short string a byte at a time; replaces without splitting; hands back
+    // the string it was given where nothing changes; and appends a run of
+    // `++` in one go. So: each of those with matches at either end, next to
+    // each other, overlapping, absent and of more than one byte; runs of `++`
+    // of strings short and long, of lists, and nested on either side.
+    assert_str_prog(
+        "strings_made_once",
+        r##"module Test exposing (main)
+
+
+show : List String -> String
+show items =
+    "[" ++ String.join "|" items ++ "]"
+
+
+ints : List Int -> String
+ints items =
+    show (List.map String.fromInt items)
+
+
+long : String
+long =
+    String.repeat 30 "abc"
+
+
+n : Int
+n =
+    String.length long
+
+
+terms : List (() -> String)
+terms =
+    [ \_ -> show (String.split "," "a,b,,c,") ++ show (String.split "," "") ++ show (String.split "," "abc") ++ show (String.split "," ",")
+    , \_ -> show (String.split "ab" "abxabab") ++ show (String.split "aa" "aaaaa") ++ show (String.split "é" "aébéé") ++ show (String.split "" "héj")
+    , \_ -> show (String.split "needle-of-some-length" (String.repeat 20 "hay needle-of-some-length stack "))
+    , \_ -> String.fromInt (List.length (String.split " " (String.repeat 40 "a b ")))
+    , \_ -> String.replace "ab" "c" "abxabab" ++ " " ++ String.replace "ab" "" "ab" ++ " " ++ String.replace "x" "yy" "axbxc" ++ " " ++ String.replace "q" "z" "abc" ++ " " ++ String.replace "" "-" "abc"
+    , \_ -> String.replace "aa" "b" "aaaaa" ++ " " ++ String.replace "é" "e" "été" ++ " " ++ String.replace "e" "é" "eve" ++ " " ++ String.replace "abc" "abcabc" "abc" ++ " " ++ String.replace "a" "a" "banana"
+    , \_ -> String.fromInt (String.length (String.replace "abc" "x" long)) ++ " " ++ String.fromInt (String.length (String.replace "c" "long enough to grow" long))
+    , \_ -> ints (String.indexes "a" "banana") ++ ints (String.indexes "an" "banana") ++ ints (String.indexes "aa" "aaaaa") ++ ints (String.indexes "é" "aébéé") ++ ints (String.indexes "" "abc") ++ ints (String.indexes "x" "")
+    , \_ -> ints (String.indices "b" "aébéb")
+    , \_ -> show (List.map (\( sub, s ) -> if String.contains sub s then "y" else "n") [ ( "", "" ), ( "", "a" ), ( "a", "" ), ( "abab", "xababx" ), ( "abab", "abaab" ), ( "é", "café" ), ( "c", "é" ), ( "a longer needle", long ++ "a longer needle" ), ( "a longer needle", long ) ])
+    , \_ -> show (List.map String.fromInt [ 0, 7, -7, 10, 1000000, -1000000, 2147483647, -2147483648, 9007199254740991, -9007199254740991 ])
+    , \_ -> ints (List.map String.length [ "", "a", "é", "日本語", "a😀b", long ])
+    , \_ -> show [ String.toUpper "abc xyz 09", String.toLower "ABC XYZ 09", String.toUpper "", String.toUpper "ALREADY", String.toLower (String.toUpper long) ]
+    , \_ -> show [ String.trim "  a b  ", String.trim "ab", String.trim "", String.trim "   ", String.trimLeft "  a ", String.trimLeft "a ", String.trimRight " a  ", String.trimRight " a" ]
+    , \_ -> show [ String.repeat 0 "ab", String.repeat 1 "ab", String.repeat 3 "ab", String.repeat 3 "", String.repeat -2 "ab", String.repeat 2 "é" ]
+    , \_ -> show [ String.join ", " [], String.join ", " [ "a" ], String.join ", " [ "a", "b", "c" ], String.join "" [ "a", "b" ], String.concat [], String.concat [ "a", "", "é", "c" ] ]
+    , \_ -> String.fromInt (String.length (String.join long [ long, long, long ])) ++ " " ++ String.fromInt (String.length (String.concat (List.repeat 50 long)))
+    , \_ -> "a" ++ "b" ++ "c" ++ " " ++ ("a" ++ "b") ++ "c" ++ " " ++ (("" ++ "") ++ "") ++ "." ++ ("x" ++ "" ++ "y" ++ "" ++ "z")
+    , \_ -> "n=" ++ String.fromInt n ++ ", twice " ++ String.fromInt (n * 2) ++ " (" ++ String.repeat 2 "ab" ++ ")"
+    , \_ -> String.fromInt (String.length (long ++ "-" ++ long ++ "-" ++ long)) ++ " " ++ String.right 8 ("a" ++ long ++ "b" ++ long ++ "c") ++ " " ++ String.left 5 (long ++ "x" ++ "y")
+    , \_ -> String.right 12 (List.foldl (\i acc -> acc ++ String.fromInt i ++ ",") "" (List.range 1 60)) ++ " " ++ String.left 12 (List.foldl (\i acc -> String.fromInt i ++ "," ++ acc) "" (List.range 1 60))
+    , \_ -> ints ([ 1 ] ++ [ 2, 3 ] ++ [] ++ [ 4 ]) ++ ints (([] ++ []) ++ [] ++ [ 9 ]) ++ ints ([] ++ [] ++ []) ++ ints (List.range 1 3 ++ List.range 4 6 ++ List.range 7 9)
+    , \_ -> show ([ "a" ] ++ String.split "," "b,c" ++ [ "d" ++ "e" ++ "f" ])
+    , \_ -> show (String.lines "a\nb\r\nc\rd") ++ show (String.words "  a  b\tc\n") ++ show [ String.dropLeft 2 "héllo", String.dropRight 2 "héllo", String.slice 1 3 "héllo", String.slice -3 -1 "héllo" ]
+    ]
+
+
+main : String
+main =
+    String.join "\n" (List.map (\term -> term ()) terms)
+"##,
+    );
+}
+
+#[test]
 fn json_values_are_value_words() {
     // Native code and WebAssembly hold a JSON value as the Elm value it is
     // (a string, a number, a boolean) or as an array or object of such, read
