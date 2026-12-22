@@ -660,6 +660,9 @@ struct Codegen<'ctx> {
     externs: HashMap<String, GlobalValue<'ctx>>,
     strings: HashMap<String, PointerValue<'ctx>>,
     cstrings: HashMap<String, PointerValue<'ctx>>,
+    /// The one value of each constructor without arguments, made on first
+    /// use: a global holding its value word, 0 until then.
+    nullaries: HashMap<(String, u32), GlobalValue<'ctx>>,
 
     // Per-function state.
     cur_fn: Option<FunctionValue<'ctx>>,
@@ -690,6 +693,7 @@ impl<'ctx> Codegen<'ctx> {
             externs: HashMap::new(),
             strings: HashMap::new(),
             cstrings: HashMap::new(),
+            nullaries: HashMap::new(),
             cur_fn: None,
             locals: HashMap::new(),
             slots: Vec::new(),
@@ -1136,6 +1140,9 @@ impl<'ctx> Codegen<'ctx> {
                 )
             }
             Expr::Prim { op, args } => self.prim(*op, args),
+            Expr::Ctor { name, index, args } if args.is_empty() => {
+                Some(self.nullary(name.as_str(), *index))
+            }
             Expr::Ctor { name, index, args } => {
                 let name_ptr = self.cstring(name.as_str());
                 let args = self.gen_all(args)?;
@@ -1426,6 +1433,56 @@ impl<'ctx> Codegen<'ctx> {
             Test::IsCons => self.call_bool("rt_is_cons", &[subject.into()]),
             Test::IsNil => self.call_bool("rt_is_nil", &[subject.into()]),
         }
+    }
+
+    /// The value of a constructor without arguments (`Nothing`, `LT`, a leaf,
+    /// a variant of an enumeration). It never changes and nothing tells two
+    /// of them apart, so there is one, allocated the first time it is asked
+    /// for and kept in a global — which the collector scans as a root. Every
+    /// `Nothing` was an allocation of its own.
+    fn nullary(&mut self, name: &str, index: u32) -> IntValue<'ctx> {
+        let global = match self.nullaries.get(&(name.to_string(), index)) {
+            Some(global) => *global,
+            None => {
+                let global = self.module.add_global(self.i64_t, None, "nullary");
+                global.set_linkage(Linkage::Internal);
+                global.set_initializer(&self.i64_t.const_zero());
+                self.nullaries.insert((name.to_string(), index), global);
+                global
+            }
+        };
+        let cached = self
+            .builder
+            .build_load(self.i64_t, global.as_pointer_value(), "cached")
+            .unwrap()
+            .into_int_value();
+        let made = self
+            .builder
+            .build_int_compare(IntPredicate::NE, cached, self.i64_t.const_zero(), "made")
+            .unwrap();
+        let from = self.builder.get_insert_block().unwrap();
+        let make = self.block("make");
+        let merge = self.block("nullary");
+        self.builder.build_conditional_branch(made, merge, make).unwrap();
+
+        self.builder.position_at_end(make);
+        let name_ptr = self.cstring(name);
+        let fresh = self.call_val(
+            "rt_ctor",
+            &[
+                name_ptr.into(),
+                self.i32c(index).into(),
+                self.i32c(0).into(),
+                self.ptr_t.const_null().into(),
+            ],
+        );
+        self.builder.build_store(global.as_pointer_value(), fresh).unwrap();
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i64_t, "ctor").unwrap();
+        phi.add_incoming(&[(&cached, from), (&fresh, make)]);
+        phi.as_basic_value().into_int_value()
     }
 
     /// Is the value word `w` the Bool `True`? There is one `True`.
