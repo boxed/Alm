@@ -194,7 +194,26 @@ enum TailCtx {
         name: Name,
         kind: SelfKind,
         arity: usize,
+        /// The function conses onto its own result (`x :: f rest`) and has been
+        /// made a loop that carries the front of that result along, in a buffer
+        /// that is its first parameter: tail recursion modulo cons. A cons onto
+        /// a self-call pushes and goes round again, and every other way out of
+        /// the function puts the buffer in front of what it returns.
+        onto: bool,
     },
+}
+
+/// The buffer parameter of a function that loops modulo cons. Not a name an
+/// Elm variable can have.
+const BUF: &str = "$buf";
+
+impl SelfKind {
+    fn as_ref(self) -> crate::generate::list_cursor::SelfRef {
+        match self {
+            SelfKind::TopLevel => crate::generate::list_cursor::SelfRef::TopLevel,
+            SelfKind::Local => crate::generate::list_cursor::SelfRef::Local,
+        }
+    }
 }
 
 struct Lowerer {
@@ -278,12 +297,17 @@ impl Lowerer {
         let tail_recursive = self_ref.as_ref().is_some_and(|(self_name, kind)| {
             has_self_tail_call(self_name, *kind, args.len(), body)
         });
-        let tail = if tail_recursive {
+        let onto = crate::generate::list_cursor::modulo_cons_enabled()
+            && self_ref.as_ref().is_some_and(|(self_name, kind)| {
+                has_cons_tail_call(self_name, *kind, args.len(), body)
+            });
+        let tail = if tail_recursive || onto {
             let (self_name, kind) = self_ref.unwrap();
             TailCtx::Loop {
                 name: self_name,
                 kind,
                 arity: args.len(),
+                onto,
             }
         } else {
             TailCtx::No
@@ -298,12 +322,39 @@ impl Lowerer {
             };
         }
 
+        if !onto {
+            self.functions.push(Function {
+                name,
+                params,
+                captures: num_captures,
+                tail_recursive,
+                body: lowered,
+            });
+            return;
+        }
+        // Two functions: the loop, which takes the buffer after the captures,
+        // and the one everyone calls, which starts it with no buffer yet.
+        let looping = format!("{}$loop", name);
+        let mut loop_params = params[..num_captures].to_vec();
+        loop_params.push(BUF.to_string());
+        loop_params.extend(params[num_captures..].iter().cloned());
+        self.functions.push(Function {
+            name: looping.clone(),
+            params: loop_params,
+            captures: num_captures,
+            tail_recursive: true,
+            body: lowered,
+        });
+        let mut handed_on: Vec<Expr> =
+            params[..num_captures].iter().map(|p| Expr::Local(p.clone())).collect();
+        handed_on.push(Expr::Unit);
+        handed_on.extend(params[num_captures..].iter().map(|p| Expr::Local(p.clone())));
         self.functions.push(Function {
             name,
             params,
             captures: num_captures,
-            tail_recursive,
-            body: lowered,
+            tail_recursive: false,
+            body: Expr::CallDirect { function: looping, args: handed_on },
         });
     }
 
@@ -314,6 +365,46 @@ impl Lowerer {
 
     fn expr(&mut self, expr: &can::Expr, tail: &TailCtx, is_tail: bool) -> Expr {
         use can::Expr_::*;
+        if let (true, TailCtx::Loop { name, kind, arity, onto: true }) = (is_tail, tail) {
+            match &expr.value {
+                // These pass tail position on, or are the jump itself.
+                If(..) | Let(..) | Case(..) => {}
+                Call(func, args) if is_self_ref(func, name, *kind) && args.len() == *arity => {}
+                _ => {
+                    let onto_self = crate::generate::list_cursor::cons_onto_self(
+                        expr,
+                        name,
+                        kind.as_ref(),
+                        *arity,
+                    );
+                    return match onto_self {
+                        // The elements go on the end of the buffer, in the
+                        // order they would have been worked out in, and the
+                        // function goes round again.
+                        Some((heads, args)) => {
+                            let mut buf = Expr::Local(BUF.to_string());
+                            for head in heads {
+                                buf = Expr::CallBuiltin {
+                                    symbol: "rt_listbuf_push".to_string(),
+                                    args: vec![buf, self.expr(head, &TailCtx::No, false)],
+                                };
+                            }
+                            let mut all = vec![buf];
+                            all.extend(self.exprs(args));
+                            Expr::TailCall { args: all }
+                        }
+                        // Anything else is where the list ends.
+                        None => Expr::CallBuiltin {
+                            symbol: "rt_listbuf_done".to_string(),
+                            args: vec![
+                                Expr::Local(BUF.to_string()),
+                                self.expr(expr, &TailCtx::No, false),
+                            ],
+                        },
+                    };
+                }
+            }
+        }
         match &expr.value {
             Chr(c) => Expr::Chr(*c),
             Str(s) => Expr::Str(s.clone()),
@@ -341,6 +432,23 @@ impl Lowerer {
                 op: PrimOp::Neg,
                 args: vec![self.expr(inner, &TailCtx::No, false)],
             },
+            // `a || f x`, with the call the function calling itself: if `a`
+            // settles it there is the answer, and otherwise what is left is
+            // the call, a jump. Likewise `&&`.
+            Binop(op, _, _, left, right)
+                if is_tail
+                    && matches!(op.as_str(), "||" | "&&")
+                    && matches!(tail, TailCtx::Loop { name, kind, arity, .. }
+                        if has_self_tail_call(name, *kind, *arity, right)) =>
+            {
+                let left = self.expr(left, &TailCtx::No, false);
+                let right = self.expr(right, tail, true);
+                if op.as_str() == "||" {
+                    Expr::If { branches: vec![(left, Expr::Bool(true))], otherwise: Box::new(right) }
+                } else {
+                    Expr::If { branches: vec![(left, right)], otherwise: Box::new(Expr::Bool(false)) }
+                }
+            }
             Binop(op, home, function, left, right) => {
                 self.binop(op, home, function, left, right)
             }
@@ -488,11 +596,15 @@ impl Lowerer {
         is_tail: bool,
     ) -> Expr {
         if is_tail {
-            if let TailCtx::Loop { name, kind, arity } = tail {
+            if let TailCtx::Loop { name, kind, arity, onto } = tail {
                 if is_self_ref(func, name, *kind) && args.len() == *arity {
-                    return Expr::TailCall {
-                        args: self.exprs(args),
-                    };
+                    // Round again, with the buffer (if there is one) as it is.
+                    let mut all = Vec::with_capacity(args.len() + 1);
+                    if *onto {
+                        all.push(Expr::Local(BUF.to_string()));
+                    }
+                    all.extend(self.exprs(args));
+                    return Expr::TailCall { args: all };
                 }
             }
         }
@@ -1080,6 +1192,30 @@ fn has_self_tail_call(name: &Name, kind: SelfKind, arity: usize, body: &can::Exp
         Case(_, branches) => branches
             .iter()
             .any(|(_, b)| has_self_tail_call(name, kind, arity, b)),
+        Binop(op, _, _, _, right) if matches!(op.as_str(), "||" | "&&") => {
+            has_self_tail_call(name, kind, arity, right)
+        }
+        _ => false,
+    }
+}
+
+/// Does the body contain, in tail position, a cons onto a call to itself?
+fn has_cons_tail_call(name: &Name, kind: SelfKind, arity: usize, body: &can::Expr) -> bool {
+    use can::Expr_::*;
+    match &body.value {
+        Binop(..) => {
+            crate::generate::list_cursor::cons_onto_self(body, name, kind.as_ref(), arity).is_some()
+        }
+        If(branches, otherwise) => {
+            branches
+                .iter()
+                .any(|(_, b)| has_cons_tail_call(name, kind, arity, b))
+                || has_cons_tail_call(name, kind, arity, otherwise)
+        }
+        Let(_, inner) => has_cons_tail_call(name, kind, arity, inner),
+        Case(_, branches) => branches
+            .iter()
+            .any(|(_, b)| has_cons_tail_call(name, kind, arity, b)),
         _ => false,
     }
 }

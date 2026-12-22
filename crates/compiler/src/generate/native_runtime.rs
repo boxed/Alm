@@ -1543,6 +1543,44 @@ pub unsafe extern "C" fn rt_cons(head: u64, tail: u64) -> u64 {
     cons(head, tail)
 }
 
+/// `x` at the end of the buffer a function that conses onto its own result
+/// fills on its way round (see `TailCtx::Loop::onto` in the lowering). The
+/// buffer is the backing of the chunk it will become, or `()` until the first
+/// element arrives, so a call that never conses allocates nothing for it.
+#[no_mangle]
+pub unsafe extern "C" fn rt_listbuf_push(buf: u64, x: u64) -> u64 {
+    if is_unit(buf) {
+        let mut items = Vec::with_capacity(8);
+        items.push(x);
+        return alloc(Value::LBack { hd: 0, buf: items });
+    }
+    match deref_mut(buf) {
+        Value::LBack { buf: items, .. } => items.push(x),
+        _ => crash!("not a list buffer"),
+    }
+    buf
+}
+
+/// The list that is the buffer's elements and then `tail`: one chunk over the
+/// buffer, copying nothing.
+#[no_mangle]
+pub unsafe extern "C" fn rt_listbuf_done(buf: u64, tail: u64) -> u64 {
+    if is_unit(buf) {
+        return tail;
+    }
+    let len = match deref_mut(buf) {
+        Value::LBack { buf: items, .. } => {
+            // A `Vec` grown by pushing can be half empty, and the list may live long.
+            if items.capacity() > items.len() + items.len() / 2 + 8 {
+                items.shrink_to_fit();
+            }
+            items.len() as u32
+        }
+        _ => crash!("not a list buffer"),
+    };
+    alloc(Value::List { data: buf, off: 0, len, next: tail })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rt_tuple(n: i32, items: *const u64) -> u64 {
     alloc(Value::Tuple(collect(items, n)))

@@ -1015,6 +1015,12 @@ enum ListRep {
     Unknown,
 }
 
+/// Whether a list of type `tipe` can be built from the buffer a function that
+/// conses onto itself fills (see `ir::modulo_cons`).
+pub fn builds_from_buffer(tipe: &can::Type) -> bool {
+    matches!(list_rep_hint(Some(tipe)), ListRep::Boxed | ListRep::Scalar(_))
+}
+
 fn list_rep_hint(tipe: Option<&can::Type>) -> ListRep {
     match tipe {
         Some(t) if list_scalar(t).is_some() => ListRep::Scalar(list_scalar(t).unwrap()),
@@ -2368,6 +2374,9 @@ struct Codegen<'a> {
     pair_narrows: HashMap<[Option<u32>; 2], u32>,
     scalar_narrow_idx: [Option<u32>; 3],
     scalar_cons_idx: [Option<u32>; 3],
+    /// The kernels of `ir::modulo_cons`: push, done to a boxed list, done to
+    /// each unboxed one. Built when first called.
+    list_buf_idx: [Option<u32>; 5],
     /// Generic SoA->boxed widen (runtime rep-tag driven), prebuilt once.
     soa_widen_idx: Option<u32>,
     /// Whether the whole program contains any SoA-eligible list type. When false
@@ -2673,6 +2682,7 @@ impl<'a> Codegen<'a> {
             pair_narrows: HashMap::default(),
             scalar_narrow_idx: [None; 3],
             scalar_cons_idx: [None; 3],
+            list_buf_idx: [None; 5],
             soa_widen_idx: None,
             has_soa: false,
             soa_narrow_cache: std::collections::HashMap::new(),
@@ -24452,6 +24462,9 @@ impl<'a> Codegen<'a> {
             return self.emit_ctor(ctor.index, args, ctx, f);
         }
         if let TypedKind::Foreign(module, name) = &func.kind {
+            if module.as_str() == crate::ir::modulo_cons::BUF {
+                return self.emit_list_buf(name.as_str(), &func.tipe, args, ctx, f);
+            }
             // A combinator whose result is a function (identity/always/`(<|)`/…)
             // can be OVER-applied: eta-expansion at the instantiated arrow count
             // hands it more args than it consumes. Run the kernel on its logical
@@ -24558,6 +24571,28 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             TypedKind::Call(func, args) => self.emit_call_tail(func, args, ctx, f),
+            // The right of `||` or `&&` is all that is left to do once the left
+            // has been looked at, so a call there is a tail call.
+            TypedKind::Binop(op, _, _, l, r) if op.as_str() == "||" => {
+                self.emit_bool(l, ctx, f)?;
+                f.instruction(&Instruction::If(BlockType::Result(eqref())));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::RefI31);
+                f.instruction(&Instruction::Else);
+                self.emit_tail(r, ctx, f)?;
+                f.instruction(&Instruction::End);
+                Ok(())
+            }
+            TypedKind::Binop(op, _, _, l, r) if op.as_str() == "&&" => {
+                self.emit_bool(l, ctx, f)?;
+                f.instruction(&Instruction::If(BlockType::Result(eqref())));
+                self.emit_tail(r, ctx, f)?;
+                f.instruction(&Instruction::Else);
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::RefI31);
+                f.instruction(&Instruction::End);
+                Ok(())
+            }
             _ => self.emit_expr(e, ctx, f),
         }
     }
@@ -26347,6 +26382,245 @@ impl<'a> Codegen<'a> {
         let slot = (lidx - self.lifted_base) as usize;
         self.lifted[slot] = (1, f);
         self.soa_narrow_cache.insert(reps.to_vec(), lidx);
+        lidx
+    }
+
+    /// A call of one of the kernels `ir::modulo_cons` writes: `push buf x` and
+    /// `done buf tail`. The buffer is a `T_ARR` with the number of elements in
+    /// slot 0 and the elements after it, or anything else (the pass writes
+    /// `()`) while there are none, so a call that never conses allocates
+    /// nothing for it.
+    fn emit_list_buf(
+        &mut self,
+        name: &str,
+        tipe: &can::Type,
+        args: &[TypedExpr],
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<(), String> {
+        let [buf, other] = args else {
+            return Err(format!("wasmgc: list buffer kernel `{name}` takes two arguments"));
+        };
+        self.emit_expr(buf, ctx, f)?;
+        self.emit_expr(other, ctx, f)?;
+        // What `done` builds is in the kernel's own type, `buf -> list -> list`:
+        // the type on the expression it is given may not be filled in.
+        let helper = match (name, list_rep_hint(Some(peel_arrows(tipe, 2)))) {
+            ("push", _) => self.list_buf_push(),
+            ("done", ListRep::Boxed) => self.list_buf_done(),
+            ("done", ListRep::Scalar(s)) => self.list_buf_done_scalar(s),
+            _ => return Err(format!("wasmgc: list buffer kernel `{name}` at {tipe:?}")),
+        };
+        f.instruction(&Instruction::Call(helper));
+        Ok(())
+    }
+
+    /// Reads a buffer (param 0) into locals: `arr` the array and `n` the number
+    /// of elements in it. Leaves on the stack whether there is a buffer at all.
+    fn list_buf_open(f: &mut Function, arr: u32, n: u32) {
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Concrete(T_ARR)));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalTee(arr));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract {
+            shared: false,
+            ty: AbstractHeapType::I31,
+        }));
+        f.instruction(&Instruction::I31GetS);
+        f.instruction(&Instruction::LocalSet(n));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::I32Eqz);
+    }
+
+    /// `(buf, x) -> buf`: `x` at the end of the buffer, which is made if there
+    /// was none and moved to an array twice the size if it was full.
+    fn list_buf_push(&mut self) -> u32 {
+        if let Some(i) = self.list_buf_idx[0] {
+            return i;
+        }
+        self.fn_type(2);
+        let lidx = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((2, Function::new([])));
+        let mut f = Function::new([(2, ref_to(T_ARR)), (1, ValType::I32)]);
+        let (arr, grown, n) = (2, 3, 4);
+        Self::list_buf_open(&mut f, arr, n);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // full: n elements and the count fill the array
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalTee(grown));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+        f.instruction(&Instruction::LocalGet(grown));
+        f.instruction(&Instruction::LocalSet(arr));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::I32Const(8));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(arr));
+        f.instruction(&Instruction::End);
+        // arr[n + 1] = x; arr[0] = n + 1
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalTee(n));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::End);
+        let slot = (lidx - self.lifted_base) as usize;
+        self.lifted[slot] = (2, f);
+        self.list_buf_idx[0] = Some(lidx);
+        lidx
+    }
+
+    /// `(buf, tail) -> list`: the buffer's elements as one chunk, in front of
+    /// `tail`. With nothing in the buffer that is `tail` itself.
+    fn list_buf_done(&mut self) -> u32 {
+        if let Some(i) = self.list_buf_idx[1] {
+            return i;
+        }
+        self.fn_type(2);
+        let lidx = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((2, Function::new([])));
+        let mut f = Function::new([(2, ref_to(T_ARR)), (1, ValType::I32)]);
+        let (arr, exact, n) = (2, 3, 4);
+        Self::list_buf_open(&mut f, arr, n);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // A chunk's elements end where its array ends, so the array is as long
+        // as there are elements.
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalTee(exact));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(exact));
+        f.instruction(&Instruction::StructNew(T_BACK));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_LIST));
+        f.instruction(&Instruction::StructNew(T_LIST));
+        f.instruction(&Instruction::End);
+        let slot = (lidx - self.lifted_base) as usize;
+        self.lifted[slot] = (2, f);
+        self.list_buf_idx[1] = Some(lidx);
+        lidx
+    }
+
+    /// `(buf, tail) -> list` for a list of unboxed scalars, which is always one
+    /// chunk. Onto an empty tail that chunk is made here, of the size it needs.
+    /// Onto anything else the elements are consed from the last back, which is
+    /// what the function did before it was a loop, and costs nothing per
+    /// element of `tail` where the tail has room in front of it.
+    fn list_buf_done_scalar(&mut self, s: Scalar) -> u32 {
+        if let Some(i) = self.list_buf_idx[2 + s.ix()] {
+            return i;
+        }
+        let cons = self.scalar_cons(s);
+        self.fn_type(2);
+        let lidx = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((2, Function::new([])));
+        let mut f = Function::new([
+            (1, ref_to(T_ARR)),
+            (2, ValType::I32),
+            (1, ref_to(s.arr())),
+            (1, eqref()),
+        ]);
+        let (arr, n, i, data, acc) = (2, 3, 4, 5, 6);
+        Self::list_buf_open(&mut f, arr, n);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        list_len_s(s, &mut f, 1);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // acc = tail; for i = n down to 1: acc = cons(arr[i], acc)
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalSet(acc));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::LocalSet(i));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::LocalGet(i));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::LocalGet(acc));
+        f.instruction(&Instruction::Call(cons));
+        f.instruction(&Instruction::LocalSet(acc));
+        f.instruction(&Instruction::LocalGet(i));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalTee(i));
+        f.instruction(&Instruction::BrIf(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(acc));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // data[i] = unbox(arr[i + 1]) for i in 0..n
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::ArrayNewDefault(s.arr()));
+        f.instruction(&Instruction::LocalSet(data));
+        f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(data));
+        f.instruction(&Instruction::LocalGet(i));
+        f.instruction(&Instruction::LocalGet(arr));
+        f.instruction(&Instruction::LocalGet(i));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalTee(i));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        self.unbox_scalar(s, &mut f);
+        f.instruction(&Instruction::ArraySet(s.arr()));
+        f.instruction(&Instruction::LocalGet(i));
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::BrIf(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(n));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(data));
+        f.instruction(&Instruction::StructNew(s.back()));
+        f.instruction(&Instruction::GlobalGet(s.empty()));
+        f.instruction(&Instruction::StructNew(s.list()));
+        f.instruction(&Instruction::End);
+        let slot = (lidx - self.lifted_base) as usize;
+        self.lifted[slot] = (2, f);
+        self.list_buf_idx[2 + s.ix()] = Some(lidx);
         lidx
     }
 

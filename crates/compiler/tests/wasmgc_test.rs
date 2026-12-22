@@ -4160,7 +4160,122 @@ fn lists_walked_by_hand() {
     // the same.
     let out = str_prog("list_walk", include_str!("fixtures/ListWalk.elm"), true);
     assert!(!out.contains("DIFFERS"), "{out}");
-    assert_eq!(out.lines().count(), 33);
+    assert_eq!(out.lines().count(), 45);
+}
+
+#[test]
+fn recursion_that_is_a_loop() {
+    // A call to itself that a function makes last, or conses onto, or has on
+    // the right of `||` or `&&`, is a jump: none of these runs out of stack,
+    // however long the list. Every one of them did, on every back end, as it
+    // does in elm.
+    let out = str_prog(
+        "recursion_loop",
+        r#"module Test exposing (main)
+
+
+map : (a -> b) -> List a -> List b
+map f xs =
+    case xs of
+        [] ->
+            []
+
+        x :: rest ->
+            f x :: map f rest
+
+
+keep : (a -> Bool) -> List a -> List a
+keep ok xs =
+    case xs of
+        [] ->
+            []
+
+        x :: rest ->
+            if ok x then
+                x :: keep ok rest
+
+            else
+                keep ok rest
+
+
+join : List a -> List a -> List a
+join xs ys =
+    case xs of
+        [] ->
+            ys
+
+        x :: rest ->
+            x :: join rest ys
+
+
+between : a -> List a -> List a
+between sep xs =
+    case xs of
+        x :: ((_ :: _) as rest) ->
+            x :: sep :: between sep rest
+
+        _ ->
+            xs
+
+
+has : a -> List a -> Bool
+has wanted xs =
+    case xs of
+        [] ->
+            False
+
+        x :: rest ->
+            x == wanted || has wanted rest
+
+
+sorted : List comparable -> Bool
+sorted xs =
+    case xs of
+        a :: ((b :: _) as rest) ->
+            a <= b && sorted rest
+
+        _ ->
+            True
+
+
+main : String
+main =
+    let
+        long =
+            List.range 1 300000
+
+        floats =
+            List.map toFloat long
+
+        words =
+            List.map String.fromInt long
+    in
+    [ List.sum (map (\x -> x + 1) long)
+    , List.length (keep (\x -> modBy 3 x == 0) long)
+    , List.length (join long long)
+    , List.length (between 0 long)
+    , if has 300000 long then 1 else 0
+    , if has 0 long then 1 else 0
+    , if sorted long then 1 else 0
+    , if sorted (join long long) then 1 else 0
+    , round (List.sum (map (\x -> x / 2) floats))
+    , List.length (keep (\x -> x > 1000.5) floats)
+    , round (List.sum (join floats floats))
+    , if sorted floats then 1 else 0
+    , String.length (String.concat (map (\w -> w ++ "!") words))
+    , List.length (between "," words)
+    , if has "299999" words then 1 else 0
+    , List.length (map (\x -> ( x, [ x ] )) long)
+    ]
+        |> List.map String.fromInt
+        |> String.join ","
+"#,
+        true,
+    );
+    assert_eq!(
+        out,
+        "45000450000,100000,600000,599999,1,0,1,0,22500075000,299000,90000300000,1,1988895,599999,1,300000"
+    );
 }
 
 #[test]

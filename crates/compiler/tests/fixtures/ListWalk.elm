@@ -542,6 +542,18 @@ main =
         , each "zipTupled" (\xs -> zipTupled xs (List.reverse xs)) (\xs -> List.map2 Tuple.pair xs (List.reverse xs))
         , each "flatten" (\xs -> flatten [ xs, [], List.reverse xs, consed 3, [] ]) (\xs -> List.concat [ xs, [], List.reverse xs, consed 3, [] ])
         , same "firsts" (firsts lists) (List.map (\xs -> Maybe.withDefault 0 (List.head xs) * (if List.length xs > 1 then 100 else 1) + (if List.length xs > 1 then Maybe.withDefault 0 (List.head (List.drop 1 xs)) else 0)) lists)
+        , same "map floats" (map (\x -> x * 1.5) [ 1.5, -2, 3.25, 1.0e300 ]) (List.map (\x -> x * 1.5) [ 1.5, -2, 3.25, 1.0e300 ])
+        , same "filter floats" (filter (\x -> x > 0) [ 1.5, -2, 3.25, 0 ]) [ 1.5, 3.25 ]
+        , same "append floats" ( append [ 1.5, 2.5 ] [ 3.5, 4.5 ], append [] [ 0.5 ], append [ 0.5 ] [] ) ( [ 1.5, 2.5, 3.5, 4.5 ], [ 0.5 ], [ 0.5 ] )
+        , same "append ints onto a long list" (List.sum (append (consed 3) (dense 500))) (List.sum (dense 500) + 6)
+        , same "filter chars" (String.fromList (filter Char.isUpper (String.toList "aBcDeFg"))) "BDF"
+        , same "double chars" (String.fromList (double (String.toList "abc"))) "aabbcc"
+        , same "append chars" (String.fromList (append (String.toList "ab") (String.toList "cde"))) "abcde"
+        , same "map strings" (map String.toUpper [ "a", "bc", "" ]) [ "A", "BC", "" ]
+        , same "append strings" (append [ "a", "b" ] (map String.reverse [ "cd", "ef" ])) [ "a", "b", "dc", "fe" ]
+        , same "intersperse strings" (String.concat (intersperse ", " [ "x", "y", "z" ])) "x, y, z"
+        , same "map to records" (List.sum (List.map .n (map (\x -> { n = x, s = String.fromInt x }) (consed 9)))) 45
+        , same "map to tuples" (map (\x -> ( x, toFloat x / 2 )) (dense 3)) [ ( 1, 0.5 ), ( 2, 1 ), ( 3, 1.5 ) ]
         , each "sumLoop" (sumLoop 0) List.sum
         , each "reverseOnto" (reverseOnto []) List.reverse
         , each "dropWhile" (dropWhile (\x -> x < 4)) (\xs -> List.drop (List.length (List.filter (\x -> x < 4) (takeWhilePlain (\x -> x < 4) xs))) xs)

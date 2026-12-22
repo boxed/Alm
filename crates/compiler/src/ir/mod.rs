@@ -22,6 +22,7 @@
 //! through (for unboxing and monomorphization) is a later, separate step.
 
 pub mod inline;
+pub mod modulo_cons;
 pub mod layout;
 pub mod lower;
 pub mod mono;

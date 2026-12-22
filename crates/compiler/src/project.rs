@@ -800,6 +800,8 @@ pub fn compile_project_wasmgc_with(
     // regresses wasm-gc (defeats the scalar-unboxing ABI); opt in with
     // ALM_INLINE=1. See crate::ir::inline.
     crate::ir::inline::inline(&mut program);
+    // `x :: f rest` in tail position becomes a loop (see crate::ir::modulo_cons).
+    crate::ir::modulo_cons::rewrite(&mut program, &crate::generate::wasmgc::builds_from_buffer);
     // Ports: name -> outgoing? (outgoing = `payload -> Cmd msg`). For outgoing
     // ports also record the payload type, so the WasmGC backend can convert the
     // `out payload` argument to a `Json.Value` before serializing it.
