@@ -574,10 +574,8 @@ fn emit_units(
     });
     let mut spent = Spent::default();
     let mut longest: f64 = 0.0;
-    let mut each = Vec::new();
     for result in emitted {
         for unit in result? {
-            each.push(format!("{:.0}+{:.0}+{:.0}", unit.emit, unit.optimize, unit.object));
             longest = longest.max(unit.emit + unit.optimize + unit.object);
             spent.emit += unit.emit;
             spent.optimize += unit.optimize;
@@ -585,9 +583,6 @@ fn emit_units(
         }
     }
     stages.done("units");
-    if std::env::var_os("ALM_UNIT_TIMING").is_some() {
-        stages.notes.push(each.join(" "));
-    }
     stages.notes.push(format!(
         "{units} units (of a weight of {}) on {threads} threads, of whose time: emit {:.0} ms, optimize {:.0} ms, object {:.0} ms; the longest unit {longest:.0} ms",
         plan.weight, spent.emit, spent.optimize, spent.object
@@ -800,6 +795,14 @@ impl<'ctx> Known<'ctx> {
             self.fields.clear();
         }
     }
+}
+
+/// What `Codegen::aside` put aside.
+struct Aside<'ctx> {
+    at: Option<inkwell::basic_block::BasicBlock<'ctx>>,
+    function: Option<FunctionValue<'ctx>>,
+    known: Known<'ctx>,
+    known_in: Option<inkwell::basic_block::BasicBlock<'ctx>>,
 }
 
 struct Codegen<'ctx> {
@@ -3071,6 +3074,20 @@ impl<'ctx> Codegen<'ctx> {
         if args.is_empty() || args.len() > 4 || !self.inline_apply {
             return through_runtime(self);
         }
+        // Looking at what the function value is, calling it one way or the
+        // other and taking the answer of either is a dozen instructions in
+        // four blocks, and a program that draws charts called a function
+        // value in a thousand places: so it is a function of this module's
+        // own, `alm.apply<n>`, and where it would have been is a call. The
+        // function ends in the call it makes, which is then a jump, so what
+        // a call through it costs over one made in place is the jump there.
+        if self.use_helpers && !self.helping && args.len() <= 3 {
+            let helper = self.apply_helper(args.len());
+            let mut all: Vec<BasicMetadataValueEnum> = vec![f.into()];
+            all.extend(args.iter().map(|a| BasicMetadataValueEnum::from(*a)));
+            let call = self.builder.build_call(helper, &all, "applied").unwrap();
+            return call.try_as_basic_value().left().unwrap().into_int_value();
+        }
         let look = self.block("closure");
         let direct = self.block("direct");
         let slow = self.block("applied");
@@ -3129,6 +3146,52 @@ impl<'ctx> Codegen<'ctx> {
         let phi = self.builder.build_phi(self.i64_t, "result").unwrap();
         phi.add_incoming(&[(&called, direct_end), (&applied, slow_end)]);
         phi.as_basic_value().into_int_value()
+    }
+
+    /// `alm.apply<n>`: `apply` for a function value and `n` arguments, as a
+    /// function. It is never put in place where it is called.
+    fn apply_helper(&mut self, n: usize) -> FunctionValue<'ctx> {
+        let name = ["alm.apply1", "alm.apply2", "alm.apply3"][n - 1];
+        if let Some(&function) = self.helpers.get(name) {
+            return function;
+        }
+        let params = vec![self.i64_t.into(); n + 1];
+        let function =
+            self.module.add_function(name, self.i64_t.fn_type(&params, false), Some(Linkage::Internal));
+        let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+        function.add_attribute(AttributeLoc::Function, self.ctx.create_enum_attribute(kind, 0));
+        let aside = self.aside(function);
+        let given: Vec<IntValue<'ctx>> = function.get_param_iter().map(|param| param.into_int_value()).collect();
+        let result = self.apply(given[0], &given[1..]);
+        self.builder.build_return(Some(&result)).unwrap();
+        self.back(aside);
+        self.helpers.insert(name, function);
+        function
+    }
+
+    /// Start writing `helper`, a function of the generator's own, in the
+    /// middle of writing another: what is being written, where, and what is
+    /// known there are put aside, for `back` to return to.
+    fn aside(&mut self, helper: FunctionValue<'ctx>) -> Aside<'ctx> {
+        let aside = Aside {
+            at: self.builder.get_insert_block(),
+            function: self.cur_fn.replace(helper),
+            known: std::mem::take(&mut self.known),
+            known_in: self.known_in.take(),
+        };
+        self.helping = true;
+        let entry = self.ctx.append_basic_block(helper, "entry");
+        self.builder.position_at_end(entry);
+        aside
+    }
+
+    fn back(&mut self, aside: Aside<'ctx>) {
+        self.helping = false;
+        self.cur_fn = aside.function;
+        (self.known, self.known_in) = (aside.known, aside.known_in);
+        if let Some(at) = aside.at {
+            self.builder.position_at_end(at);
+        }
     }
 
     fn load_at(
@@ -3349,19 +3412,22 @@ impl<'ctx> Codegen<'ctx> {
         function.add_attribute(AttributeLoc::Function, attribute("noinline", 0));
         function.add_attribute(AttributeLoc::Function, attribute("nounwind", 0));
         if reads {
-            // What a Float's word stands for is read and nothing is written:
-            // two readings of one word with nothing written between are one.
-            function.add_attribute(AttributeLoc::Function, attribute("memory", 0b01_01_01));
+            // What a Float's word stands for is the word's alone to say: a
+            // Float that was allocated is never changed, and is there for as
+            // long as its word is held. So the optimizer is told that this
+            // reads nothing (`memory(none)`), and two readings of one word
+            // are one whatever was called or written between them: a
+            // quarter of the readings in a geometry library. (It is not told
+            // the same of `alm.late.float`, which may allocate: what the
+            // allocator keeps count in would be taken not to have changed.)
+            // `ALM_NO_PURE_DECODE` says only that nothing is written.
+            let memory = if std::env::var_os("ALM_NO_PURE_DECODE").is_some() { 0b01_01_01 } else { 0 };
+            function.add_attribute(AttributeLoc::Function, attribute("memory", memory));
             function.add_attribute(AttributeLoc::Function, attribute("willreturn", 0));
         }
         // Its body is written by what writes the sequence in place, with the
         // function being generated, and what is known in it, put aside.
-        let at = self.builder.get_insert_block();
-        let outer = self.cur_fn.replace(function);
-        let (known, known_in) = (std::mem::take(&mut self.known), self.known_in.take());
-        self.helping = true;
-        let entry = self.ctx.append_basic_block(function, "entry");
-        self.builder.position_at_end(entry);
+        let aside = self.aside(function);
         let argument = function.get_nth_param(0).unwrap();
         match name {
             "alm.late.float" => {
@@ -3373,12 +3439,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.build_return(Some(&double)).unwrap();
             }
         }
-        self.helping = false;
-        self.cur_fn = outer;
-        (self.known, self.known_in) = (known, known_in);
-        if let Some(at) = at {
-            self.builder.position_at_end(at);
-        }
+        self.back(aside);
         self.helpers.insert(name, function);
         function
     }
@@ -3435,7 +3496,6 @@ impl<'ctx> Codegen<'ctx> {
         // a Float, were two blocks in five of all that a geometry library
         // compiled to.)
         let zero = self.i64_t.const_zero();
-        let direct_bb = self.block(if likely_int { "is_int" } else { "is_float" });
         let slow = self.block("other_number");
         let merge = self.block("double");
         self.carry_to(merge);
@@ -3450,16 +3510,18 @@ impl<'ctx> Codegen<'ctx> {
             let not_int = self.builder.build_not(is_int, "not_int").unwrap();
             self.builder.build_and(tagged, not_int, "in_word").unwrap()
         };
-        self.branch(expected, direct_bb, slow, true);
-
-        self.builder.position_at_end(direct_bb);
+        // What the word is if it is what is expected is worked out before
+        // it is known to be: it is arithmetic on the word, whatever the word,
+        // and a block of its own for it is a block more for the code
+        // generator, which takes longer over a block than over what is in it.
         let direct = if likely_int {
             let n = self.builder.build_right_shift(w, self.i64_t.const_int(1, false), true, "n").unwrap();
             self.builder.build_signed_int_to_float(n, self.f64_t, "of_int").unwrap()
         } else {
             self.float_of_word(w)
         };
-        self.builder.build_unconditional_branch(merge).unwrap();
+        let direct_bb = self.builder.get_insert_block().unwrap();
+        self.branch(expected, merge, slow, true);
 
         self.builder.position_at_end(slow);
         let loaded = self
