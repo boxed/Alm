@@ -835,21 +835,15 @@ extern "C" {
 }
 
 
-/// A JSON value tree. Object fields keep insertion order (as `JSON.stringify`
-/// does), matching the JS runtime's object-key iteration.
-#[derive(Clone)]
+/// `null`, a JSON array or a JSON object. Every other JSON value is the Elm
+/// value it holds, and so is every item of an array and every key and value
+/// of an object: see the notes at `jkind`. Object fields keep insertion
+/// order (as `JSON.stringify` does), matching the JS runtime's object-key
+/// iteration.
 pub enum JsonValue {
     Null,
-    Bool(bool),
-    Number(f64),
-    JStr(Vec<u8>),
-    JArray(Vec<JsonValue>),
-    JObject(Vec<(Vec<u8>, JsonValue)>),
-    /// An opaque embedded Elm value word (a closure, decoder, or other value)
-    /// carried inside a JSON tree. Not producible by JSON parsing or encoding —
-    /// used only by `HtmlAsJson`, which reflects the virtual dom (with its live
-    /// event decoders and `map` taggers) into the JSON shape Test.Html decodes.
-    Elm(u64),
+    JArray(Vec<u64>),
+    JObject(Vec<(u64, u64)>),
 }
 
 /// A reified decoder. Word fields point to other `Value::Decoder`s or to
@@ -864,14 +858,24 @@ pub enum Decoder {
     /// `null fallback` — succeed with `fallback` on JSON null.
     Null(u64),
     Succeed(u64),
-    Fail(Vec<u8>),
-    Field(Vec<u8>, u64),
+    /// `fail message`: the message, a String.
+    Fail(u64),
+    /// `field name sub`. `name` is a flat String. `seen_key` and `seen_at`
+    /// are the key that was the name and where it was, in the object this
+    /// decoder last found its field in: see `object_find`.
+    Field {
+        name: u64,
+        sub: u64,
+        seen_key: std::cell::Cell<u64>,
+        seen_at: std::cell::Cell<u32>,
+    },
     Index(usize, u64),
     List(u64),
     Array(u64),
     KeyValuePairs(u64),
     Dict(u64),
     Maybe(u64),
+    Nullable(u64),
     OneOf(Vec<u64>),
     OneOrMore(u64, u64),
     /// `map f d`.
@@ -2059,6 +2063,17 @@ pub unsafe extern "C" fn rt_listbuf_done(buf: u64, tail: u64) -> u64 {
     alloc(Value::List { data: buf, off: 0, len, next: tail })
 }
 
+/// A pair and a triple, their items given as they are.
+#[no_mangle]
+pub unsafe extern "C" fn rt_tuple2(a: u64, b: u64) -> u64 {
+    tuple_of(&[a, b])
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_tuple3(a: u64, b: u64, c: u64) -> u64 {
+    tuple_of(&[a, b, c])
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rt_tuple(n: i32, items: *const u64) -> u64 {
     if n <= 0 || items.is_null() {
@@ -2840,25 +2855,38 @@ pub unsafe extern "C" fn rt_neg(a: u64) -> u64 {
 /// (`_Utils_eq`) compares the raw values a `Json.*.Value` wraps: arrays
 /// element-wise, objects by key/value with keys matched by name (order
 /// independent).
-fn json_eq(a: &JsonValue, b: &JsonValue) -> bool {
+unsafe fn json_eq(a: &JsonValue, b: &JsonValue) -> bool {
     use JsonValue::*;
     match (a, b) {
         (Null, Null) => true,
-        (Bool(x), Bool(y)) => x == y,
-        (Number(x), Number(y)) => x == y,
-        (JStr(x), JStr(y)) => x == y,
-        (JArray(x), JArray(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q)),
+        (JArray(x), JArray(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_word_eq(*p, *q))
+        }
         (JObject(x), JObject(y)) => {
             x.len() == y.len()
                 && x.iter().all(|(k, v)| {
+                    let key = str_slice(*k);
                     y.iter()
-                        .find(|(k2, _)| k2 == k)
-                        .map_or(false, |(_, v2)| json_eq(v, v2))
+                        .find(|(k2, _)| str_slice(*k2) == key)
+                        .map_or(false, |(_, v2)| json_word_eq(*v, *v2))
                 })
         }
+        _ => false,
+    }
+}
+
+/// Whether two JSON values are the same. They may be of any two kinds, which
+/// two values `value_eq` is given are not: it takes them to have one type.
+unsafe fn json_word_eq(a: u64, b: u64) -> bool {
+    match (jkind(a), jkind(b)) {
+        (JKind::Null, JKind::Null) => true,
+        (JKind::Bool(x), JKind::Bool(y)) => x == y,
+        (JKind::Int(_) | JKind::Float(_), JKind::Int(_) | JKind::Float(_)) => num(a) == num(b),
+        (JKind::Str, JKind::Str) => sbytes(a) == sbytes(b),
+        (JKind::Array(_), JKind::Array(_)) | (JKind::Object(_), JKind::Object(_)) => value_eq(a, b),
         // Embedded Elm values (HtmlAsJson taggers/decoders): same notion of
-        // equality as any function/opaque value — by the underlying word.
-        (Elm(x), Elm(y)) => unsafe { value_eq(*x, *y) },
+        // equality as any function/opaque value.
+        (JKind::Opaque, JKind::Opaque) => value_eq(a, b),
         _ => false,
     }
 }
@@ -2872,8 +2900,9 @@ unsafe fn value_eq(a: u64, b: u64) -> bool {
     if a == b {
         return true;
     }
-    if is_int(a) || is_int(b) {
-        // One side is an immediate int, the other a non-number pointer.
+    if is_int(a) || is_int(b) || is_fimm(a) || is_fimm(b) {
+        // One side is a number held in the word, the other a non-number
+        // pointer: two JSON values (`Encode.float 1.5 == Encode.string "a"`).
         return false;
     }
     match (deref(a), deref(b)) {
@@ -4421,22 +4450,9 @@ unsafe fn debug_fmt(out: &mut String, v: u64) {
     }
 }
 
-fn debug_json(out: &mut String, j: &JsonValue) {
+unsafe fn debug_json(out: &mut String, j: &JsonValue) {
     match j {
-        JsonValue::Elm(_) => out.push_str("<internals>"),
         JsonValue::Null => out.push_str("<internal>"),
-        JsonValue::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
-        JsonValue::Number(n) => {
-            if n.is_finite() && n.fract() == 0.0 {
-                out.push_str(&(*n as i64).to_string());
-            } else {
-                out.push_str(&fmt_float(*n));
-            }
-        }
-        JsonValue::JStr(b) => {
-            // SAFETY-free: debug_string only reads the bytes.
-            unsafe { debug_string(out, b, false) }
-        }
         JsonValue::JArray(items) => {
             if items.is_empty() {
                 out.push_str("{}");
@@ -4449,7 +4465,7 @@ fn debug_json(out: &mut String, j: &JsonValue) {
                 }
                 out.push_str(&i.to_string());
                 out.push_str(" = ");
-                debug_json(out, item);
+                debug_fmt(out, *item);
             }
             out.push_str(" }");
         }
@@ -4458,8 +4474,9 @@ fn debug_json(out: &mut String, j: &JsonValue) {
                 out.push_str("{}");
                 return;
             }
-            let mut sorted: Vec<&(Vec<u8>, JsonValue)> = fields.iter().collect();
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut sorted: Vec<(&[u8], u64)> =
+                fields.iter().map(|(k, v)| (str_slice(*k), *v)).collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
             out.push_str("{ ");
             for (i, (k, v)) in sorted.iter().enumerate() {
                 if i > 0 {
@@ -4467,7 +4484,7 @@ fn debug_json(out: &mut String, j: &JsonValue) {
                 }
                 out.push_str(&String::from_utf8_lossy(k));
                 out.push_str(" = ");
-                debug_json(out, v);
+                debug_fmt(out, *v);
             }
             out.push_str(" }");
         }
@@ -6951,218 +6968,422 @@ unsafe extern "C" fn test_run_thunk(thunk: u64) -> u64 {
 }
 
 // JSON — Json.Decode / Json.Encode, ported from the JS runtime's `_Json_*`.
-// `Json.Encode.Value` and `Json.Decode.Value` are the same opaque JSON tree
-// (`Value::Json`); a `Decoder` is reified data run by `run_decoder`, so no
-// closure is allocated per combinator. The decode `Error` type is
+//
+// A JSON value is a value word, and most of them are the Elm value they
+// hold: a string is the `String`, a number the `Int` or `Float`, a boolean
+// the `Bool`. Only `null`, an array and an object are things of their own
+// (`Value::Json`), and what an array or an object holds are value words
+// again. So `Json.Encode.string` is the identity, as it is in JavaScript,
+// `Json.Decode.string` hands back the word it was given, and a value put in
+// an array or an object is referred to there, not copied. (A JSON value was
+// a tree of its own kind, which every `Encode.list`, `Encode.object` and
+// `Decode.value` copied whole, as did every error a decoder made on its way
+// to an answer that was not one.) Anything else in a tree, a function or a
+// decoder, is an Elm value carried along: only `HtmlAsJson` makes those.
+//
+// A `Decoder` is reified data run by `run_decoder`, so no closure is
+// allocated per combinator. The decode `Error` type is
 // `Field String Error | Index Int Error | OneOf (List Error) | Failure String Value`
 // (constructor indices 0..3, matching elm/json's declaration order).
 
-unsafe fn mk_json(j: JsonValue) -> u64 {
-    alloc(Value::Json(j))
+/// What a JSON value word is.
+enum JKind<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str,
+    Array(&'a [u64]),
+    Object(&'a [(u64, u64)]),
+    /// Not JSON: an Elm value carried in a tree.
+    Opaque,
 }
-unsafe fn as_json<'a>(w: u64) -> &'a JsonValue {
+
+#[inline]
+unsafe fn jkind<'a>(w: u64) -> JKind<'a> {
+    if is_int(w) {
+        return JKind::Int(int_val(w));
+    }
+    if is_fimm(w) {
+        return JKind::Float(fimm_val(w));
+    }
     match deref(w) {
-        Value::Json(j) => j,
-        _ => crash!("expected a Json value"),
+        Value::Str(_) | Value::StrCat { .. } | Value::StrSlice { .. } => JKind::Str,
+        Value::Json(JsonValue::JObject(fields)) => JKind::Object(fields),
+        Value::Json(JsonValue::JArray(items)) => JKind::Array(items),
+        Value::Json(JsonValue::Null) => JKind::Null,
+        Value::Bool(b) => JKind::Bool(*b),
+        Value::Float(f) => JKind::Float(*f),
+        _ => JKind::Opaque,
     }
 }
+
+unsafe fn jnull() -> u64 {
+    G_JSONE_NULL.get()
+}
+
+/// The JSON number `n`: an `Int` where it is one that a double holds exactly.
+unsafe fn jnumber(n: f64) -> u64 {
+    if n.fract() == 0.0 && n.abs() < 9007199254740992.0 && !(n == 0.0 && n.is_sign_negative()) {
+        rt_int(n as i64)
+    } else {
+        rt_float(n)
+    }
+}
+
+/// A string of the given bytes.
+unsafe fn jbytes(bytes: &[u8]) -> u64 {
+    rt_str(bytes.as_ptr(), bytes.len() as i64)
+}
+
+/// An array of the given items, in one allocation.
+unsafe fn jarray(items: &[u64]) -> u64 {
+    let n = items.len();
+    let (value, behind) = alloc_behind::<u64>(n);
+    std::ptr::copy_nonoverlapping(items.as_ptr(), behind, n);
+    std::ptr::write(value, Value::Json(JsonValue::JArray(Vec::from_raw_parts(behind, n, n))));
+    value as u64
+}
+
+/// An object of the given fields, whose keys are taken to differ, in one
+/// allocation.
+unsafe fn jobject(fields: &[(u64, u64)]) -> u64 {
+    let n = fields.len();
+    let (value, behind) = alloc_behind::<(u64, u64)>(n);
+    std::ptr::copy_nonoverlapping(fields.as_ptr(), behind, n);
+    std::ptr::write(value, Value::Json(JsonValue::JObject(Vec::from_raw_parts(behind, n, n))));
+    value as u64
+}
+
+/// A number from the first bytes of a key and its length: to index a table
+/// of strings met before, and to pick the one bit in 64 that says a key like
+/// this one may already be in an object.
+#[inline]
+fn short_hash(bytes: &[u8]) -> u64 {
+    let mut hash = bytes.len() as u64;
+    for chunk in bytes[..bytes.len().min(24)].chunks(8) {
+        let mut word = 0u64;
+        for (at, &byte) in chunk.iter().enumerate() {
+            word |= (byte as u64) << (8 * at);
+        }
+        hash = (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        hash ^= hash >> 29;
+    }
+    hash
+}
+
+/// More fields than this and an object in the making keeps an index of its
+/// keys: the 64 bits no longer tell a new key from one seen.
+const FIELDS_INDEXED_FROM: usize = 40;
+
+/// The fields of an object in the making. A key given twice keeps its first
+/// place and takes the last value, as a JavaScript object does. Nearly every
+/// key is a new one, and a bit says so without a look at the others.
+struct Fields {
+    out: Vec<(u64, u64)>,
+    mask: u64,
+    index: Option<std::collections::HashMap<&'static [u8], usize>>,
+}
+
+impl Fields {
+    fn with_capacity(n: usize) -> Fields {
+        Fields { out: Vec::with_capacity(n), mask: 0, index: None }
+    }
+
+    unsafe fn put(&mut self, key: u64, value: u64) {
+        let bytes = str_slice(key);
+        if let Some(index) = &mut self.index {
+            match index.get(bytes) {
+                Some(&at) => self.out[at].1 = value,
+                None => {
+                    index.insert(bytes, self.out.len());
+                    self.out.push((key, value));
+                }
+            }
+            return;
+        }
+        let bit = 1u64 << (short_hash(bytes) & 63);
+        if self.mask & bit != 0 {
+            let same = |field: &&mut (u64, u64)| field.0 == key || str_slice(field.0) == bytes;
+            if let Some(field) = self.out.iter_mut().find(same) {
+                field.1 = value;
+                return;
+            }
+        }
+        self.mask |= bit;
+        self.out.push((key, value));
+        if self.out.len() == FIELDS_INDEXED_FROM {
+            self.index =
+                Some(self.out.iter().enumerate().map(|(at, field)| (str_slice(field.0), at)).collect());
+        }
+    }
+
+    unsafe fn object(self) -> u64 {
+        alloc(Value::Json(JsonValue::JObject(self.out)))
+    }
+}
+
 unsafe fn mk_decoder(d: Decoder) -> u64 {
     alloc(Value::Decoder(d))
 }
 
-unsafe fn json_err_failure(msg: &str, jv: &JsonValue) -> u64 {
-    ctor(
-        b"Failure\0".as_ptr(),
-        3,
-        vec![mkstr(msg.as_bytes().to_vec()), mk_json(jv.clone())],
-    )
+/// `field name sub`. The name is kept as one flat string, which is what an
+/// object's keys are compared with.
+unsafe fn field_decoder(name: u64, sub: u64) -> Decoder {
+    let name = match deref(name) {
+        Value::Str(_) => name,
+        _ => jbytes(str_slice(name)),
+    };
+    Decoder::Field {
+        name,
+        sub,
+        seen_key: std::cell::Cell::new(0),
+        seen_at: std::cell::Cell::new(0),
+    }
 }
-unsafe fn json_err_expecting(what: &str, jv: &JsonValue) -> u64 {
-    json_err_failure(&format!("Expecting {}", what), jv)
+
+/// Why a decoder failed. It is made into the `Error` the program sees only
+/// if it is the outcome: most are not (`oneOf` goes on to its next decoder,
+/// `maybe` to `Nothing`), and an `Error` is a message put together and two
+/// allocations or more.
+enum DecodeError {
+    /// `Failure ("Expecting " ++ what) value`
+    Expecting(&'static str, u64),
+    /// No field of this name in the value.
+    NoField(u64, u64),
+    /// Index wanted, entries there are, the value.
+    Short(usize, usize, u64),
+    /// `fail message`, on this value.
+    Fail(u64, u64),
+    Field(u64, Box<DecodeError>),
+    Index(usize, Box<DecodeError>),
+    OneOf(Vec<DecodeError>),
 }
-unsafe fn json_err_field(name: &[u8], inner: u64) -> u64 {
-    ctor(b"Field\0".as_ptr(), 0, vec![mkstr(name.to_vec()), inner])
+
+unsafe fn json_failure(message: String, value: u64) -> u64 {
+    ctor(b"Failure\0".as_ptr(), 3, vec![mkstr(message.into_bytes()), value])
 }
-unsafe fn json_err_index(i: usize, inner: u64) -> u64 {
-    ctor(b"Index\0".as_ptr(), 1, vec![rt_int(i as i64), inner])
+
+unsafe fn decode_error_value(error: &DecodeError) -> u64 {
+    match error {
+        DecodeError::Expecting(what, value) => json_failure(format!("Expecting {}", what), *value),
+        DecodeError::NoField(name, value) => json_failure(
+            format!(
+                "Expecting an OBJECT with a field named `{}`",
+                String::from_utf8_lossy(str_slice(*name))
+            ),
+            *value,
+        ),
+        DecodeError::Short(index, entries, value) => json_failure(
+            format!(
+                "Expecting a LONGER array. Need index {} but only see {} entries",
+                index, entries
+            ),
+            *value,
+        ),
+        DecodeError::Fail(message, value) => {
+            ctor(b"Failure\0".as_ptr(), 3, vec![*message, *value])
+        }
+        DecodeError::Field(name, inner) => {
+            let inner = decode_error_value(inner);
+            ctor(b"Field\0".as_ptr(), 0, vec![*name, inner])
+        }
+        DecodeError::Index(index, inner) => {
+            let inner = decode_error_value(inner);
+            ctor(b"Index\0".as_ptr(), 1, vec![rt_int(*index as i64), inner])
+        }
+        DecodeError::OneOf(errors) => {
+            let mut values = Vec::with_capacity(errors.len());
+            for error in errors {
+                values.push(decode_error_value(error));
+            }
+            ctor(b"OneOf\0".as_ptr(), 2, vec![list_from_vec(values)])
+        }
+    }
 }
-unsafe fn json_err_oneof(errs: &[u64]) -> u64 {
-    ctor(b"OneOf\0".as_ptr(), 2, vec![list_from_slice(errs)])
+
+/// Where the field `name` is among `fields`. A key that is the very string
+/// the name is, or the one this decoder found last time, needs no reading:
+/// the objects of one parse share their keys, and a key written in the
+/// program is one string however many objects it is put in.
+unsafe fn object_find(fields: &[(u64, u64)], name: u64, seen: u64) -> Option<usize> {
+    if let Some(at) = fields.iter().position(|field| field.0 == name || field.0 == seen) {
+        return Some(at);
+    }
+    let name = str_slice(name);
+    fields.iter().position(|field| str_slice(field.0) == name)
+}
+
+/// The items of a JSON array, each run through `sub`.
+unsafe fn decode_items(sub: u64, jv: u64, what: &'static str) -> Result<Vec<u64>, DecodeError> {
+    match jkind(jv) {
+        JKind::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match run_decoder(sub, *item) {
+                    Ok(v) => out.push(v),
+                    Err(e) => return Err(DecodeError::Index(i, Box::new(e))),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(DecodeError::Expecting(what, jv)),
+    }
+}
+
+/// The fields of a JSON object as pairs, each value run through `sub`.
+unsafe fn decode_pairs(sub: u64, jv: u64) -> Result<Vec<u64>, DecodeError> {
+    match jkind(jv) {
+        JKind::Object(fields) => {
+            let mut out = Vec::with_capacity(fields.len());
+            for (key, value) in fields {
+                match run_decoder(sub, *value) {
+                    Ok(v) => out.push(pair(*key, v)),
+                    Err(e) => return Err(DecodeError::Field(*key, Box::new(e))),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(DecodeError::Expecting("an OBJECT", jv)),
+    }
 }
 
 /// Interpret a reified decoder against a JSON value. `Ok` carries the decoded
-/// Elm value word; `Err` carries an `Error` value word.
-unsafe fn run_decoder(dec_w: u64, jv: &JsonValue) -> Result<u64, u64> {
+/// Elm value word.
+unsafe fn run_decoder(dec_w: u64, jv: u64) -> Result<u64, DecodeError> {
+    use DecodeError::*;
     let dec = match deref(dec_w) {
         Value::Decoder(d) => d,
         _ => crash!("expected a Decoder"),
     };
     match dec {
-        Decoder::Str => match jv {
-            JsonValue::JStr(b) => Ok(mkstr(b.clone())),
-            _ => Err(json_err_expecting("a STRING", jv)),
+        Decoder::Str => match jkind(jv) {
+            JKind::Str => Ok(jv),
+            _ => Err(Expecting("a STRING", jv)),
         },
-        Decoder::Int => match jv {
-            JsonValue::Number(n) if n.is_finite() && n.fract() == 0.0 => Ok(rt_int(*n as i64)),
-            _ => Err(json_err_expecting("an INT", jv)),
+        Decoder::Int => match jkind(jv) {
+            JKind::Int(_) => Ok(jv),
+            JKind::Float(n) if n.is_finite() && n.fract() == 0.0 => Ok(rt_int(n as i64)),
+            _ => Err(Expecting("an INT", jv)),
         },
-        Decoder::Float => match jv {
-            JsonValue::Number(n) => Ok(rt_float(*n)),
-            _ => Err(json_err_expecting("a FLOAT", jv)),
+        Decoder::Float => match jkind(jv) {
+            JKind::Int(n) => Ok(rt_float(n as f64)),
+            JKind::Float(_) => Ok(jv),
+            _ => Err(Expecting("a FLOAT", jv)),
         },
-        Decoder::Bool => match jv {
-            JsonValue::Bool(b) => Ok(rt_bool(*b)),
-            _ => Err(json_err_expecting("a BOOL", jv)),
+        Decoder::Bool => match jkind(jv) {
+            JKind::Bool(_) => Ok(jv),
+            _ => Err(Expecting("a BOOL", jv)),
         },
-        Decoder::JsonVal => Ok(mk_json(jv.clone())),
-        Decoder::Null(fallback) => match jv {
-            JsonValue::Null => Ok(*fallback),
-            _ => Err(json_err_expecting("null", jv)),
+        Decoder::JsonVal => Ok(jv),
+        Decoder::Null(fallback) => match jkind(jv) {
+            JKind::Null => Ok(*fallback),
+            _ => Err(Expecting("null", jv)),
         },
         Decoder::Succeed(v) => Ok(*v),
-        Decoder::Fail(msg) => Err(json_err_failure(std::str::from_utf8(msg).unwrap_or(""), jv)),
-        Decoder::Field(name, sub) => match jv {
-            JsonValue::JObject(fields) => {
-                match fields.iter().find(|(k, _)| k == name) {
-                    Some((_, val)) => match run_decoder(*sub, val) {
-                        Ok(v) => Ok(v),
-                        Err(e) => Err(json_err_field(name, e)),
-                    },
-                    None => Err(json_err_expecting(
-                        &format!(
-                            "an OBJECT with a field named `{}`",
-                            String::from_utf8_lossy(name)
-                        ),
-                        jv,
-                    )),
+        Decoder::Fail(message) => Err(Fail(*message, jv)),
+        Decoder::Field { name, sub, seen_key, seen_at } => {
+            let found = match jkind(jv) {
+                JKind::Object(fields) => {
+                    // Where this decoder found its field last time, it most
+                    // likely is again.
+                    let at = seen_at.get() as usize;
+                    let at = if at < fields.len() && fields[at].0 == seen_key.get() {
+                        Some(at)
+                    } else {
+                        object_find(fields, *name, seen_key.get())
+                    };
+                    at.map(|at| {
+                        seen_at.set(at as u32);
+                        seen_key.set(fields[at].0);
+                        fields[at].1
+                    })
                 }
-            }
-            // In JS a JSON array is an object, so `field name` delegates to
-            // `name in array`: `field "length"` reads the array's length and a
-            // numeric field name indexes it. Elm code relies on this (e.g. a
-            // `requireLength` combinator decoding `field "length" int`).
-            JsonValue::JArray(items) => {
-                let picked = if name == b"length" {
-                    Some(JsonValue::Number(items.len() as f64))
-                } else {
-                    std::str::from_utf8(name)
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| items.get(i).cloned())
-                };
-                match picked {
-                    Some(val) => match run_decoder(*sub, &val) {
-                        Ok(v) => Ok(v),
-                        Err(e) => Err(json_err_field(name, e)),
-                    },
-                    None => Err(json_err_expecting(
-                        &format!(
-                            "an OBJECT with a field named `{}`",
-                            String::from_utf8_lossy(name)
-                        ),
-                        jv,
-                    )),
-                }
-            }
-            _ => Err(json_err_expecting(
-                &format!(
-                    "an OBJECT with a field named `{}`",
-                    String::from_utf8_lossy(name)
-                ),
-                jv,
-            )),
-        },
-        Decoder::Index(i, sub) => match jv {
-            JsonValue::JArray(items) => {
-                if *i >= items.len() {
-                    Err(json_err_expecting(
-                        &format!(
-                            "a LONGER array. Need index {} but only see {} entries",
-                            i,
-                            items.len()
-                        ),
-                        jv,
-                    ))
-                } else {
-                    match run_decoder(*sub, &items[*i]) {
-                        Ok(v) => Ok(v),
-                        Err(e) => Err(json_err_index(*i, e)),
+                // In JS a JSON array is an object, so `field name` delegates to
+                // `name in array`: `field "length"` reads the array's length and a
+                // numeric field name indexes it. Elm code relies on this (e.g. a
+                // `requireLength` combinator decoding `field "length" int`).
+                JKind::Array(items) => {
+                    let name = str_slice(*name);
+                    if name == b"length" {
+                        Some(rt_int(items.len() as i64))
+                    } else {
+                        std::str::from_utf8(name)
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .and_then(|i| items.get(i).copied())
                     }
                 }
+                _ => None,
+            };
+            match found {
+                Some(value) => match run_decoder(*sub, value) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(Field(*name, Box::new(e))),
+                },
+                None => Err(NoField(*name, jv)),
             }
-            _ => Err(json_err_expecting("an ARRAY", jv)),
-        },
-        Decoder::List(sub) => match jv {
-            JsonValue::JArray(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for (i, item) in items.iter().enumerate() {
-                    match run_decoder(*sub, item) {
-                        Ok(v) => out.push(v),
-                        Err(e) => return Err(json_err_index(i, e)),
-                    }
-                }
-                Ok(list_from_slice(&out))
-            }
-            _ => Err(json_err_expecting("a LIST", jv)),
-        },
-        Decoder::Array(sub) => {
-            let list = run_decoder(mk_decoder(Decoder::List(*sub)), jv)?;
-            Ok(array_from_list(list))
         }
-        Decoder::KeyValuePairs(sub) => match jv {
-            JsonValue::JObject(fields) => {
-                let mut out = Vec::with_capacity(fields.len());
-                for (k, val) in fields {
-                    match run_decoder(*sub, val) {
-                        Ok(v) => out.push(pair(mkstr(k.clone()), v)),
-                        Err(e) => return Err(json_err_field(k, e)),
-                    }
-                }
-                Ok(list_from_slice(&out))
-            }
-            _ => Err(json_err_expecting("an OBJECT", jv)),
+        Decoder::Index(i, sub) => match jkind(jv) {
+            JKind::Array(items) => match items.get(*i) {
+                Some(item) => match run_decoder(*sub, *item) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(Index(*i, Box::new(e))),
+                },
+                None => Err(Short(*i, items.len(), jv)),
+            },
+            _ => Err(Expecting("an ARRAY", jv)),
         },
-        Decoder::Dict(sub) => {
-            let pairs = run_decoder(mk_decoder(Decoder::KeyValuePairs(*sub)), jv)?;
-            Ok(dict_from_list(pairs))
-        }
+        Decoder::List(sub) => Ok(list_from_vec(decode_items(*sub, jv, "a LIST")?)),
+        Decoder::Array(sub) => Ok(arr_from_slice(&decode_items(*sub, jv, "a LIST")?)),
+        Decoder::KeyValuePairs(sub) => Ok(list_from_vec(decode_pairs(*sub, jv)?)),
+        Decoder::Dict(sub) => Ok(dict_from_list(list_from_vec(decode_pairs(*sub, jv)?))),
         Decoder::Maybe(sub) => match run_decoder(*sub, jv) {
             Ok(v) => Ok(just(v)),
             Err(_) => Ok(nothing()),
         },
+        // `oneOf [ null Nothing, map Just sub ]`, which is what it is in
+        // elm/json, without the two decoders and the error for the first.
+        Decoder::Nullable(sub) => {
+            if let JKind::Null = jkind(jv) {
+                return Ok(nothing());
+            }
+            match run_decoder(*sub, jv) {
+                Ok(v) => Ok(just(v)),
+                Err(e) => Err(OneOf(vec![Expecting("null", jv), e])),
+            }
+        }
         Decoder::OneOf(decs) => {
-            let mut errs = Vec::with_capacity(decs.len());
+            let mut errors = Vec::new();
             for d in decs {
                 match run_decoder(*d, jv) {
                     Ok(v) => return Ok(v),
-                    Err(e) => errs.push(e),
+                    Err(e) => errors.push(e),
                 }
             }
-            Err(json_err_oneof(&errs))
+            Err(OneOf(errors))
         }
         Decoder::OneOrMore(to_value, sub) => {
-            let list = run_decoder(mk_decoder(Decoder::List(*sub)), jv)?;
-            let arr = to_vec(list);
-            if arr.is_empty() {
-                Err(json_err_expecting(
-                    "a JSON ARRAY with at least ONE element",
-                    jv,
-                ))
+            let items = decode_items(*sub, jv, "a LIST")?;
+            if items.is_empty() {
+                Err(Expecting("a JSON ARRAY with at least ONE element", jv))
             } else {
-                Ok(ap2(*to_value, arr[0], list_from_slice(&arr[1..])))
+                Ok(ap2(*to_value, items[0], list_from_slice(&items[1..])))
             }
         }
         Decoder::Map(f, sub) => {
             let v = run_decoder(*sub, jv)?;
             Ok(ap1(*f, v))
         }
+        // Every decoder run on the same value, and the function called once
+        // with what they made (it was applied to one at a time: a closure
+        // made for each but the last).
         Decoder::MapMany(f, decs) => {
-            let mut result = *f;
-            for d in decs {
-                let v = run_decoder(*d, jv)?;
-                result = ap1(result, v);
+            let mut values = [0u64; 8];
+            for (at, d) in decs.iter().enumerate() {
+                values[at] = run_decoder(*d, jv)?;
             }
-            Ok(result)
+            Ok(rt_apply(*f, decs.len() as i32, values.as_ptr()))
         }
         Decoder::AndThen(f, sub) => {
             let v = run_decoder(*sub, jv)?;
@@ -7172,10 +7393,10 @@ unsafe fn run_decoder(dec_w: u64, jv: &JsonValue) -> Result<u64, u64> {
     }
 }
 
-unsafe fn run_to_result(dec_w: u64, jv: &JsonValue) -> u64 {
+unsafe fn run_to_result(dec_w: u64, jv: u64) -> u64 {
     match run_decoder(dec_w, jv) {
         Ok(v) => res_ok(v),
-        Err(e) => res_err(e),
+        Err(e) => res_err(decode_error_value(&e)),
     }
 }
 
@@ -7187,17 +7408,17 @@ unsafe extern "C" fn json_succeed(x: u64) -> u64 {
     mk_decoder(Decoder::Succeed(x))
 }
 unsafe extern "C" fn json_fail(msg: u64) -> u64 {
-    mk_decoder(Decoder::Fail(str_bytes(msg)))
+    mk_decoder(Decoder::Fail(msg))
 }
 unsafe extern "C" fn json_field(name: u64, dec: u64) -> u64 {
-    mk_decoder(Decoder::Field(str_bytes(name), dec))
+    mk_decoder(field_decoder(name, dec))
 }
 unsafe extern "C" fn json_at(path: u64, dec: u64) -> u64 {
     // Fold right: at [a,b] d == field a (field b d).
     let names = to_vec(path);
     let mut result = dec;
     for &n in names.iter().rev() {
-        result = mk_decoder(Decoder::Field(str_bytes(n), result));
+        result = mk_decoder(field_decoder(n, result));
     }
     result
 }
@@ -7220,13 +7441,7 @@ unsafe extern "C" fn json_maybe(dec: u64) -> u64 {
     mk_decoder(Decoder::Maybe(dec))
 }
 unsafe extern "C" fn json_nullable(dec: u64) -> u64 {
-    // oneOf [ null Nothing, map Just decoder ].
-    let null_branch = mk_decoder(Decoder::Null(nothing()));
-    let just_branch = mk_decoder(Decoder::Map(closure(json_just as *const (), 1, &[]), dec));
-    mk_decoder(Decoder::OneOf(vec![null_branch, just_branch]))
-}
-unsafe extern "C" fn json_just(v: u64) -> u64 {
-    just(v)
+    mk_decoder(Decoder::Nullable(dec))
 }
 unsafe extern "C" fn json_one_of(decoders: u64) -> u64 {
     mk_decoder(Decoder::OneOf(to_vec(decoders)))
@@ -7260,16 +7475,12 @@ unsafe extern "C" fn json_and_then(f: u64, dec: u64) -> u64 {
     mk_decoder(Decoder::AndThen(f, dec))
 }
 unsafe extern "C" fn json_decode_value(dec: u64, value: u64) -> u64 {
-    run_to_result(dec, as_json(value))
+    run_to_result(dec, value)
 }
 unsafe extern "C" fn json_decode_string(dec: u64, s: u64) -> u64 {
-    let bytes = str_bytes(s);
-    match json_parse(&bytes) {
-        Ok(jv) => run_to_result(dec, &jv),
-        Err(msg) => res_err(json_err_failure(
-            &format!("This is not valid JSON! {}", msg),
-            &JsonValue::JStr(bytes),
-        )),
+    match json_parse(str_slice(s)) {
+        Ok(value) => run_to_result(dec, value),
+        Err(msg) => res_err(json_failure(format!("This is not valid JSON! {}", msg), s)),
     }
 }
 
@@ -7576,8 +7787,7 @@ unsafe fn error_to_string_help(err: u64, context: &[String]) -> String {
             // Failure.
             let _ = idx;
             let msg = String::from_utf8_lossy(&str_bytes(ctor_get(err, 0))).to_string();
-            let value_json = as_json(ctor_get(err, 1));
-            let rendered = json_serialize(value_json, 4);
+            let rendered = json_serialize(ctor_get(err, 1), 4);
             let intro = if context.is_empty() {
                 "Problem with the given value:\n\n".to_string()
             } else {
@@ -7592,77 +7802,65 @@ unsafe extern "C" fn json_error_to_string(err: u64) -> u64 {
     mkstr(error_to_string_help(err, &[]).into_bytes())
 }
 
-// --- encoders (produce Value::Json) ---
+// --- encoders ---
+//
+// A string, a number and a boolean are JSON values as they are.
 unsafe extern "C" fn encode_string(s: u64) -> u64 {
-    mk_json(JsonValue::JStr(str_bytes(s)))
+    s
 }
 unsafe extern "C" fn encode_int(n: u64) -> u64 {
-    mk_json(JsonValue::Number(int_val(n) as f64))
+    n
 }
 unsafe extern "C" fn encode_float(n: u64) -> u64 {
-    mk_json(JsonValue::Number(num(n)))
+    n
 }
 unsafe extern "C" fn encode_bool(b: u64) -> u64 {
-    mk_json(JsonValue::Bool(rt_is_true(b)))
+    b
+}
+/// The array of what `f` makes of each of `items`.
+unsafe fn encode_each(f: u64, mut items: Vec<u64>) -> u64 {
+    for item in items.iter_mut() {
+        *item = ap1(f, *item);
+    }
+    alloc(Value::Json(JsonValue::JArray(items)))
 }
 unsafe extern "C" fn encode_list(f: u64, items: u64) -> u64 {
-    let arr: Vec<JsonValue> = to_vec(items)
-        .into_iter()
-        .map(|x| as_json(ap1(f, x)).clone())
-        .collect();
-    mk_json(JsonValue::JArray(arr))
+    encode_each(f, to_vec(items))
 }
 unsafe extern "C" fn encode_array(f: u64, arr: u64) -> u64 {
-    let out: Vec<JsonValue> = arr_elems(arr)
-        .into_iter()
-        .map(|x| as_json(ap1(f, x)).clone())
-        .collect();
-    mk_json(JsonValue::JArray(out))
+    encode_each(f, arr_elems(arr))
 }
 unsafe extern "C" fn encode_set(f: u64, set: u64) -> u64 {
-    let out: Vec<JsonValue> = set_elems(set)
-        .into_iter()
-        .map(|x| as_json(ap1(f, x)).clone())
-        .collect();
-    mk_json(JsonValue::JArray(out))
+    encode_each(f, set_elems(set))
 }
 unsafe extern "C" fn encode_object(pairs: u64) -> u64 {
-    let mut out: Vec<(Vec<u8>, JsonValue)> = Vec::new();
-    for p in to_vec(pairs) {
-        let key = str_bytes(rt_tuple_item(p, 0));
-        let val = as_json(rt_tuple_item(p, 1)).clone();
-        // Last write wins for a duplicate key, matching JS object assignment.
-        if let Some(slot) = out.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = val;
-        } else {
-            out.push((key, val));
-        }
+    let pairs = to_vec(pairs);
+    let mut fields = Fields::with_capacity(pairs.len());
+    for p in pairs {
+        fields.put(rt_tuple_item(p, 0), rt_tuple_item(p, 1));
     }
-    mk_json(JsonValue::JObject(out))
+    fields.object()
 }
 unsafe extern "C" fn encode_dict(to_key: u64, to_value: u64, dict: u64) -> u64 {
     let entries = dict_pairs(dict);
-    let mut out: Vec<(Vec<u8>, JsonValue)> = Vec::with_capacity(entries.len());
+    let mut fields = Fields::with_capacity(entries.len());
     for (k, v) in entries {
-        let key = str_bytes(ap1(to_key, k));
-        let val = as_json(ap1(to_value, v)).clone();
-        if let Some(slot) = out.iter_mut().find(|(kk, _)| *kk == key) {
-            slot.1 = val;
-        } else {
-            out.push((key, val));
-        }
+        let key = ap1(to_key, k);
+        fields.put(key, ap1(to_value, v));
     }
-    mk_json(JsonValue::JObject(out))
+    fields.object()
 }
 unsafe extern "C" fn encode_encode(indent: u64, value: u64) -> u64 {
-    mkstr(json_serialize(as_json(value), int_val(indent) as usize).into_bytes())
+    let mut out = Vec::with_capacity(64);
+    json_write(value, int_val(indent).max(0) as usize, 0, &mut out);
+    mkstr(out)
 }
 
 // --- JSON serializer, matching JSON.stringify(value, null, indent) ---
-fn json_serialize(jv: &JsonValue, indent: usize) -> String {
-    let mut out = String::new();
+unsafe fn json_serialize(jv: u64, indent: usize) -> String {
+    let mut out = Vec::new();
     json_write(jv, indent, 0, &mut out);
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 fn json_number_str(n: f64) -> String {
     if !n.is_finite() {
@@ -7673,87 +7871,137 @@ fn json_number_str(n: f64) -> String {
     }
     fmt_float(n)
 }
-fn json_write(jv: &JsonValue, indent: usize, depth: usize, out: &mut String) {
-    match jv {
+/// An Int as JSON has it. JavaScript's numbers are doubles, and past what a
+/// double holds exactly it writes the double.
+fn json_write_int(n: i64, out: &mut Vec<u8>) {
+    if n.unsigned_abs() >= 1 << 53 {
+        out.extend_from_slice(json_number_str(n as f64).as_bytes());
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = n.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        at -= 1;
+        digits[at] = b'-';
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+unsafe fn json_write(jv: u64, indent: usize, depth: usize, out: &mut Vec<u8>) {
+    match jkind(jv) {
         // An embedded Elm value has no JSON serialization (it is never encoded;
         // HtmlAsJson trees are decoded, not stringified). Emit null defensively.
-        JsonValue::Elm(_) => out.push_str("null"),
-        JsonValue::Null => out.push_str("null"),
-        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        JsonValue::Number(n) => out.push_str(&json_number_str(*n)),
-        JsonValue::JStr(s) => json_str_utf8(s, out),
-        JsonValue::JArray(items) => {
+        JKind::Opaque | JKind::Null => out.extend_from_slice(b"null"),
+        JKind::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
+        JKind::Int(n) => json_write_int(n, out),
+        JKind::Float(n) => out.extend_from_slice(json_number_str(n).as_bytes()),
+        JKind::Str => json_str_utf8(str_slice(jv), out),
+        JKind::Array(items) => {
             if items.is_empty() {
-                out.push_str("[]");
+                out.extend_from_slice(b"[]");
                 return;
             }
-            out.push('[');
+            out.push(b'[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 json_newline_indent(indent, depth + 1, out);
-                json_write(item, indent, depth + 1, out);
+                json_write(*item, indent, depth + 1, out);
             }
             json_newline_indent(indent, depth, out);
-            out.push(']');
+            out.push(b']');
         }
-        JsonValue::JObject(fields) => {
+        JKind::Object(fields) => {
             if fields.is_empty() {
-                out.push_str("{}");
+                out.extend_from_slice(b"{}");
                 return;
             }
-            out.push('{');
+            out.push(b'{');
             for (i, (k, v)) in fields.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 json_newline_indent(indent, depth + 1, out);
-                json_str_utf8(k, out);
-                out.push(':');
+                json_str_utf8(str_slice(*k), out);
+                out.push(b':');
                 if indent > 0 {
-                    out.push(' ');
+                    out.push(b' ');
                 }
-                json_write(v, indent, depth + 1, out);
+                json_write(*v, indent, depth + 1, out);
             }
             json_newline_indent(indent, depth, out);
-            out.push('}');
+            out.push(b'}');
         }
     }
 }
-fn json_newline_indent(indent: usize, depth: usize, out: &mut String) {
+fn json_newline_indent(indent: usize, depth: usize, out: &mut Vec<u8>) {
     if indent > 0 {
-        out.push('\n');
-        for _ in 0..indent * depth {
-            out.push(' ');
-        }
+        out.push(b'\n');
+        out.resize(out.len() + indent * depth, b' ');
     }
 }
 // Write a UTF-8 byte string as a JSON string literal (escaping ASCII controls
-// and quotes; multi-byte UTF-8 sequences pass through verbatim).
-fn json_str_utf8(s: &[u8], out: &mut String) {
-    out.push('"');
-    let text = String::from_utf8_lossy(s);
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+// and quotes; multi-byte UTF-8 sequences pass through verbatim). What needs
+// no escape, which is nearly all of it, is copied a run at a time.
+fn json_str_utf8(s: &[u8], out: &mut Vec<u8>) {
+    out.push(b'"');
+    let mut run = 0;
+    for (at, &c) in s.iter().enumerate() {
+        if c >= 0x20 && c != b'"' && c != b'\\' {
+            continue;
+        }
+        out.extend_from_slice(&s[run..at]);
+        run = at + 1;
+        match c {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(c >> 4) as usize]);
+                out.push(HEX[(c & 15) as usize]);
+            }
         }
     }
-    out.push('"');
+    out.extend_from_slice(&s[run..]);
+    out.push(b'"');
 }
 
 // --- JSON parser (for decodeString) ---
+
+/// How many short strings a parse remembers, to hand out again.
+const JSON_SEEN: usize = 64;
+/// The longest string it remembers.
+const JSON_SEEN_BYTES: usize = 24;
+
+/// Reads JSON text into value words. The items of the arrays and the fields
+/// of the objects being read are kept on two stacks, each array and object
+/// then made in one allocation of the size it turned out to have. A short
+/// string that was read before is the same string again: the keys of the
+/// objects of an array are a handful of strings, not one for each object,
+/// and a decoder that found its field in one object finds it in the next
+/// without reading a key.
 struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
+    items: Vec<u64>,
+    fields: Vec<(u64, u64)>,
+    seen: [(u64, u64); JSON_SEEN],
+    scratch: Vec<u8>,
 }
 impl<'a> JsonParser<'a> {
     fn ws(&mut self) {
@@ -7761,7 +8009,7 @@ impl<'a> JsonParser<'a> {
             self.i += 1;
         }
     }
-    fn value(&mut self) -> Result<JsonValue, String> {
+    unsafe fn value(&mut self) -> Result<u64, String> {
         self.ws();
         if self.i >= self.b.len() {
             return Err("Unexpected end of JSON input".to_string());
@@ -7769,15 +8017,15 @@ impl<'a> JsonParser<'a> {
         match self.b[self.i] {
             b'{' => self.object(),
             b'[' => self.array(),
-            b'"' => Ok(JsonValue::JStr(self.string()?)),
-            b't' => self.lit(b"true", JsonValue::Bool(true)),
-            b'f' => self.lit(b"false", JsonValue::Bool(false)),
-            b'n' => self.lit(b"null", JsonValue::Null),
+            b'"' => Ok(self.string()?.0),
+            b't' => self.lit(b"true", rt_bool(true)),
+            b'f' => self.lit(b"false", rt_bool(false)),
+            b'n' => self.lit(b"null", jnull()),
             b'-' | b'0'..=b'9' => self.number(),
             c => Err(format!("Unexpected token {} in JSON", c as char)),
         }
     }
-    fn lit(&mut self, word: &[u8], v: JsonValue) -> Result<JsonValue, String> {
+    fn lit(&mut self, word: &[u8], v: u64) -> Result<u64, String> {
         if self.b[self.i..].starts_with(word) {
             self.i += word.len();
             Ok(v)
@@ -7785,30 +8033,119 @@ impl<'a> JsonParser<'a> {
             Err("Unexpected token in JSON".to_string())
         }
     }
-    fn number(&mut self) -> Result<JsonValue, String> {
+    /// A number, as JSON spells one: no leading zeros, digits on both sides
+    /// of a point, digits in an exponent.
+    unsafe fn number(&mut self) -> Result<u64, String> {
+        let b = self.b;
         let start = self.i;
-        if self.i < self.b.len() && self.b[self.i] == b'-' {
-            self.i += 1;
+        let mut i = start;
+        let digit = |i: usize| i < b.len() && b[i].is_ascii_digit();
+        let negative = b[i] == b'-';
+        if negative {
+            i += 1;
         }
-        while self.i < self.b.len()
-            && matches!(self.b[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-        {
-            self.i += 1;
+        let whole = i;
+        let mut n: i64 = 0;
+        while digit(i) {
+            // Past fifteen digits the value is no longer needed: it is read
+            // again below, as a double.
+            if i - whole < 15 {
+                n = n * 10 + (b[i] - b'0') as i64;
+            }
+            i += 1;
         }
-        let text = std::str::from_utf8(&self.b[start..self.i]).unwrap_or("");
-        text.parse::<f64>()
-            .map(JsonValue::Number)
-            .map_err(|_| format!("Invalid number: {}", text))
+        let bad = |at: usize| -> Result<u64, String> {
+            Err(format!("Invalid number: {}", String::from_utf8_lossy(&b[start..(at + 1).min(b.len())])))
+        };
+        if i == whole || (b[whole] == b'0' && i - whole > 1) {
+            return bad(i);
+        }
+        let mut plain = i - whole <= 15;
+        if i < b.len() && b[i] == b'.' {
+            plain = false;
+            i += 1;
+            if !digit(i) {
+                return bad(i);
+            }
+            while digit(i) {
+                i += 1;
+            }
+        }
+        if i < b.len() && matches!(b[i], b'e' | b'E') {
+            plain = false;
+            i += 1;
+            if i < b.len() && matches!(b[i], b'+' | b'-') {
+                i += 1;
+            }
+            if !digit(i) {
+                return bad(i);
+            }
+            while digit(i) {
+                i += 1;
+            }
+        }
+        self.i = i;
+        // An integer of a size a double holds exactly, which is most numbers
+        // in most JSON: its digits were its value. (Not `-0`: that is a
+        // double and no Int.)
+        if plain && !(negative && n == 0) {
+            return Ok(rt_int(if negative { -n } else { n }));
+        }
+        let text = std::str::from_utf8(&b[start..i]).unwrap_or("");
+        match text.parse::<f64>() {
+            Ok(n) => Ok(jnumber(n)),
+            Err(_) => Err(format!("Invalid number: {}", text)),
+        }
     }
-    fn string(&mut self) -> Result<Vec<u8>, String> {
+    /// The string of the given bytes: the one read before, if it is short and
+    /// one was.
+    unsafe fn text(&mut self, bytes: &[u8]) -> (u64, u64) {
+        let hash = short_hash(bytes);
+        if bytes.len() > JSON_SEEN_BYTES {
+            return (jbytes(bytes), hash);
+        }
+        let slot = (hash >> 32) as usize % JSON_SEEN;
+        let (seen_hash, seen) = self.seen[slot];
+        if seen != 0 && seen_hash == hash && str_slice(seen) == bytes {
+            return (seen, hash);
+        }
+        let made = jbytes(bytes);
+        self.seen[slot] = (hash, made);
+        (made, hash)
+    }
+    /// A string, and the hash of its bytes (see `short_hash`).
+    unsafe fn string(&mut self) -> Result<(u64, u64), String> {
         self.i += 1; // opening quote
-        let mut out = Vec::new();
+        let b = self.b;
+        let start = self.i;
+        // Nearly every string has no escape in it, and is a piece of the
+        // text as it stands.
+        let mut i = start;
+        while i < b.len() && b[i] != b'"' && b[i] != b'\\' && b[i] >= 0x20 {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'"' {
+            self.i = i + 1;
+            return Ok(self.text(&b[start..i]));
+        }
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        let done = self.escaped(&mut out);
+        let made = match done {
+            Ok(()) => Ok(self.text(&out)),
+            Err(message) => Err(message),
+        };
+        self.scratch = out;
+        made
+    }
+    /// A string with escapes in it, read into `out`.
+    fn escaped(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
         while self.i < self.b.len() {
             let c = self.b[self.i];
             match c {
                 b'"' => {
                     self.i += 1;
-                    return Ok(out);
+                    return Ok(());
                 }
                 b'\\' => {
                     self.i += 1;
@@ -7831,7 +8168,7 @@ impl<'a> JsonParser<'a> {
                                 if self.b[self.i + 1..].starts_with(b"\\u") {
                                     self.i += 2; // consume "\\u" for the low half (i is at 'u' of high)
                                     let lo = self.hex4()?;
-                                    0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                    0x10000u32.wrapping_add((cp - 0xD800) << 10).wrapping_add(lo.wrapping_sub(0xDC00))
                                 } else {
                                     cp
                                 }
@@ -7877,16 +8214,17 @@ impl<'a> JsonParser<'a> {
         self.i += 4;
         Ok(v)
     }
-    fn array(&mut self) -> Result<JsonValue, String> {
+    unsafe fn array(&mut self) -> Result<u64, String> {
         self.i += 1; // [
-        let mut out = Vec::new();
+        let base = self.items.len();
         self.ws();
         if self.i < self.b.len() && self.b[self.i] == b']' {
             self.i += 1;
-            return Ok(JsonValue::JArray(out));
+            return Ok(jarray(&[]));
         }
         loop {
-            out.push(self.value()?);
+            let item = self.value()?;
+            self.items.push(item);
             self.ws();
             if self.i >= self.b.len() {
                 return Err("Unterminated array".to_string());
@@ -7897,26 +8235,32 @@ impl<'a> JsonParser<'a> {
                 }
                 b']' => {
                     self.i += 1;
-                    return Ok(JsonValue::JArray(out));
+                    let made = jarray(&self.items[base..]);
+                    self.items.truncate(base);
+                    return Ok(made);
                 }
                 c => return Err(format!("Unexpected token {} in array", c as char)),
             }
         }
     }
-    fn object(&mut self) -> Result<JsonValue, String> {
+    unsafe fn object(&mut self) -> Result<u64, String> {
         self.i += 1; // {
-        let mut out: Vec<(Vec<u8>, JsonValue)> = Vec::new();
+        let base = self.fields.len();
+        // Which keys this object may have already: a bit for each, and past
+        // a few dozen an index (see `Fields`, which this is, on a stack).
+        let mut mask = 0u64;
+        let mut index: Option<std::collections::HashMap<&'static [u8], usize>> = None;
         self.ws();
         if self.i < self.b.len() && self.b[self.i] == b'}' {
             self.i += 1;
-            return Ok(JsonValue::JObject(out));
+            return Ok(jobject(&[]));
         }
         loop {
             self.ws();
             if self.i >= self.b.len() || self.b[self.i] != b'"' {
                 return Err("Expected string key in object".to_string());
             }
-            let key = self.string()?;
+            let (key, hash) = self.string()?;
             self.ws();
             if self.i >= self.b.len() || self.b[self.i] != b':' {
                 return Err("Expected ':' in object".to_string());
@@ -7924,10 +8268,34 @@ impl<'a> JsonParser<'a> {
             self.i += 1;
             let val = self.value()?;
             // Last key wins, matching JSON.parse.
-            if let Some(slot) = out.iter_mut().find(|(k, _)| *k == key) {
-                slot.1 = val;
-            } else {
-                out.push((key, val));
+            let bytes = str_slice(key);
+            let bit = 1u64 << (hash & 63);
+            let before = match &index {
+                Some(index) => index.get(bytes).copied(),
+                None if mask & bit == 0 => None,
+                None => self.fields[base..]
+                    .iter()
+                    .position(|field| field.0 == key || str_slice(field.0) == bytes)
+                    .map(|at| base + at),
+            };
+            match before {
+                Some(at) => self.fields[at].1 = val,
+                None => {
+                    mask |= bit;
+                    if let Some(index) = &mut index {
+                        index.insert(bytes, self.fields.len());
+                    }
+                    self.fields.push((key, val));
+                    if index.is_none() && self.fields.len() - base == FIELDS_INDEXED_FROM {
+                        index = Some(
+                            self.fields[base..]
+                                .iter()
+                                .enumerate()
+                                .map(|(at, field)| (str_slice(field.0), base + at))
+                                .collect(),
+                        );
+                    }
+                }
             }
             self.ws();
             if self.i >= self.b.len() {
@@ -7939,15 +8307,24 @@ impl<'a> JsonParser<'a> {
                 }
                 b'}' => {
                     self.i += 1;
-                    return Ok(JsonValue::JObject(out));
+                    let made = jobject(&self.fields[base..]);
+                    self.fields.truncate(base);
+                    return Ok(made);
                 }
                 c => return Err(format!("Unexpected token {} in object", c as char)),
             }
         }
     }
 }
-fn json_parse(bytes: &[u8]) -> Result<JsonValue, String> {
-    let mut p = JsonParser { b: bytes, i: 0 };
+unsafe fn json_parse(bytes: &[u8]) -> Result<u64, String> {
+    let mut p = JsonParser {
+        b: bytes,
+        i: 0,
+        items: Vec::new(),
+        fields: Vec::new(),
+        seen: [(0, 0); JSON_SEEN],
+        scratch: Vec::new(),
+    };
     let v = p.value()?;
     p.ws();
     if p.i != bytes.len() {
@@ -8360,10 +8737,8 @@ unsafe fn on_msg(name: &[u8], msg: u64) -> u64 {
 }
 // `e.target.value` / `e.target.checked` decoders (as elm's targetValue/Checked).
 unsafe fn target_field(field: &[u8], leaf: Decoder) -> u64 {
-    mk_decoder(Decoder::Field(
-        b"target".to_vec(),
-        mk_decoder(Decoder::Field(field.to_vec(), mk_decoder(leaf))),
-    ))
+    let inner = mk_decoder(field_decoder(jbytes(field), mk_decoder(leaf)));
+    mk_decoder(field_decoder(jbytes(b"target"), inner))
 }
 unsafe extern "C" fn events_on2(name: u64, decoder: u64) -> u64 {
     ctor(b"AEvent\0".as_ptr(), AI_EVENT, vec![name, decoder, mk_int(0)])
@@ -9431,29 +9806,27 @@ unsafe extern "C" fn mjs_m4x4_make_basis3(vx: u64, vy: u64, vz: u64) -> u64 {
 // `className`. Live leaves (event decoders, `map` taggers) ride along as
 // `JsonValue::Elm`, recovered by eventHandler/taggerFunction.
 
-fn jfield(key: &[u8], v: JsonValue) -> (Vec<u8>, JsonValue) {
-    (key.to_vec(), v)
+unsafe fn jfield(key: &[u8], v: u64) -> (u64, u64) {
+    (jbytes(key), v)
 }
 
-unsafe fn jstr_of(w: u64) -> JsonValue {
-    JsonValue::JStr(str_slice(w).to_vec())
+/// A string is the JSON string it is.
+unsafe fn jstr_of(w: u64) -> u64 {
+    w
+}
+
+/// An object of these fields, and an array of these items.
+unsafe fn jobj(fields: Vec<(u64, u64)>) -> u64 {
+    alloc(Value::Json(JsonValue::JObject(fields)))
+}
+unsafe fn jarr(items: Vec<u64>) -> u64 {
+    alloc(Value::Json(JsonValue::JArray(items)))
 }
 
 // A DOM property / attribute value as JSON, keeping non-string values (bools,
 // numbers, wrapped Json.Value) faithful and carrying anything else opaquely.
-unsafe fn val_to_json(w: u64) -> JsonValue {
-    if is_int(w) {
-        return JsonValue::Number(int_val(w) as f64);
-    }
-    match deref(w) {
-        Value::Str(_) | Value::StrCat { .. } | Value::StrSlice { .. } => {
-            JsonValue::JStr(sbytes(w).to_vec())
-        }
-        Value::Bool(b) => JsonValue::Bool(*b),
-        Value::Float(f) => JsonValue::Number(*f),
-        Value::Json(j) => j.clone(),
-        _ => JsonValue::Elm(w),
-    }
+unsafe fn val_to_json(w: u64) -> u64 {
+    w
 }
 
 fn add_class(classes: &mut Option<Vec<u8>>, v: &[u8]) {
@@ -9468,12 +9841,12 @@ fn add_class(classes: &mut Option<Vec<u8>>, v: &[u8]) {
 
 /// The descendant count `.b` of an already-translated node (0 when absent, e.g.
 /// text nodes), so parents can sum `1 + countOf(child)` like the JS translator.
-fn json_count_of(v: &JsonValue) -> f64 {
-    if let JsonValue::JObject(fs) = v {
+unsafe fn json_count_of(v: u64) -> f64 {
+    if let JKind::Object(fs) = jkind(v) {
         for (k, val) in fs {
-            if k == b"b" {
-                if let JsonValue::Number(n) = val {
-                    return *n;
+            if str_slice(*k) == b"b" {
+                if let JKind::Int(_) | JKind::Float(_) = jkind(*val) {
+                    return num(*val);
                 }
             }
         }
@@ -9487,7 +9860,7 @@ fn json_count_of(v: &JsonValue) -> f64 {
 // so we build one (embedded opaquely) — `eventHandler` hands it back and
 // Test.Html pattern-matches it. Ctor indices match VirtualDom.Handler's order:
 // Normal 0, MayStopPropagation 1, MayPreventDefault 2, Custom 3.
-unsafe fn html_handler(attr: u64) -> JsonValue {
+unsafe fn html_handler(attr: u64) -> u64 {
     let decoder = ctor_get(attr, 1);
     let (name, index): (&[u8], u32) = match int_val(ctor_get(attr, 2)) {
         3 => (b"Custom\0", 3),
@@ -9495,7 +9868,7 @@ unsafe fn html_handler(attr: u64) -> JsonValue {
         2 => (b"MayPreventDefault\0", 2),
         _ => (b"Normal\0", 0),
     };
-    JsonValue::Elm(ctor1(name.as_ptr(), index, decoder))
+    ctor1(name.as_ptr(), index, decoder)
 }
 
 // _HtmlAsJson_facts.
@@ -9503,29 +9876,26 @@ unsafe fn html_handler(attr: u64) -> JsonValue {
 /// `Str`, while `VirtualDom.property` stores the `Json.Encode.Value` itself
 /// (a `Json(JStr)` for encoded strings). Both spell the same JS string.
 unsafe fn prop_str<'a>(w: u64) -> &'a [u8] {
-    if let Value::Json(JsonValue::JStr(s)) = deref(w) {
-        return s;
-    }
     str_slice(w)
 }
 
-unsafe fn html_facts(attrs: u64) -> JsonValue {
-    let mut styles: Vec<(Vec<u8>, JsonValue)> = Vec::new();
-    let mut string_attrs: Vec<(Vec<u8>, JsonValue)> = Vec::new();
-    let mut ns_attrs: Vec<(Vec<u8>, JsonValue)> = Vec::new();
-    let mut events: Vec<(Vec<u8>, JsonValue)> = Vec::new();
-    let mut props: Vec<(Vec<u8>, JsonValue)> = Vec::new();
+unsafe fn html_facts(attrs: u64) -> u64 {
+    let mut styles: Vec<(u64, u64)> = Vec::new();
+    let mut string_attrs: Vec<(u64, u64)> = Vec::new();
+    let mut ns_attrs: Vec<(u64, u64)> = Vec::new();
+    let mut events: Vec<(u64, u64)> = Vec::new();
+    let mut props: Vec<(u64, u64)> = Vec::new();
     let mut classes: Option<Vec<u8>> = None;
     for &a in &to_vec(attrs) {
         if let Value::Ctor { index, arg0, rest, .. } = deref(a) {
             let key = *arg0;
             match *index {
-                AI_STYLE => styles.push((str_slice(key).to_vec(), jstr_of(rest[0]))),
+                AI_STYLE => styles.push((key, jstr_of(rest[0]))),
                 AI_ATTR => {
                     if rest[1] != nothing() {
                         ns_attrs.push((
-                            str_slice(key).to_vec(),
-                            JsonValue::JObject(vec![
+                            key,
+                            jobj(vec![
                                 jfield(b"o", jstr_of(rest[0])),
                                 jfield(b"f", jstr_of(ctor_get(rest[1], 0))),
                             ]),
@@ -9533,7 +9903,7 @@ unsafe fn html_facts(attrs: u64) -> JsonValue {
                     } else if str_is(key, b"class") {
                         add_class(&mut classes, str_slice(rest[0]));
                     } else {
-                        string_attrs.push((str_slice(key).to_vec(), jstr_of(rest[0])));
+                        string_attrs.push((key, jstr_of(rest[0])));
                     }
                 }
                 AI_PROP => {
@@ -9545,86 +9915,86 @@ unsafe fn html_facts(attrs: u64) -> JsonValue {
                         // JS side both are raw strings, so JS never noticed.
                         add_class(&mut classes, prop_str(rest[0]));
                     } else {
-                        props.push((str_slice(key).to_vec(), val_to_json(rest[0])));
+                        props.push((key, val_to_json(rest[0])));
                     }
                 }
                 AI_EVENT => events.push((
-                    str_slice(key).to_vec(),
-                    JsonValue::JObject(vec![jfield(b"a", html_handler(a))]),
+                    key,
+                    jobj(vec![jfield(b"a", html_handler(a))]),
                 )),
                 _ => {}
             }
         }
     }
-    let mut facts: Vec<(Vec<u8>, JsonValue)> = Vec::new();
+    let mut facts: Vec<(u64, u64)> = Vec::new();
     if !events.is_empty() {
-        facts.push(jfield(b"a0", JsonValue::JObject(events)));
+        facts.push(jfield(b"a0", jobj(events)));
     }
     if !styles.is_empty() {
-        facts.push(jfield(b"a1", JsonValue::JObject(styles)));
+        facts.push(jfield(b"a1", jobj(styles)));
     }
     if !string_attrs.is_empty() {
-        facts.push(jfield(b"a3", JsonValue::JObject(string_attrs)));
+        facts.push(jfield(b"a3", jobj(string_attrs)));
     }
     if !ns_attrs.is_empty() {
-        facts.push(jfield(b"a4", JsonValue::JObject(ns_attrs)));
+        facts.push(jfield(b"a4", jobj(ns_attrs)));
     }
     facts.extend(props);
     if let Some(c) = classes {
-        facts.push(jfield(b"className", JsonValue::JStr(c)));
+        facts.push(jfield(b"className", mkstr(c)));
     }
-    JsonValue::JObject(facts)
+    jobj(facts)
 }
 
 unsafe fn html_element_obj(
     tag_num: f64,
     tag: u64,
     attrs: u64,
-    kids: Vec<JsonValue>,
+    kids: Vec<u64>,
     count: f64,
     ns: u64,
-) -> JsonValue {
+) -> u64 {
     let mut fields = vec![
-        jfield(b"$", JsonValue::Number(tag_num)),
+        jfield(b"$", jnumber(tag_num)),
         jfield(b"c", jstr_of(tag)),
         jfield(b"d", html_facts(attrs)),
-        jfield(b"e", JsonValue::JArray(kids)),
-        jfield(b"b", JsonValue::Number(count)),
+        jfield(b"e", jarr(kids)),
+        jfield(b"b", jnumber(count)),
     ];
     // `f` (namespace) only for namespaced nodes; a normal node omits it, which
     // the decoder reads the same as JS's `f: undefined` (a missing field).
     if ns != nothing() {
         fields.push(jfield(b"f", jstr_of(ctor_get(ns, 0))));
     }
-    JsonValue::JObject(fields)
+    jobj(fields)
 }
 
 // _HtmlAsJson_translate.
-unsafe fn html_translate(node: u64) -> JsonValue {
+unsafe fn html_translate(node: u64) -> u64 {
     let index = match deref(node) {
         Value::Ctor { index, .. } => *index,
-        _ => return JsonValue::Null,
+        _ => return jnull(),
     };
     match index {
-        VI_TEXT => JsonValue::JObject(vec![
-            jfield(b"$", JsonValue::Number(0.0)),
+        VI_TEXT => jobj(vec![
+            jfield(b"$", rt_int(0)),
             jfield(b"a", jstr_of(ctor_get(node, 0))),
         ]),
-        VI_MAP => JsonValue::JObject(vec![
-            jfield(b"$", JsonValue::Number(4.0)),
+        VI_MAP => jobj(vec![
+            jfield(b"$", rt_int(4)),
             jfield(
                 b"j",
-                JsonValue::JObject(vec![jfield(b"a", JsonValue::Elm(ctor_get(node, 0)))]),
+                jobj(vec![jfield(b"a", ctor_get(node, 0))]),
             ),
             jfield(b"k", html_translate(ctor_get(node, 1))),
         ]),
         VI_KEYED => {
-            let mut e: Vec<JsonValue> = Vec::new();
+            let mut e: Vec<u64> = Vec::new();
             let mut count = 0.0;
             for &pair in &to_vec(ctor_get(node, 2)) {
                 let kt = html_translate(tuple_second(pair));
-                count += 1.0 + json_count_of(&kt);
-                e.push(JsonValue::JObject(vec![
+                count += 1.0 + json_count_of(kt);
+                e.push(jobj(vec![
                     jfield(b"a", jstr_of(tuple_first(pair))),
                     jfield(b"b", kt),
                 ]));
@@ -9632,64 +10002,64 @@ unsafe fn html_translate(node: u64) -> JsonValue {
             html_element_obj(2.0, ctor_get(node, 0), ctor_get(node, 1), e, count, ctor_get(node, 3))
         }
         VI_NODE => {
-            let mut e: Vec<JsonValue> = Vec::new();
+            let mut e: Vec<u64> = Vec::new();
             let mut count = 0.0;
             for &kid in &to_vec(ctor_get(node, 2)) {
                 let kt = html_translate(kid);
-                count += 1.0 + json_count_of(&kt);
+                count += 1.0 + json_count_of(kt);
                 e.push(kt);
             }
             html_element_obj(1.0, ctor_get(node, 0), ctor_get(node, 1), e, count, ctor_get(node, 3))
         }
-        _ => JsonValue::Null,
+        _ => jnull(),
     }
 }
 
 // _HtmlAsJson_attribute.
-unsafe fn html_attribute(attr: u64) -> JsonValue {
+unsafe fn html_attribute(attr: u64) -> u64 {
     let (index, key, rest) = match deref(attr) {
         Value::Ctor { index, arg0, rest, .. } => (*index, *arg0, rest),
-        _ => return JsonValue::Null,
+        _ => return jnull(),
     };
     match index {
-        AI_STYLE => JsonValue::JObject(vec![
-            jfield(b"$", JsonValue::JStr(b"a1".to_vec())),
+        AI_STYLE => jobj(vec![
+            jfield(b"$", jbytes(b"a1")),
             jfield(b"n", jstr_of(key)),
             jfield(b"o", jstr_of(rest[0])),
         ]),
-        AI_PROP => JsonValue::JObject(vec![
-            jfield(b"$", JsonValue::JStr(b"a2".to_vec())),
+        AI_PROP => jobj(vec![
+            jfield(b"$", jbytes(b"a2")),
             jfield(b"n", jstr_of(key)),
-            jfield(b"o", JsonValue::JObject(vec![jfield(b"a", val_to_json(rest[0]))])),
+            jfield(b"o", jobj(vec![jfield(b"a", val_to_json(rest[0]))])),
         ]),
-        AI_EVENT => JsonValue::JObject(vec![
-            jfield(b"$", JsonValue::JStr(b"a0".to_vec())),
+        AI_EVENT => jobj(vec![
+            jfield(b"$", jbytes(b"a0")),
             jfield(b"n", jstr_of(key)),
             jfield(
                 b"o",
-                JsonValue::JObject(vec![
-                    jfield(b"a", JsonValue::Elm(rest[0])),
-                    jfield(b"opts", JsonValue::Number(int_val(rest[1]) as f64)),
+                jobj(vec![
+                    jfield(b"a", rest[0]),
+                    jfield(b"opts", rest[1]),
                 ]),
             ),
         ]),
-        AI_ATTR if rest[1] != nothing() => JsonValue::JObject(vec![
-            jfield(b"$", JsonValue::JStr(b"a4".to_vec())),
+        AI_ATTR if rest[1] != nothing() => jobj(vec![
+            jfield(b"$", jbytes(b"a4")),
             jfield(b"n", jstr_of(key)),
             jfield(
                 b"o",
-                JsonValue::JObject(vec![
+                jobj(vec![
                     jfield(b"o", jstr_of(rest[0])),
                     jfield(b"f", jstr_of(ctor_get(rest[1], 0))),
                 ]),
             ),
         ]),
-        AI_ATTR => JsonValue::JObject(vec![
-            jfield(b"$", JsonValue::JStr(b"a3".to_vec())),
+        AI_ATTR => jobj(vec![
+            jfield(b"$", jbytes(b"a3")),
             jfield(b"n", jstr_of(key)),
             jfield(b"o", jstr_of(rest[0])),
         ]),
-        _ => JsonValue::Null,
+        _ => jnull(),
     }
 }
 
@@ -9697,24 +10067,21 @@ unsafe fn html_attribute(attr: u64) -> JsonValue {
 /// (eventHandler/taggerFunction recover the live decoder / tagger from the
 /// reflected JSON). A non-Elm field is re-wrapped as a `Json.Value`.
 unsafe fn json_get_elm_field(w: u64, key: &[u8]) -> u64 {
-    if let Value::Json(JsonValue::JObject(fs)) = deref(w) {
+    if let JKind::Object(fs) = jkind(w) {
         for (k, v) in fs {
-            if k.as_slice() == key {
-                return match v {
-                    JsonValue::Elm(e) => *e,
-                    other => mk_json(other.clone()),
-                };
+            if str_slice(*k) == key {
+                return *v;
             }
         }
     }
-    mk_json(JsonValue::Null)
+    jnull()
 }
 
 unsafe extern "C" fn html_to_json(html: u64) -> u64 {
-    mk_json(html_translate(html))
+    html_translate(html)
 }
 unsafe extern "C" fn html_attribute_to_json(attr: u64) -> u64 {
-    mk_json(html_attribute(attr))
+    html_attribute(attr)
 }
 unsafe extern "C" fn html_event_handler(h: u64) -> u64 {
     json_get_elm_field(h, b"a")
@@ -11165,7 +11532,7 @@ unsafe fn runtime_init() {
     G_JSOND_FLOAT.set(mk_decoder(Decoder::Float));
     G_JSOND_BOOL.set(mk_decoder(Decoder::Bool));
     G_JSOND_VALUE.set(mk_decoder(Decoder::JsonVal));
-    G_JSONE_NULL.set(mk_json(JsonValue::Null));
+    G_JSONE_NULL.set(alloc(Value::Json(JsonValue::Null)));
     // `Regex.never`: a pattern that can never match (`.^` — a char followed by
     // start-of-input). `infinity`: the `Int` limit meaning "all" for
     // find/replace/split (any value larger than a string's match count).
@@ -11183,7 +11550,7 @@ unsafe fn runtime_init() {
     init_baked_globals();
     G_HTMLEV_TARGETVALUE.set(target_field(b"value", Decoder::Str));
     G_HTMLEV_TARGETCHECKED.set(target_field(b"checked", Decoder::Bool));
-    G_HTMLEV_KEYCODE.set(mk_decoder(Decoder::Field(b"keyCode".to_vec(), mk_decoder(Decoder::Int))));
+    G_HTMLEV_KEYCODE.set(mk_decoder(field_decoder(jbytes(b"keyCode"), mk_decoder(Decoder::Int))));
 }
 
 // THE EVENT LOOP — the Rust twin of runtime.js's _Platform_initialize for

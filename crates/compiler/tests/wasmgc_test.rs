@@ -82,6 +82,26 @@ fn str_prog(test_name: &str, source: &str, check_native: bool) -> String {
     js
 }
 
+/// A `main : String` module on JavaScript and natively, where WebAssembly is
+/// known to answer otherwise.
+fn assert_str_prog_js_native(test_name: &str, source: &str) {
+    let dir = common::test_dir("alm-wasmgc", test_name);
+    let entry = dir.join("Test.elm");
+    std::fs::write(&entry, source).expect("write fixture");
+    let checked = project::check_project(&entry).unwrap_or_else(|errors| {
+        panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let bundle = dir.join("bundle.js");
+    std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("write bundle");
+    let js = run(Command::new("node").arg("-e").arg(format!(
+        "process.stdout.write(require({:?}).Elm.Test.main)",
+        bundle.display()
+    )));
+    if let Some(nat) = native_out(&entry, &dir) {
+        assert_eq!(js, nat, "JS and native backends disagree");
+    }
+}
+
 /// Compile a `main : String` module with the WasmGC backend only and assert its
 /// output equals `expected`. For programs the JS backend can't run (e.g. deep
 /// mutual recursion, which only the WasmGC `return_call` path keeps bounded).
@@ -4626,6 +4646,225 @@ main =
         , String.fromInt (round (sumTo 0 0 3)) ++ " " ++ String.fromInt (floor (whole / 2)) ++ " " ++ String.fromInt (truncate (negate2 2.7))
         ]
 "#,
+    );
+}
+
+#[test]
+fn json_values_are_value_words() {
+    // Native code holds a JSON value as the Elm value it is (a string, a
+    // number, a boolean) or as an array or object of such, reads JSON text
+    // straight into those, shares short strings within a parse, remembers
+    // where a `field` decoder found its field, and makes an error only when
+    // it is the outcome. So: numbers as JSON spells them and as it does not,
+    // what is read written back, keys given twice (in small objects and in
+    // ones large enough to be indexed), one decoder over objects of several
+    // shapes, every combinator succeeding and failing, the errors as text,
+    // equality and `Debug.toString` of values.
+    assert_str_prog_js_native(
+        "json_value_words",
+        r##"module Test exposing (main)
+
+import Array
+import Dict
+import Json.Decode as D
+import Json.Encode as E
+
+
+type alias Point =
+    { x : Int, y : Int, label : Maybe String }
+
+
+type Tree
+    = Leaf Int
+    | Node (List Tree)
+
+
+tree : D.Decoder Tree
+tree =
+    D.oneOf
+        [ D.map Leaf D.int
+        , D.map Node (D.list (D.lazy (\_ -> tree)))
+        ]
+
+
+depth : Tree -> Int
+depth t =
+    case t of
+        Leaf _ ->
+            0
+
+        Node kids ->
+            1 + List.foldl (\kid acc -> max acc (depth kid)) 0 kids
+
+
+point : D.Decoder Point
+point =
+    D.map3 Point (D.field "x" D.int) (D.field "y" D.int) (D.maybe (D.field "label" D.string))
+
+
+show : (a -> String) -> Result D.Error a -> String
+show toString result =
+    case result of
+        Ok value ->
+            toString value
+
+        Err _ ->
+            "ERR"
+
+
+explain : Result D.Error a -> String
+explain result =
+    case result of
+        Ok _ ->
+            "ok"
+
+        Err error ->
+            D.errorToString error
+
+
+number : String -> String
+number text =
+    show String.fromFloat (D.decodeString D.float text)
+        ++ "/"
+        ++ show String.fromInt (D.decodeString D.int text)
+        ++ "/"
+        ++ show (E.encode 0) (D.decodeString D.value text)
+
+
+{-| A whole number no Int holds: what `D.int` makes of one differs by back
+end, as an Int itself does past 2^53.
+-}
+beyond : String -> String
+beyond text =
+    show String.fromFloat (D.decodeString D.float text)
+        ++ "/"
+        ++ show (E.encode 0) (D.decodeString D.value text)
+
+
+again : Int -> String -> String
+again indent text =
+    show (E.encode indent) (D.decodeString D.value text)
+
+
+wide : Int -> String
+wide n =
+    "{" ++ String.join "," (List.map (\i -> "\"k" ++ String.fromInt i ++ "\":" ++ String.fromInt i) (List.range 0 (n - 1)) ++ [ "\"k7\":700", "\"k3\":300" ]) ++ "}"
+
+
+truth : Bool -> String
+truth b =
+    if b then
+        "T"
+
+    else
+        "F"
+
+
+shapes =
+    "[{\"x\":1,\"y\":2},{\"y\":3,\"x\":4,\"label\":\"b\"},{\"label\":null,\"z\":0,\"x\":5,\"y\":6},{\"y\":7,\"label\":\"d\",\"x\":8}]"
+
+
+made =
+    [ E.object [ ( "x", E.int 10 ), ( "y", E.int 20 ) ]
+    , E.object [ ( "label", E.string "m" ), ( "y", E.int 30 ), ( "x", E.int 40 ) ]
+    ]
+
+
+showPoint p =
+    String.fromInt p.x ++ ":" ++ String.fromInt p.y ++ ":" ++ Maybe.withDefault "-" p.label
+
+
+value =
+    E.object
+        [ ( "b", E.int 1 )
+        , ( "a", E.list E.string [ "x", "y\n\"z\"" ] )
+        , ( "n", E.null )
+        , ( "f", E.float 2.5 )
+        , ( "t", E.bool True )
+        , ( "b", E.int 2 )
+        , ( "o", E.object [] )
+        , ( "e", E.list identity [] )
+        , ( "d", E.dict String.fromInt E.float (Dict.fromList [ ( 30, 0.5 ), ( 4, 1 ) ]) )
+        , ( "arr", E.array E.int (Array.fromList [ 3, 2, 1 ]) )
+        ]
+
+
+many =
+    E.object (List.map (\i -> ( "key" ++ String.fromInt (modBy 50 i), E.int i )) (List.range 0 59))
+
+
+terms : List (() -> String)
+terms =
+    [ \_ -> String.join " " (List.map number [ "0", "-0", "1.5", "1e3", "1E-2", "2.50", "1.0", "-12", "123456789012345", "1234567890123456", "1e-7", "9007199254740993", "1e400", "-1e400" ])
+    , \_ -> String.join " " (List.map beyond [ "12345678901234567890", "1e21", "-1e30" ])
+    , \_ -> String.join " " (List.map number [ "01", "1.", ".5", "-", "+1", "1e", "1e+", "0x10", "1 2", "--1", "1.e3", "", " 7 ", "true", "null", "\"3\"" ])
+    , \_ -> again 0 " { \"a\" : [ 1 , 2.0 , { \"b\" : null } ] , \"c\" : \"d\\u00e9\\n\" , \"a\" : true , \"e\" : [ ] , \"f\" : { } } "
+    , \_ -> again 2 "{\"a\":[1,[],{}],\"b\":{\"c\":[{\"d\":\"e\"}]}}"
+    , \_ -> again 0 "{\"prefix_prefix_prefix_prefix_1\":1,\"prefix_prefix_prefix_prefix_2\":2,\"prefix_prefix_prefix_prefix_1\":3,\"aaaaaaaaaaaaaaaaaaaaaaab\":4,\"aaaaaaaaaaaaaaaaaaaaaaac\":5}"
+    , \_ -> again 0 "[\"ab\",\"ab\",\"abc\",\"ab\",\"\",\"\",\"a\\tb\",\"a\\tb\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac\"]"
+    , \_ -> show (\pairs -> String.fromInt (List.length pairs) ++ " " ++ String.join "," (List.map (\( k, v ) -> k ++ "=" ++ String.fromInt v) (List.take 9 pairs)) ++ " " ++ String.fromInt (List.sum (List.map Tuple.second pairs))) (D.decodeString (D.keyValuePairs D.int) (wide 60))
+    , \_ -> show (\dict -> String.fromInt (Dict.size dict) ++ " " ++ String.fromInt (Maybe.withDefault -1 (Dict.get "k7" dict)) ++ " " ++ String.fromInt (Maybe.withDefault -1 (Dict.get "k59" dict))) (D.decodeString (D.dict D.int) (wide 60))
+    , \_ -> show (\pairs -> String.join "," (List.map (\( k, v ) -> k ++ "=" ++ String.fromInt v) pairs)) (D.decodeString (D.keyValuePairs D.int) (wide 5))
+    , \_ -> String.fromInt (String.length (E.encode 0 many)) ++ " " ++ show (\pairs -> String.join "," (List.map (\( k, v ) -> k ++ "=" ++ String.fromInt v) (List.take 12 pairs))) (D.decodeValue (D.keyValuePairs D.int) many)
+    , \_ -> show (\points -> String.join " " (List.map showPoint points)) (D.decodeString (D.list point) shapes)
+    , \_ -> String.join " " (List.map (\v -> show showPoint (D.decodeValue point v)) made)
+    , \_ -> show (\points -> String.join " " (List.map showPoint points)) (D.decodeString (D.list point) shapes)
+    , \_ -> explain (D.decodeString (D.list point) "[{\"x\":1,\"y\":2},{\"x\":1},{\"y\":2}]")
+    , \_ -> explain (D.decodeString (D.field "a" (D.index 1 (D.field "b" D.string))) "{\"a\":[0,{\"b\":5}]}")
+    , \_ -> explain (D.decodeString (D.index 3 D.int) "[1,2]")
+    , \_ -> explain (D.decodeString (D.oneOf [ D.int, D.field "n" D.int, D.fail "nothing fits" ]) "\"s\"")
+    , \_ -> explain (D.decodeString (D.nullable D.int) "\"s\"")
+    , \_ -> explain (D.decodeString (D.at [ "a", "b c" ] D.bool) "{\"a\":{\"b c\":1}}")
+    , \_ -> explain (D.decodeString (D.keyValuePairs D.int) "{\"a\":1,\"b\":\"two\"}")
+    , \_ -> explain (D.decodeString (D.dict D.int) "[1]")
+    , \_ -> explain (D.decodeString (D.list D.int) "{\"a\":1}")
+    , \_ -> explain (D.decodeString (D.int |> D.andThen (\n -> if n > 3 then D.fail ("too big: " ++ String.fromInt n) else D.succeed n)) "5")
+    , \_ -> explain (D.decodeString (D.oneOf []) "1")
+    , \_ -> show (\maybes -> String.join "," (List.map (Maybe.withDefault "N") maybes)) (D.decodeString (D.list (D.nullable D.string)) "[\"a\",null,\"b\",null,null,\"a\"]")
+    , \_ -> show (\ints -> String.join "," (List.map String.fromInt ints)) (D.decodeString (D.list (D.oneOf [ D.at [ "missing", "deep" ] D.int, D.field "id" D.int |> D.andThen (\id -> D.succeed (id + 1)), D.succeed 0 ])) "[{\"id\":1},{\"missing\":{\"deep\":7}},3,{\"id\":\"x\"},{\"missing\":1,\"id\":9}]")
+    , \_ -> show (\t -> String.fromInt (depth t)) (D.decodeString tree "[1,[2,[3,[4]],[]],5]")
+    , \_ -> show String.fromInt (D.decodeString (D.field "length" D.int) "[1,2,3]") ++ " " ++ show String.fromInt (D.decodeString (D.field "1" D.int) "[10,20,30]") ++ " " ++ show String.fromInt (D.decodeString (D.field "length" D.int) "\"abc\"")
+    , \_ -> show (\a -> String.fromInt (Array.length a) ++ String.fromInt (Maybe.withDefault 0 (Array.get 1 a))) (D.decodeString (D.array D.int) "[4,5,6]")
+    , \_ -> show (\( a, rest ) -> String.fromInt a ++ "+" ++ String.fromInt (List.length rest)) (D.decodeString (D.oneOrMore Tuple.pair D.int) "[4,5,6]") ++ " " ++ show (\_ -> "some") (D.decodeString (D.oneOrMore Tuple.pair D.int) "[]")
+    , \_ -> show String.fromInt (D.decodeString (D.map8 (\a b c d e f g h -> a + b + c + d + e + f + g + h) (D.index 0 D.int) (D.index 1 D.int) (D.index 2 D.int) (D.index 3 D.int) (D.index 4 D.int) (D.index 5 D.int) (D.index 6 D.int) (D.index 7 D.int)) "[1,2,3,4,5,6,7,8]")
+    , \_ -> show String.fromInt (D.decodeString (D.map2 (\a b -> a * b) (D.index 0 D.int) (D.index 1 D.int) |> D.map (\n -> n + 1)) "[6,7]")
+    , \_ -> show identity (D.decodeString (D.null "was null") "null") ++ " " ++ show identity (D.decodeString (D.null "was null") "0") ++ " " ++ show truth (D.decodeString D.bool "false") ++ " " ++ show truth (D.decodeString D.bool "0")
+    , \_ -> show String.fromFloat (D.decodeValue D.float (E.int 3)) ++ " " ++ show String.fromInt (D.decodeValue D.int (E.float 4)) ++ " " ++ show String.fromInt (D.decodeValue D.int (E.float 4.5)) ++ " " ++ show identity (D.decodeValue D.string (E.string "s")) ++ " " ++ show String.fromInt (D.decodeValue D.int (E.string "s"))
+    , \_ -> E.encode 0 value
+    , \_ -> E.encode 3 value
+    , \_ -> E.encode 0 (E.list E.float [ 0 / 0, 1 / 0, -1 / 0, -0.0, 1.0e21, 123456789.125 ]) ++ " " ++ E.encode 0 (E.list E.int [ 0, -7, 2147483647, 9007199254740991 ])
+    , \_ -> E.encode 0 (E.string "tab\tquote\"back\\slash\u{0001}\u{001F}é😀\u{007F}")
+    , \_ -> show (\v -> E.encode 0 (E.list identity [ v, v, E.object [ ( "v", v ) ] ])) (D.decodeString (D.field "keep" D.value) "{\"keep\":{\"a\":[1,\"two\",null]}}")
+    , \_ -> String.join ""
+        (List.map truth
+            [ E.int 1 == E.float 1
+            , E.int 1 == E.int 2
+            , E.string "a" == E.string "a"
+            , E.string "a" == E.int 1
+            , E.float 1.5 == E.string "a"
+            , E.string "a" == E.float 1.5
+            , E.null == E.null
+            , E.null == E.bool False
+            , E.bool True == E.bool True
+            , E.list E.int [ 1, 2 ] == E.list E.float [ 1, 2 ]
+            , E.list E.int [ 1, 2 ] == E.list E.int [ 1, 3 ]
+            , E.list identity [ E.int 1, E.string "a" ] == E.list identity [ E.float 1.5, E.string "a" ]
+            , E.list identity [ E.float 1.5, E.null ] == E.list identity [ E.string "a", E.null ]
+            , E.object [ ( "a", E.int 1 ), ( "b", E.null ) ] == E.object [ ( "b", E.null ), ( "a", E.int 1 ) ]
+            , E.object [ ( "a", E.int 1 ), ( "b", E.null ) ] == E.object [ ( "a", E.int 1 ), ( "b", E.int 0 ) ]
+            , D.decodeString D.value "{\"a\":[1,{\"b\":\"c\"}]}" == Ok (E.object [ ( "a", E.list identity [ E.int 1, E.object [ ( "b", E.string "c" ) ] ] ) ])
+            ]
+        )
+    , \_ -> Debug.toString value
+    , \_ -> Debug.toString [ E.string "s", E.int 3, E.float 2, E.float 2.5, E.bool False, E.null, E.list E.int [ 1 ], E.object [] ]
+    , \_ -> Debug.toString (D.decodeString (D.list D.value) "[1,\"a\",[true],{\"k\":null}]")
+    ]
+
+
+main : String
+main =
+    String.join "\n" (List.map (\term -> term ()) terms)
+"##,
     );
 }
 

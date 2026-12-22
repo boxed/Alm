@@ -752,6 +752,8 @@ impl<'ctx> Codegen<'ctx> {
             ("rt_ctor3", Value, &[P, I32, Val, Val, Val]),
             ("rt_list", Value, &[I32, P]),
             ("rt_tuple", Value, &[I32, P]),
+            ("rt_tuple2", Value, &[Val, Val]),
+            ("rt_tuple3", Value, &[Val, Val, Val]),
             ("rt_closure", Value, &[P, I32, I32, P]),
             ("rt_closure_set", Void, &[Val, I32, Val]),
             ("rt_apply", Value, &[Val, I32, P]),
@@ -1256,6 +1258,13 @@ impl<'ctx> Codegen<'ctx> {
             }
             Expr::Tuple(items) => {
                 let items = self.gen_all(items)?;
+                match items[..] {
+                    [a, b] => return Some(self.call_val("rt_tuple2", &[a.into(), b.into()])),
+                    [a, b, c] => {
+                        return Some(self.call_val("rt_tuple3", &[a.into(), b.into(), c.into()]))
+                    }
+                    _ => {}
+                }
                 let array = self.value_array(&items);
                 Some(self.call_val(
                     "rt_tuple",
@@ -1673,10 +1682,12 @@ impl<'ctx> Codegen<'ctx> {
                 "rt_is_bool",
                 &[subject.into(), self.i1_t.const_int(*b as u64, false).into()],
             ),
-            Test::IsInt(n) => self.call_bool(
-                "rt_is_int",
-                &[subject.into(), self.i64_t.const_int(*n as u64, true).into()],
-            ),
+            // An Int is its value in the word, shifted over a low bit that
+            // is set: the word of this one is the only word that is it.
+            Test::IsInt(n) => {
+                let word = self.i64_t.const_int(((*n << 1) | 1) as u64, false);
+                self.builder.build_int_compare(IntPredicate::EQ, subject, word, "is_int").unwrap()
+            }
             Test::IsChr(c) => {
                 self.call_bool("rt_is_chr", &[subject.into(), self.i32c(*c as u32).into()])
             }

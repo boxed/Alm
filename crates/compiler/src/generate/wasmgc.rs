@@ -8750,7 +8750,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::F64ConvertI64S);
         f.instruction(&Instruction::F64Const(277803737.0.into()));
         f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::I64TruncF64S);
+        f.instruction(&Instruction::I64TruncSatF64S);
         f.instruction(&Instruction::I64Const(M));
         f.instruction(&Instruction::I64And);
         f.instruction(&Instruction::LocalSet(2));
@@ -10017,7 +10017,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Const(0)); // Ok
         ctor_arg0(&mut f, 0); // millisToPosix
         f.instruction(&Instruction::Call(HOST_NOW));
-        f.instruction(&Instruction::I64TruncF64S);
+        f.instruction(&Instruction::I64TruncSatF64S);
         f.instruction(&Instruction::Call(self.box_int_idx));
         f.instruction(&Instruction::Call(self.apply1_idx)); // millisToPosix millis
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
@@ -17466,15 +17466,19 @@ impl<'a> Codegen<'a> {
         ctor_arg0(&mut f, 1);
         unbox_f64(&mut f);
         f.instruction(&Instruction::LocalSet(13));
+        // (The conversion is the one that cannot trap, here and everywhere a
+        // Float becomes an Int: `round (1 / 0)`, `2 ^ 100` and a JSON number
+        // too large for an Int ended the program. Out of range it gives the
+        // nearest Int there is, and 0 for a NaN.)
         f.instruction(&Instruction::LocalGet(13));
         f.instruction(&Instruction::LocalGet(13));
-        f.instruction(&Instruction::I64TruncF64S);
+        f.instruction(&Instruction::I64TruncSatF64S);
         f.instruction(&Instruction::F64ConvertI64S);
         f.instruction(&Instruction::F64Eq);
         f.instruction(&Instruction::If(BlockType::Empty));
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::LocalGet(13));
-        f.instruction(&Instruction::I64TruncF64S);
+        f.instruction(&Instruction::I64TruncSatF64S);
         f.instruction(&Instruction::Call(self.box_int_idx));
         wrap1(&mut f);
         f.instruction(&Instruction::Return);
@@ -19872,7 +19876,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::F64Const(60000.0.into()));
         f.instruction(&Instruction::F64Div);
         f.instruction(&Instruction::F64Floor);
-        f.instruction(&Instruction::I64TruncF64S);
+        f.instruction(&Instruction::I64TruncSatF64S);
         f.instruction(&Instruction::LocalSet(2));
         // eras = zone.arg1
         ctor_argn(&mut f, 0, 1);
@@ -19934,7 +19938,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::F64Const(1440.0.into()));
         f.instruction(&Instruction::F64Div);
         f.instruction(&Instruction::F64Floor);
-        f.instruction(&Instruction::I64TruncF64S);
+        f.instruction(&Instruction::I64TruncSatF64S);
         f.instruction(&Instruction::I64Const(719468));
         f.instruction(&Instruction::I64Add);
         f.instruction(&Instruction::LocalSet(2));
@@ -22478,7 +22482,7 @@ impl<'a> Codegen<'a> {
         // Posix now (opaque: T_CTOR tag0 [Int])
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I64TruncF64S);
+        f.instruction(&Instruction::I64TruncSatF64S);
         f.instruction(&Instruction::Call(self.box_int_idx));
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
         f.instruction(&Instruction::StructNew(T_CTOR));
@@ -24739,7 +24743,7 @@ impl<'a> Codegen<'a> {
                     self.emit_i64(r, ctx, f)?;
                     f.instruction(&Instruction::F64ConvertI64S);
                     f.instruction(&Instruction::Call(MATH_POW));
-                    f.instruction(&Instruction::I64TruncF64S);
+                    f.instruction(&Instruction::I64TruncSatF64S);
                     return Ok(());
                 }
                 _ => {}
@@ -25031,7 +25035,7 @@ impl<'a> Codegen<'a> {
                 self.emit_i64(r, ctx, f)?;
                 f.instruction(&Instruction::F64ConvertI64S);
                 f.instruction(&Instruction::Call(MATH_POW));
-                f.instruction(&Instruction::I64TruncF64S);
+                f.instruction(&Instruction::I64TruncSatF64S);
                 self.emit_box_int_inline(ctx, f);
             }
             "<" | ">" | "<=" | ">=" => {
@@ -30336,7 +30340,7 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::F64Const(0.5.into()));
                 f.instruction(&Instruction::F64Add);
                 f.instruction(&Instruction::F64Floor);
-                f.instruction(&Instruction::I64TruncF64S);
+                f.instruction(&Instruction::I64TruncSatF64S);
                 f.instruction(&Instruction::Call(self.box_int_idx));
             }
             ("Basics", "floor") | ("Basics", "ceiling") | ("Basics", "truncate") => {
@@ -30346,7 +30350,7 @@ impl<'a> Codegen<'a> {
                     "ceiling" => f.instruction(&Instruction::F64Ceil),
                     _ => f.instruction(&Instruction::F64Trunc),
                 };
-                f.instruction(&Instruction::I64TruncF64S);
+                f.instruction(&Instruction::I64TruncSatF64S);
                 f.instruction(&Instruction::Call(self.box_int_idx));
             }
             ("Basics", "sqrt") => {
