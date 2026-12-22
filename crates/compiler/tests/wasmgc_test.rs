@@ -82,26 +82,6 @@ fn str_prog(test_name: &str, source: &str, check_native: bool) -> String {
     js
 }
 
-/// A `main : String` module on JavaScript and natively, where WebAssembly is
-/// known to answer otherwise.
-fn assert_str_prog_js_native(test_name: &str, source: &str) {
-    let dir = common::test_dir("alm-wasmgc", test_name);
-    let entry = dir.join("Test.elm");
-    std::fs::write(&entry, source).expect("write fixture");
-    let checked = project::check_project(&entry).unwrap_or_else(|errors| {
-        panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
-    });
-    let bundle = dir.join("bundle.js");
-    std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("write bundle");
-    let js = run(Command::new("node").arg("-e").arg(format!(
-        "process.stdout.write(require({:?}).Elm.Test.main)",
-        bundle.display()
-    )));
-    if let Some(nat) = native_out(&entry, &dir) {
-        assert_eq!(js, nat, "JS and native backends disagree");
-    }
-}
-
 /// Compile a `main : String` module with the WasmGC backend only and assert its
 /// output equals `expected`. For programs the JS backend can't run (e.g. deep
 /// mutual recursion, which only the WasmGC `return_call` path keeps bounded).
@@ -4651,16 +4631,17 @@ main =
 
 #[test]
 fn json_values_are_value_words() {
-    // Native code holds a JSON value as the Elm value it is (a string, a
-    // number, a boolean) or as an array or object of such, reads JSON text
-    // straight into those, shares short strings within a parse, remembers
-    // where a `field` decoder found its field, and makes an error only when
-    // it is the outcome. So: numbers as JSON spells them and as it does not,
+    // Native code and WebAssembly hold a JSON value as the Elm value it is
+    // (a string, a number, a boolean) or as an array or object of such, read
+    // JSON text straight into those, share short strings (WebAssembly: keys)
+    // between objects, remember where a `field` decoder found its field,
+    // and make an error only when it is the outcome. So: numbers as JSON
+    // spells them and as it does not,
     // what is read written back, keys given twice (in small objects and in
     // ones large enough to be indexed), one decoder over objects of several
     // shapes, every combinator succeeding and failing, the errors as text,
     // equality and `Debug.toString` of values.
-    assert_str_prog_js_native(
+    assert_str_prog(
         "json_value_words",
         r##"module Test exposing (main)
 

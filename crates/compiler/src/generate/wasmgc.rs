@@ -222,6 +222,9 @@ fn tree_shake(bytes: &[u8]) -> (Vec<u8>, std::collections::HashSet<usize>) {
     (out.finish(), kept)
 }
 
+mod json;
+use json::{JsonTypes, G_JFAIL, JSON_GLOBALS, JX_ARR_MAP, JX_ARR_OF_LIST, JX_COUNT, JX_NUMBER, JX_OBJ_EQ, JX_OBJ_OF_LIST, J_OBJ};
+
 const T_INT: u32 = 0; // struct { i64 }
 const T_FLOAT: u32 = 1; // struct { f64 }
 const T_STR: u32 = 2; // array (mut i8)
@@ -1451,18 +1454,6 @@ fn ctor_arg0(f: &mut Function, local: u32) {
     ctor_argn(f, local, 0);
 }
 
-/// Run a sub-decoder (`Call(run_idx)`), store its result in `out`, and if it is
-/// an `Err` (ctor tag 8) return it immediately from the enclosing function.
-fn run_subdecoder_or_return(f: &mut Function, run_idx: u32, out: u32) {
-    f.instruction(&Instruction::Call(run_idx));
-    f.instruction(&Instruction::LocalSet(out));
-    ctor_tag(f, out);
-    f.instruction(&Instruction::If(BlockType::Empty));
-    f.instruction(&Instruction::LocalGet(out));
-    f.instruction(&Instruction::Return);
-    f.instruction(&Instruction::End);
-}
-
 /// Push argument `n` of the custom-type value in `local`.
 fn ctor_argn(f: &mut Function, local: u32, n: i32) {
     f.instruction(&Instruction::LocalGet(local));
@@ -1481,14 +1472,14 @@ fn wrap1(f: &mut Function) {
     f.instruction(&Instruction::StructNew(T_CTOR));
 }
 
-/// A port encoder body wrapping the raw value in local 0 as a scalar
-/// `Json.Value` of ctor `tag` (2=int, 3=float, 1=bool, 4=string): the raw
-/// value's representation already matches what that `Json.Value` kind stores.
-fn port_scalar_wrap(tag: i32) -> Function {
+/// A port encoder body for a value that is its own `Json.Value`, as a String
+/// or an Int is, or (`number`) for a Float.
+fn port_scalar(number: Option<u32>) -> Function {
     let mut f = Function::new([]);
-    f.instruction(&Instruction::I32Const(tag));
     f.instruction(&Instruction::LocalGet(0));
-    wrap1(&mut f);
+    if let Some(json_number) = number {
+        f.instruction(&Instruction::Call(json_number));
+    }
     f.instruction(&Instruction::End);
     f
 }
@@ -1508,18 +1499,6 @@ fn push_nullary_ctor(f: &mut Function, tag: i32) {
     f.instruction(&Instruction::I32Const(tag));
     f.instruction(&Instruction::RefNull(HeapType::Concrete(T_ARR)));
     f.instruction(&Instruction::StructNew(T_CTOR));
-}
-
-/// Push a decode failure: `Err (Failure "" null)` (Result tag 1 → Error tag 3).
-fn push_decode_err(f: &mut Function) {
-    f.instruction(&Instruction::I32Const(1)); // Err
-    f.instruction(&Instruction::I32Const(3)); // Failure
-    push_str_const(f, "");
-    push_nullary_ctor(f, 0); // a JNULL Value
-    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-    f.instruction(&Instruction::StructNew(T_CTOR)); // Failure
-    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-    f.instruction(&Instruction::StructNew(T_CTOR)); // Err
 }
 
 /// Push the current parse byte `jstr[jpos]`, or -1 at end of input.
@@ -2751,6 +2730,8 @@ struct Codegen<'a> {
     json_pobj_idx: u32,
     json_parse_idx: u32,
     json_run_idx: u32,
+    /// The helpers of `json.rs`, by `JX_*`.
+    jx: [u32; JX_COUNT],
     json_decstr_idx: u32,
     html_esc_text_idx: u32,
     html_esc_attr_idx: u32,
@@ -3049,6 +3030,7 @@ impl<'a> Codegen<'a> {
             json_pobj_idx: 0,
             json_parse_idx: 0,
             json_run_idx: 0,
+            jx: [0; JX_COUNT],
             json_decstr_idx: 0,
             html_esc_text_idx: 0,
             html_esc_attr_idx: 0,
@@ -3429,6 +3411,9 @@ impl<'a> Codegen<'a> {
         self.mgr_enqueue_idx = next();
         self.apply2_idx = next();
         self.apply3_idx = next();
+        for k in 0..JX_COUNT {
+            self.jx[k] = next();
+        }
         // Lifted lambdas / local functions occupy indices after the helpers.
         self.lifted_base = s;
         // ALM_WASM_LAYOUT=1: which function has which index, for reading a
@@ -3715,6 +3700,14 @@ impl<'a> Codegen<'a> {
         let json_parse = self.emit_json_parse();
         let json_run = self.emit_json_run();
         let json_decstr = self.emit_json_decstr();
+        let json_more = self.json_helpers(&JsonTypes {
+            ft1,
+            ft2,
+            ret: json_ret_ty,
+            void_of: eqref_to_void_ty,
+            i32_of_two: val_compare_ty,
+            i32_of_i32s: imp_ii_i,
+        });
         let html_esc_text = self.emit_html_escape(false);
         let html_esc_attr = self.emit_html_escape(true);
         let serialize_html = self.emit_serialize_html();
@@ -4195,6 +4188,8 @@ impl<'a> Codegen<'a> {
             (ft3, &apply2),
             (ft4, &apply3),
         ];
+        let mut helper_fns = helper_fns;
+        helper_fns.extend(json_more.iter().map(|(ty, body)| (*ty, body)));
         let mut funcs = FunctionSection::new();
         for &t in &func_type_idx {
             funcs.function(t);
@@ -4489,6 +4484,52 @@ impl<'a> Codegen<'a> {
                 Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 },
             ]),
         );
+        // What `json.rs` keeps between calls, in the order of its `G_J*`: the
+        // values of an array or object being read and their count, why a
+        // decoding step failed (a code and two values), the keys last read,
+        // and three values made once: what a failed step returns, `true` and
+        // `false`.
+        globals.global(
+            GlobalType { val_type: ref_null_to(T_ARR), mutable: true, shared: false },
+            &ConstExpr::ref_null(HeapType::Concrete(T_ARR)),
+        );
+        for _ in 0..2 {
+            globals.global(
+                GlobalType { val_type: ValType::I32, mutable: true, shared: false },
+                &ConstExpr::i32_const(0),
+            );
+        }
+        for _ in 0..2 {
+            globals.global(
+                GlobalType { val_type: eqref(), mutable: true, shared: false },
+                &ConstExpr::ref_null(eq_heap()),
+            );
+        }
+        globals.global(
+            GlobalType { val_type: ref_null_to(T_ARR), mutable: true, shared: false },
+            &ConstExpr::ref_null(HeapType::Concrete(T_ARR)),
+        );
+        globals.global(
+            GlobalType { val_type: ref_to(T_CTOR), mutable: false, shared: false },
+            &ConstExpr::extended(vec![
+                Instruction::I32Const(-1),
+                Instruction::RefNull(HeapType::Concrete(T_ARR)),
+                Instruction::StructNew(T_CTOR),
+            ]),
+        );
+        for truth in [1, 0] {
+            globals.global(
+                GlobalType { val_type: ref_to(T_CTOR), mutable: false, shared: false },
+                &ConstExpr::extended(vec![
+                    Instruction::I32Const(1),
+                    Instruction::I32Const(truth),
+                    Instruction::RefI31,
+                    Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 },
+                    Instruction::StructNew(T_CTOR),
+                ]),
+            );
+        }
+        debug_assert_eq!(G_JFAIL + 3, G_ORDERS + 1 + JSON_GLOBALS);
         // DOM host imports (function indices 0..N_IMPORTS).
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -6513,14 +6554,18 @@ impl<'a> Codegen<'a> {
         use can::Type::*;
         match ty {
             Type(_, name, args) => match name.as_str() {
-                // Scalars: the raw value already has the payload representation a
-                // `Json.Value` of this kind stores, so just tag it. Int(2)/
-                // Float(3) carry the boxed number, Bool(1) the i31, String(4) the
-                // `T_STR` — identical to what `json_write` reads back.
-                "Int" => Ok(port_scalar_wrap(2)),
-                "Float" => Ok(port_scalar_wrap(3)),
-                "Bool" => Ok(port_scalar_wrap(1)),
-                "String" => Ok(port_scalar_wrap(4)),
+                // An Int or a String is the `Json.Value` it encodes to, a
+                // Float nearly (a whole one is the Int); a Bool is tagged.
+                "Int" | "String" => Ok(port_scalar(None)),
+                "Float" => Ok(port_scalar(Some(self.jx[JX_NUMBER]))),
+                "Bool" => {
+                    let mut f = Function::new([]);
+                    f.instruction(&Instruction::I32Const(1));
+                    f.instruction(&Instruction::LocalGet(0));
+                    wrap1(&mut f);
+                    f.instruction(&Instruction::End);
+                    Ok(f)
+                }
                 // Already a `Json.Value` — identity.
                 "Value" => {
                     let mut f = Function::new([]);
@@ -6531,10 +6576,8 @@ impl<'a> Codegen<'a> {
                 // No JSON char type; render as a one-character string.
                 "Char" => {
                     let mut f = Function::new([]);
-                    f.instruction(&Instruction::I32Const(4));
                     f.instruction(&Instruction::LocalGet(0));
                     f.instruction(&Instruction::Call(self.str_from_char_idx));
-                    wrap1(&mut f);
                     f.instruction(&Instruction::End);
                     Ok(f)
                 }
@@ -6597,9 +6640,8 @@ impl<'a> Codegen<'a> {
                 }
                 self.port_cons_slot(&mut f, 1, rb, 1);
                 self.port_cons_slot(&mut f, 0, ra, 1);
-                f.instruction(&Instruction::I32Const(5)); // array
                 f.instruction(&Instruction::LocalGet(1));
-                wrap1(&mut f);
+                f.instruction(&Instruction::Call(self.jx[JX_ARR_OF_LIST]));
                 f.instruction(&Instruction::End);
                 Ok(f)
             }
@@ -6627,9 +6669,8 @@ impl<'a> Codegen<'a> {
                     f.instruction(&Instruction::Call(self.list_cons_idx));
                     f.instruction(&Instruction::LocalSet(1));
                 }
-                f.instruction(&Instruction::I32Const(6)); // object
                 f.instruction(&Instruction::LocalGet(1));
-                wrap1(&mut f);
+                f.instruction(&Instruction::Call(self.jx[JX_OBJ_OF_LIST]));
                 f.instruction(&Instruction::End);
                 Ok(f)
             }
@@ -6691,9 +6732,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Br(0));
         f.instruction(&Instruction::End); // loop
         f.instruction(&Instruction::End); // block
-        f.instruction(&Instruction::I32Const(5)); // array
         f.instruction(&Instruction::LocalGet(1));
-        wrap1(&mut f);
+        f.instruction(&Instruction::Call(self.jx[JX_ARR_OF_LIST]));
         f.instruction(&Instruction::End);
         f
     }
@@ -6987,6 +7027,12 @@ impl<'a> Codegen<'a> {
         };
         let ctors = match self.union_ctors(&home, &name, &targs) {
             Some(c) => c,
+            None if name == "Value" && (home == "Json.Encode" || home == "Json.Decode") => {
+                // A JSON value prints as the JS value it is elsewhere does.
+                let me = self.debug_renderers[&debug_type_key(ty)];
+                let escape = self.debug_escape();
+                return Ok(self.emit_json_debug(me, escape));
+            }
             None if is_opaque_kernel_type(&home, &name) => {
                 // A genuinely opaque kernel type (Json.Value, Decoder, Regex,
                 // Bytes, Process.Id, Cmd/Sub/Task, …). elm's Debug.toString
@@ -10537,21 +10583,27 @@ impl<'a> Codegen<'a> {
     /// true). Other JSON shapes → a no-op ANONE (best effort — property with a
     /// non-string/bool value, or a non-reflected name, is not fully modeled).
     fn emit_attr_property(&self) -> Function {
-        // params name(0), value(1). JSON Value tags: 1 bool, 4 string.
+        // params name(0), value(1). A JSON string is the String; a JSON
+        // boolean is the constructor 1 of the Bool.
         let mut f = Function::new([]);
-        ctor_tag(&mut f, 1);
-        f.instruction(&Instruction::I32Const(4)); // string?
-        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Concrete(T_STR)));
         f.instruction(&Instruction::If(BlockType::Result(eqref())));
         f.instruction(&Instruction::I32Const(0)); // AATTR
         f.instruction(&Instruction::LocalGet(0)); // name
-        ctor_arg0(&mut f, 1); // the string
+        f.instruction(&Instruction::LocalGet(1)); // the string
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::StructNew(T_CTOR));
         f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Concrete(T_CTOR)));
+        f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
         ctor_tag(&mut f, 1);
         f.instruction(&Instruction::I32Const(1)); // bool?
         f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::If(BlockType::Result(eqref())));
         f.instruction(&Instruction::I32Const(3)); // ABOOL
         f.instruction(&Instruction::LocalGet(0)); // name
@@ -15824,8 +15876,8 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    // ---- Json.Encode: Value is a T_CTOR tagged 0=null 1=bool 2=int 3=float
-    //      4=string 5=array(List Value) 6=object(List (String,Value)). ----
+    // ---- Json.Encode: what a `Value` is, and the writer, are in `json.rs`;
+    //      here are the string escaper and the buffer it writes to. ----
 
     /// json_escape(s) : the JSON-quoted, escaped form of `s` (matches
     /// JSON.stringify string escaping).
@@ -15945,213 +15997,7 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    /// json_write(sb, value, gap, prefix) : append the JSON rendering of `value`
-    /// straight into buffer `sb`. Byte-identical to `JSON.stringify(v, null,
-    /// indent)`; recurses for arrays/objects. Compact when `gap` is empty.
-    fn emit_json_write(&self) -> Function {
-        // params sb(0), v(1), gap(2), prefix(3). locals:
-        //   tag(4),compact(5):i32, childPrefix(6):eqref, len(7),i(8):i32, sub(9):eqref
-        let mut f = Function::new([(2, ValType::I32), (1, eqref()), (2, ValType::I32), (1, eqref())]);
-        ctor_tag(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(4));
-        // compact = len(gap) == 0
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&cast_to(T_STR));
-        f.instruction(&Instruction::ArrayLen);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::LocalSet(5));
-        // --- scalars: write then return ---
-        // null (tag 0)
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        push_str_const(&mut f, "null");
-        f.instruction(&Instruction::Call(self.sb_push_str_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // bool (tag 1)
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
-        f.instruction(&Instruction::I31GetS);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        push_str_const(&mut f, "true");
-        f.instruction(&Instruction::Else);
-        push_str_const(&mut f, "false");
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Call(self.sb_push_str_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // int (tag 2)
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Const(2));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::Call(self.sb_push_int_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // float (tag 3): as `String.fromFloat` writes it, which is how
-        // JSON.stringify does; an infinity or a NaN is `null` there. (This
-        // wrote the float truncated to an integer, and trapped on one too
-        // large to be an i64.)
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Const(3));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        // finite: x - x == 0
-        ctor_arg0(&mut f, 1);
-        unbox_f64(&mut f);
-        ctor_arg0(&mut f, 1);
-        unbox_f64(&mut f);
-        f.instruction(&Instruction::F64Sub);
-        f.instruction(&Instruction::F64Const(0.0.into()));
-        f.instruction(&Instruction::F64Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::Call(self.str_from_float_idx));
-        f.instruction(&Instruction::Else);
-        push_str_const(&mut f, "null");
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Call(self.sb_push_str_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // string (tag 4)
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Const(4));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::Call(self.sb_escape_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // --- array (tag 5) / object (tag 6): shared sequence machinery ---
-        // childPrefix = compact ? (unused null) : prefix ++ gap
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::Call(self.str_append_idx));
-        f.instruction(&Instruction::LocalSet(6));
-        f.instruction(&Instruction::End);
-        // sub = items/pairs; len = list_len(sub)
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(9));
-        self.flatten_local(&mut f, 9, false);
-        list_len(&mut f, 9);
-        f.instruction(&Instruction::LocalSet(7));
-        // array?
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Const(5));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        self.emit_json_seq_body(&mut f, false);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // else object
-        self.emit_json_seq_body(&mut f, true);
-        f.instruction(&Instruction::End); // function
-        f
-    }
 
-    /// The array/object loop of `json_write`, comptime-specialized by `object`.
-    /// Appends `"[" (openSep item (sep item)* closeSep) "]"` (braces + `key:`
-    /// prefixes for objects) into `sb` (local 0). Uses locals gap(2),prefix(3),
-    /// compact(5),childPrefix(6),len(7),i(8),sub(9) set up by the caller.
-    fn emit_json_seq_body(&self, f: &mut Function, object: bool) {
-        // opening bracket
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(if object { 123 } else { 91 }));
-        f.instruction(&Instruction::Call(self.sb_push_byte_idx));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(8));
-        loop_head(f, 8, 7);
-        // "," between elements
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(44));
-        f.instruction(&Instruction::Call(self.sb_push_byte_idx));
-        f.instruction(&Instruction::End);
-        // "\n" ++ childPrefix when pretty
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(10));
-        f.instruction(&Instruction::Call(self.sb_push_byte_idx));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::Call(self.sb_push_str_idx));
-        f.instruction(&Instruction::End);
-        if object {
-            // escape(pair[0]) ++ colon ++ json_write(pair[1])
-            f.instruction(&Instruction::LocalGet(0));
-            list_elem(f, 9, 8);
-            f.instruction(&cast_to(T_ARR));
-            f.instruction(&Instruction::I32Const(0));
-            f.instruction(&Instruction::ArrayGet(T_ARR));
-            f.instruction(&Instruction::Call(self.sb_escape_idx));
-            f.instruction(&Instruction::LocalGet(0));
-            f.instruction(&Instruction::I32Const(58)); // ':'
-            f.instruction(&Instruction::Call(self.sb_push_byte_idx));
-            f.instruction(&Instruction::LocalGet(5));
-            f.instruction(&Instruction::I32Eqz);
-            f.instruction(&Instruction::If(BlockType::Empty));
-            f.instruction(&Instruction::LocalGet(0));
-            f.instruction(&Instruction::I32Const(32)); // ' '
-            f.instruction(&Instruction::Call(self.sb_push_byte_idx));
-            f.instruction(&Instruction::End);
-            f.instruction(&Instruction::LocalGet(0));
-            list_elem(f, 9, 8);
-            f.instruction(&cast_to(T_ARR));
-            f.instruction(&Instruction::I32Const(1));
-            f.instruction(&Instruction::ArrayGet(T_ARR));
-            f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::LocalGet(6));
-            f.instruction(&Instruction::Call(self.json_write_idx));
-        } else {
-            // json_write(sb, item, gap, childPrefix)
-            f.instruction(&Instruction::LocalGet(0));
-            list_elem(f, 9, 8);
-            f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::LocalGet(6));
-            f.instruction(&Instruction::Call(self.json_write_idx));
-        }
-        loop_tail(f, 8);
-        f.instruction(&Instruction::End); // loop
-        f.instruction(&Instruction::End); // block
-        // closeSep: "\n" ++ prefix when pretty and non-empty
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::I32And);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(10));
-        f.instruction(&Instruction::Call(self.sb_push_byte_idx));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::Call(self.sb_push_str_idx));
-        f.instruction(&Instruction::End);
-        // closing bracket
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(if object { 125 } else { 93 }));
-        f.instruction(&Instruction::Call(self.sb_push_byte_idx));
-    }
 
     /// sb_ensure(sb, extra) : grow `sb.buf` (doubling) so `sb.len + extra` bytes
     /// fit, copying the live prefix. No-op when there's already room.
@@ -16560,7 +16406,16 @@ impl<'a> Codegen<'a> {
     }
 
     // ---- Json.Decode: a recursive-descent parser (globals 0=jstr,1=jpos,
-    //      2=jerr) producing the tagged Value, and a tagged-decoder interpreter.
+    //      2=jerr). Space and strings are read here; numbers, arrays, objects
+    //      and the decoder interpreter are in `json.rs`.
+
+    /// Advance jpos by `n`.
+    fn json_advance(&self, f: &mut Function, n: i32) {
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::I32Const(n));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::GlobalSet(1));
+    }
 
     /// json_skipws() : advance jpos past JSON whitespace.
     fn emit_json_skipws(&self) -> Function {
@@ -16900,1154 +16755,13 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::End);
     }
 
-    /// json_pnum() : parse a number → JINT (tag 2) if it has no '.'/'e', else
-    /// JFLOAT (tag 3). The walk over the digits finds where the number ends
-    /// and what an integer's value is; a float's value is then read from
-    /// those characters by the host, as `String.toFloat` reads one — the
-    /// digit-by-digit value kept here was only exact for short inputs
-    /// (`-2e300` came out as -2.0000000000000004e+300).
-    fn emit_json_pnum(&self) -> Function {
-        // locals: c(0),sign(1),isf(2),exp(3),esign(4):i32, ival(5):i64,
-        //   fval(6),scale(7):f64, start(8):i32, text(9):ref null T_STR,
-        //   parsed(10):eqref
-        let mut f = Function::new([
-            (5, ValType::I32),
-            (1, ValType::I64),
-            (2, ValType::F64),
-            (1, ValType::I32),
-            (1, ref_null_to(T_STR)),
-            (1, eqref()),
-        ]);
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::LocalSet(8)); // start
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::LocalSet(1)); // sign
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(2)); // isf
-        f.instruction(&Instruction::I64Const(0));
-        f.instruction(&Instruction::LocalSet(5)); // ival
-        f.instruction(&Instruction::F64Const(0.0.into()));
-        f.instruction(&Instruction::LocalSet(6)); // fval
-        // sign
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(45));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(-1));
-        f.instruction(&Instruction::LocalSet(1));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::End);
-        // integer digits
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        json_cur(&mut f);
-        f.instruction(&Instruction::LocalSet(0));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(57));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::I32Or);
-        f.instruction(&Instruction::BrIf(1));
-        // ival = ival*10 + (c-48); fval = fval*10 + (c-48)
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I64Const(10));
-        f.instruction(&Instruction::I64Mul);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::I64ExtendI32S);
-        f.instruction(&Instruction::I64Add);
-        f.instruction(&Instruction::LocalSet(5));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::F64Const(10.0.into()));
-        f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::F64ConvertI32S);
-        f.instruction(&Instruction::F64Add);
-        f.instruction(&Instruction::LocalSet(6));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::Br(0));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // fraction
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(46)); // '.'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::LocalSet(2)); // isf
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::F64Const(0.1.into()));
-        f.instruction(&Instruction::LocalSet(7)); // scale
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        json_cur(&mut f);
-        f.instruction(&Instruction::LocalSet(0));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(57));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::I32Or);
-        f.instruction(&Instruction::BrIf(1));
-        // fval += (c-48)*scale ; scale *= 0.1
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::F64ConvertI32S);
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::F64Add);
-        f.instruction(&Instruction::LocalSet(6));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::F64Const(0.1.into()));
-        f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::LocalSet(7));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::Br(0));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // exponent
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(32));
-        f.instruction(&Instruction::I32Or); // lower-case: 'E'|32 == 'e'
-        f.instruction(&Instruction::I32Const(101)); // 'e'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::LocalSet(2));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::LocalSet(4)); // esign
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(3)); // exp
-        // optional sign
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(45));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(-1));
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::Else);
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(43));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        json_cur(&mut f);
-        f.instruction(&Instruction::LocalSet(0));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(57));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::I32Or);
-        f.instruction(&Instruction::BrIf(1));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32Const(10));
-        f.instruction(&Instruction::I32Mul);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::LocalSet(3));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-        f.instruction(&Instruction::Br(0));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // fval *= 10^(esign*exp) via repeated mul/div
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::BrIf(1));
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32GtS);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::F64Const(10.0.into()));
-        f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::LocalSet(6));
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::F64Const(10.0.into()));
-        f.instruction(&Instruction::F64Div);
-        f.instruction(&Instruction::LocalSet(6));
-        f.instruction(&Instruction::End);
-        dec(&mut f, 3);
-        f.instruction(&Instruction::Br(0));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End); // exponent if
-        // build result
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        // text = source[start..jpos]; parsed = String.toFloat text
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::ArrayNewDefault(T_STR));
-        f.instruction(&Instruction::LocalTee(9));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::GlobalGet(0));
-        f.instruction(&cast_to(T_STR));
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_STR, array_type_index_src: T_STR });
-        f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.str_to_float_idx));
-        f.instruction(&Instruction::LocalTee(10));
-        f.instruction(&cast_to(T_CTOR));
-        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        // JFLOAT: tag 3 [ the float the host read ]
-        f.instruction(&Instruction::I32Const(3));
-        ctor_arg0(&mut f, 10);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Else);
-        // JFLOAT: tag 3 [ sign * fval ], should the host not read it
-        f.instruction(&Instruction::I32Const(3));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::F64ConvertI32S);
-        f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::StructNew(T_FLOAT));
-        wrap1(&mut f);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Else);
-        // JINT: tag 2 [ sign * ival ]
-        f.instruction(&Instruction::I32Const(2));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I64ExtendI32S);
-        f.instruction(&Instruction::I64Mul);
-        f.instruction(&Instruction::Call(self.box_int_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f
-    }
 
-    /// json_pval() : parse any JSON value at jpos (skips leading ws).
-    fn emit_json_pval(&self) -> Function {
-        let mut f = Function::new([(1, ValType::I32)]); // c
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        json_cur(&mut f);
-        f.instruction(&Instruction::LocalSet(0));
-        // '{'
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(123));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::Call(self.json_pobj_idx));
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(91)); // '['
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::Call(self.json_parr_idx));
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(34)); // '"'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::I32Const(4)); // JSTRING
-        f.instruction(&Instruction::Call(self.json_pstr_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(116)); // 't'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        self.json_advance(&mut f, 4);
-        f.instruction(&Instruction::I32Const(1)); // JBOOL
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::RefI31);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(102)); // 'f'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        self.json_advance(&mut f, 5);
-        f.instruction(&Instruction::I32Const(1)); // JBOOL
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::RefI31);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(110)); // 'n'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        self.json_advance(&mut f, 4);
-        push_nullary_ctor(&mut f, 0); // JNULL
-        f.instruction(&Instruction::Else);
-        // number if '-' or digit, else error
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(45));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(48));
-        f.instruction(&Instruction::I32GeS);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(57));
-        f.instruction(&Instruction::I32LeS);
-        f.instruction(&Instruction::I32And);
-        f.instruction(&Instruction::I32Or);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::Call(self.json_pnum_idx));
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::GlobalSet(2)); // jerr
-        push_nullary_ctor(&mut f, 0); // JNULL placeholder
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f
-    }
 
-    /// Advance jpos by `n` (consume a literal like true/false/null).
-    fn json_advance(&self, f: &mut Function, n: i32) {
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::I32Const(n));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::GlobalSet(1));
-    }
 
-    /// json_parr() : parse a `[…]` array at jpos → JARRAY.
-    fn emit_json_parr(&self) -> Function {
-        // locals: acc(0):eqref, c(1):i32
-        let mut f = Function::new([(1, eqref()), (1, ValType::I32)]);
-        self.json_advance(&mut f, 1); // '['
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::LocalSet(0));
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(93)); // ']'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        self.json_advance(&mut f, 1);
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        // acc = cons(pval(), acc)
-        f.instruction(&Instruction::Call(self.json_pval_idx));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::LocalSet(0));
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        json_cur(&mut f);
-        f.instruction(&Instruction::LocalSet(1));
-        self.json_advance(&mut f, 1); // consume separator/close
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I32Const(44)); // ','
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::BrIf(0));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I32Const(93)); // ']'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::GlobalSet(2)); // jerr
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // JARRAY tag 5 [ reverse acc ]
-        f.instruction(&Instruction::I32Const(5));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.list_reverse_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::End);
-        f
-    }
 
-    /// json_pobj() : parse a `{…}` object at jpos → JOBJECT.
-    fn emit_json_pobj(&self) -> Function {
-        // locals: acc(0),key(1),v(2):eqref, c(3):i32
-        let mut f = Function::new([(3, eqref()), (1, ValType::I32)]);
-        self.json_advance(&mut f, 1); // '{'
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::LocalSet(0));
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(125)); // '}'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        self.json_advance(&mut f, 1);
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        // key
-        f.instruction(&Instruction::Call(self.json_pstr_idx));
-        f.instruction(&Instruction::LocalSet(1));
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        // expect ':'
-        json_cur(&mut f);
-        f.instruction(&Instruction::I32Const(58));
-        f.instruction(&Instruction::I32Ne);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::GlobalSet(2));
-        f.instruction(&Instruction::Br(2));
-        f.instruction(&Instruction::End);
-        self.json_advance(&mut f, 1); // ':'
-        f.instruction(&Instruction::Call(self.json_pval_idx));
-        f.instruction(&Instruction::LocalSet(2));
-        // acc = cons([key, v], acc)
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::LocalSet(0));
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        json_cur(&mut f);
-        f.instruction(&Instruction::LocalSet(3));
-        self.json_advance(&mut f, 1);
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32Const(44)); // ','
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::BrIf(0));
-        f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32Const(125)); // '}'
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::GlobalSet(2));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::I32Const(6));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::Call(self.list_reverse_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::End);
-        f
-    }
 
-    /// json_parse(s) : String -> Result Error Value.
-    fn emit_json_parse(&self) -> Function {
-        // param s(0). local v(1):eqref
-        let mut f = Function::new([(1, eqref())]);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&cast_to(T_STR));
-        f.instruction(&Instruction::GlobalSet(0)); // jstr
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::GlobalSet(1)); // jpos
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::GlobalSet(2)); // jerr
-        f.instruction(&Instruction::Call(self.json_pval_idx));
-        f.instruction(&Instruction::LocalSet(1));
-        f.instruction(&Instruction::Call(self.json_skipws_idx));
-        // ok if jerr==0 && jpos>=len
-        f.instruction(&Instruction::GlobalGet(2));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::GlobalGet(1));
-        f.instruction(&Instruction::GlobalGet(0));
-        f.instruction(&cast_to(T_STR));
-        f.instruction(&Instruction::ArrayLen);
-        f.instruction(&Instruction::I32GeS);
-        f.instruction(&Instruction::I32And);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        f.instruction(&Instruction::LocalGet(1));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Else);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f
-    }
 
-    /// json_run(dec, val) : interpret a tagged decoder against a JSON Value,
-    /// returning `Result Error a`. Decoder tags: 0 string,1 int,2 float,3 bool,
-    /// 4 value,5 null,6 list,7 array,8 field,9 index,10 at,11 keyValuePairs,
-    /// 12 dict,13 maybe,14 nullable,15 map,16 map2,17 map3,18 andThen,19 oneOf,
-    /// 20 succeed,21 fail,22 lazy. Value tags: 0 null,1 bool,2 int,3 float,
-    /// 4 string,5 array,6 object.
-    fn emit_json_run(&self) -> Function {
-        // params dec(0), val(1). locals: t(2),len(4),i(5),ii(6):i32,
-        //   acc(7),r(8),items(9),d(10),pair(11),sub(12):eqref, fv(13):f64,
-        //   x5(14),x6(15),x7(16):eqref (map6/7/8 extra accumulators)
-        let mut f = Function::new([
-            (5, ValType::I32),
-            (6, eqref()),
-            (1, ValType::F64),
-            (3, eqref()),
-        ]);
-        ctor_tag(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(2));
-        // helper closures capturing nothing — emit inline via small fns:
-        let arm = |f: &mut Function, tag: i32| {
-            f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::I32Const(tag));
-            f.instruction(&Instruction::I32Eq);
-            f.instruction(&Instruction::If(BlockType::Empty));
-        };
-        let vtag_is = |f: &mut Function, tag: i32| {
-            ctor_tag(f, 1);
-            f.instruction(&Instruction::I32Const(tag));
-            f.instruction(&Instruction::I32Eq);
-        };
-        // 0 string
-        arm(&mut f, 0);
-        vtag_is(&mut f, 4);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        ctor_arg0(&mut f, 1);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 1 int
-        arm(&mut f, 1);
-        vtag_is(&mut f, 2);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        ctor_arg0(&mut f, 1);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        vtag_is(&mut f, 3);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        ctor_arg0(&mut f, 1);
-        unbox_f64(&mut f);
-        f.instruction(&Instruction::LocalSet(13));
-        // (The conversion is the one that cannot trap, here and everywhere a
-        // Float becomes an Int: `round (1 / 0)`, `2 ^ 100` and a JSON number
-        // too large for an Int ended the program. Out of range it gives the
-        // nearest Int there is, and 0 for a NaN.)
-        f.instruction(&Instruction::LocalGet(13));
-        f.instruction(&Instruction::LocalGet(13));
-        f.instruction(&Instruction::I64TruncSatF64S);
-        f.instruction(&Instruction::F64ConvertI64S);
-        f.instruction(&Instruction::F64Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(13));
-        f.instruction(&Instruction::I64TruncSatF64S);
-        f.instruction(&Instruction::Call(self.box_int_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 2 float
-        arm(&mut f, 2);
-        vtag_is(&mut f, 3);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        ctor_arg0(&mut f, 1);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        vtag_is(&mut f, 2);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::Call(self.unbox_int_idx));
-        f.instruction(&Instruction::F64ConvertI64S);
-        f.instruction(&Instruction::StructNew(T_FLOAT));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 3 bool
-        arm(&mut f, 3);
-        vtag_is(&mut f, 1);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        ctor_arg0(&mut f, 1);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 4 value
-        arm(&mut f, 4);
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(1));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 5 null
-        arm(&mut f, 5);
-        vtag_is(&mut f, 0);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0));
-        ctor_arg0(&mut f, 0);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 6 list / 7 array
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(6));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(7));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::I32Or);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        vtag_is(&mut f, 5);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(9)); // items
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(12)); // sub
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::LocalSet(7)); // acc
-        list_len(&mut f, 9);
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(5));
-        loop_head(&mut f, 5, 4);
-        f.instruction(&Instruction::LocalGet(12));
-        list_elem(&mut f, 9, 5);
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::LocalSet(7));
-        loop_tail(&mut f, 5);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.list_reverse_idx));
-        f.instruction(&Instruction::LocalSet(7));
-        // 7: `Json.Decode.array` answers an Array of what it decoded
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(7));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.list_to_array_idx));
-        f.instruction(&Instruction::LocalSet(7));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::LocalGet(7));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 8 field
-        arm(&mut f, 8);
-        vtag_is(&mut f, 6);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(9)); // pairs
-        list_len(&mut f, 9);
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(5));
-        loop_head(&mut f, 5, 4);
-        list_elem(&mut f, 9, 5);
-        f.instruction(&Instruction::LocalSet(11)); // pair
-        ctor_arg0(&mut f, 0); // name
-        self.load_arr(11, 0, &mut f);
-        f.instruction(&Instruction::Call(self.val_eq_idx));
-        f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
-        f.instruction(&Instruction::I31GetS);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        ctor_argn(&mut f, 0, 1); // sub
-        self.load_arr(11, 1, &mut f);
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        loop_tail(&mut f, 5);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 9 index
-        arm(&mut f, 9);
-        vtag_is(&mut f, 5);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(9));
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::Call(self.unbox_int_idx));
-        f.instruction(&Instruction::I32WrapI64);
-        f.instruction(&Instruction::LocalSet(6));
-        list_len(&mut f, 9);
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32GeS);
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::I32And);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        ctor_argn(&mut f, 0, 1);
-        list_elem(&mut f, 9, 6);
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 10 at: build nested DField(name, ...) then run
-        arm(&mut f, 10);
-        ctor_arg0(&mut f, 0); // names
-        f.instruction(&Instruction::LocalSet(9));
-        ctor_argn(&mut f, 0, 1); // sub
-        f.instruction(&Instruction::LocalSet(10)); // d
-        list_len(&mut f, 9);
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::LocalSet(5));
-        f.instruction(&Instruction::Block(BlockType::Empty));
-        f.instruction(&Instruction::Loop(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32LtS);
-        f.instruction(&Instruction::BrIf(1));
-        // d = DField(names[i], d)  (tag 8)
-        f.instruction(&Instruction::I32Const(8));
-        list_elem(&mut f, 9, 5);
-        f.instruction(&Instruction::LocalGet(10));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::StructNew(T_CTOR));
-        f.instruction(&Instruction::LocalSet(10));
-        f.instruction(&Instruction::LocalGet(5));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::LocalSet(5));
-        f.instruction(&Instruction::Br(0));
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::LocalGet(10));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 11 keyValuePairs / 12 dict
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(11));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(12));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::I32Or);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        vtag_is(&mut f, 6);
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        ctor_arg0(&mut f, 1);
-        f.instruction(&Instruction::LocalSet(9)); // pairs
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(12)); // sub
-        push_empty_list(&mut f);
-        f.instruction(&Instruction::LocalSet(7));
-        list_len(&mut f, 9);
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(5));
-        loop_head(&mut f, 5, 4);
-        list_elem(&mut f, 9, 5);
-        f.instruction(&Instruction::LocalSet(11)); // pair
-        f.instruction(&Instruction::LocalGet(12));
-        self.load_arr(11, 1, &mut f);
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::LocalSet(8)); // r
-        ctor_tag(&mut f, 8);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // acc = cons([key, r.arg0], acc)
-        self.load_arr(11, 0, &mut f);
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.list_cons_idx));
-        f.instruction(&Instruction::LocalSet(7));
-        loop_tail(&mut f, 5);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        // reversed kv list
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.list_reverse_idx));
-        f.instruction(&Instruction::LocalSet(7));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32Const(12));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        // Ok (Dict.fromList kv). Dict is a treap (`T_TNODE`); build it exactly as
-        // `Dict.fromList` does — insert the `[key, value]` pairs into an empty
-        // treap. (The old sorted-vector `dict_from_list` produced a `T_LIST` the
-        // treap-based Dict.* ops then illegal-cast.)
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
-        f.instruction(&Instruction::Call(self.treap_insert_pairs_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(7));
-        wrap1(&mut f);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 13 maybe
-        arm(&mut f, 13);
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::LocalSet(8));
-        ctor_tag(&mut f, 8);
-        f.instruction(&Instruction::I32Eqz); // Ok
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        f.instruction(&Instruction::I32Const(0)); // Just
-        ctor_arg0(&mut f, 8);
-        wrap1(&mut f);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        push_nullary_ctor(&mut f, 1); // Nothing
-        wrap1(&mut f);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 14 nullable
-        arm(&mut f, 14);
-        vtag_is(&mut f, 0);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        push_nullary_ctor(&mut f, 1); // Nothing
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        f.instruction(&Instruction::I32Const(0)); // Just
-        ctor_arg0(&mut f, 8);
-        wrap1(&mut f);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 15 map
-        arm(&mut f, 15);
-        ctor_argn(&mut f, 0, 1); // sub
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        ctor_arg0(&mut f, 0); // f
-        ctor_arg0(&mut f, 8); // x
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 16 map2
-        arm(&mut f, 16);
-        ctor_argn(&mut f, 0, 1);
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::LocalSet(7)); // x1
-        ctor_argn(&mut f, 0, 2);
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        ctor_arg0(&mut f, 0); // f
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 17 map3
-        arm(&mut f, 17);
-        ctor_argn(&mut f, 0, 1);
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::LocalSet(7)); // x1
-        ctor_argn(&mut f, 0, 2);
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::LocalSet(9)); // x2
-        ctor_argn(&mut f, 0, 3);
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.apply2_idx));
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 23 map4 / 24 map5 — decode each sub-decoder (short-circuit on Err),
-        // then Ok (f x1 x2 …). x1=7, x2=9, x3=10, x4=11; result in 8.
-        let decode_into = |f: &mut Function, argn: i32, dst: u32| {
-            ctor_argn(f, 0, argn);
-            f.instruction(&Instruction::LocalGet(1));
-            f.instruction(&Instruction::Call(self.json_run_idx));
-            f.instruction(&Instruction::LocalSet(8));
-            ctor_tag(f, 8);
-            f.instruction(&Instruction::If(BlockType::Empty));
-            f.instruction(&Instruction::LocalGet(8));
-            f.instruction(&Instruction::Return);
-            f.instruction(&Instruction::End);
-            if dst != 8 {
-                ctor_arg0(f, 8);
-                f.instruction(&Instruction::LocalSet(dst));
-            }
-        };
-        arm(&mut f, 23);
-        decode_into(&mut f, 1, 7);
-        decode_into(&mut f, 2, 9);
-        decode_into(&mut f, 3, 10);
-        decode_into(&mut f, 4, 8);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.apply2_idx));
-        f.instruction(&Instruction::LocalGet(10));
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        arm(&mut f, 24);
-        decode_into(&mut f, 1, 7);
-        decode_into(&mut f, 2, 9);
-        decode_into(&mut f, 3, 10);
-        decode_into(&mut f, 4, 11);
-        decode_into(&mut f, 5, 8);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalGet(7));
-        f.instruction(&Instruction::LocalGet(9));
-        f.instruction(&Instruction::Call(self.apply2_idx));
-        f.instruction(&Instruction::LocalGet(10));
-        f.instruction(&Instruction::LocalGet(11));
-        f.instruction(&Instruction::Call(self.apply2_idx));
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 26 map6 / 27 map7 / 28 map8 — accumulators x1..x_{n-1} in these locals,
-        // the last sub decoded into 8; then Ok (f x1 … xn).
-        let mapn = |f: &mut Function, tag: i32, accs: &[u32], apply1_idx: u32| {
-            arm(f, tag);
-            for (k, &acc) in accs.iter().enumerate() {
-                decode_into(f, (k + 1) as i32, acc);
-            }
-            decode_into(f, (accs.len() + 1) as i32, 8); // last sub -> result
-            f.instruction(&Instruction::I32Const(0)); // Ok
-            ctor_arg0(f, 0); // f
-            for &acc in accs {
-                f.instruction(&Instruction::LocalGet(acc));
-                f.instruction(&Instruction::Call(apply1_idx));
-            }
-            ctor_arg0(f, 8);
-            f.instruction(&Instruction::Call(apply1_idx));
-            wrap1(f);
-            f.instruction(&Instruction::Return);
-            f.instruction(&Instruction::End);
-        };
-        mapn(&mut f, 26, &[7, 9, 10, 11, 14], self.apply1_idx);
-        mapn(&mut f, 27, &[7, 9, 10, 11, 14, 15], self.apply1_idx);
-        mapn(&mut f, 28, &[7, 9, 10, 11, 14, 15, 16], self.apply1_idx);
-        // 25 oneOrMore [toValue, decoder]: decode a List (as `list decoder`),
-        // then Ok (toValue head tail) if non-empty, else a decode failure.
-        arm(&mut f, 25);
-        f.instruction(&Instruction::I32Const(6)); // DList
-        ctor_argn(&mut f, 0, 1); // decoder
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-        f.instruction(&Instruction::StructNew(T_CTOR));
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        ctor_arg0(&mut f, 8);
-        f.instruction(&Instruction::LocalSet(9)); // xs : List a
-        list_is_empty(&mut f, 9);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::I32Const(0)); // Ok
-        ctor_arg0(&mut f, 0); // toValue
-        list_head(&mut f, 9);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        list_tail(&mut f, 9);
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 18 andThen
-        arm(&mut f, 18);
-        ctor_argn(&mut f, 0, 1); // sub
-        f.instruction(&Instruction::LocalGet(1));
-        run_subdecoder_or_return(&mut f, self.json_run_idx, 8);
-        ctor_arg0(&mut f, 0); // f
-        ctor_arg0(&mut f, 8); // x
-        f.instruction(&Instruction::Call(self.apply1_idx)); // f x = Decoder
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 19 oneOf
-        arm(&mut f, 19);
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(9)); // decoders
-        list_len(&mut f, 9);
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(5));
-        loop_head(&mut f, 5, 4);
-        list_elem(&mut f, 9, 5);
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::LocalSet(8));
-        ctor_tag(&mut f, 8);
-        f.instruction(&Instruction::I32Eqz); // Ok
-        f.instruction(&Instruction::If(BlockType::Empty));
-        f.instruction(&Instruction::LocalGet(8));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        loop_tail(&mut f, 5);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 20 succeed
-        arm(&mut f, 20);
-        f.instruction(&Instruction::I32Const(0));
-        ctor_arg0(&mut f, 0);
-        wrap1(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 21 fail
-        arm(&mut f, 21);
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // 22 lazy
-        arm(&mut f, 22);
-        ctor_arg0(&mut f, 0); // thunk
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::RefI31); // Unit
-        f.instruction(&Instruction::Call(self.apply1_idx)); // thunk () = Decoder
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // fallback
-        push_decode_err(&mut f);
-        f.instruction(&Instruction::End);
-        f
-    }
 
-    /// json_decstr(dec, s) : decodeString — parse then run.
-    fn emit_json_decstr(&self) -> Function {
-        // params dec(0), s(1). local p(2):eqref
-        let mut f = Function::new([(1, eqref())]);
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::Call(self.json_parse_idx));
-        f.instruction(&Instruction::LocalSet(2));
-        ctor_tag(&mut f, 2);
-        f.instruction(&Instruction::I32Eqz); // Ok
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::LocalGet(0));
-        ctor_arg0(&mut f, 2);
-        f.instruction(&Instruction::Call(self.json_run_idx));
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(2)); // propagate Err
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
-        f
-    }
 
     // ---- Html static render: vdom is a T_CTOR (VTEXT tag0 [str]; VNODE tag1
     //      [tagName, attrs, kids]); attrs are AATTR tag0 [k,v] / ASTYLE tag1
@@ -21552,53 +20266,6 @@ impl<'a> Codegen<'a> {
         f
     }
 
-    /// json_err_to_string(err) -> String : Json.Decode.errorToString. Renders the
-    /// Error tree (Field=0/Index=1/OneOf=2/Failure=3). A simplified rendering —
-    /// exact byte-parity with elm's indented JSON dump is a known deferred gap;
-    /// alm's decoder errors are placeholders anyway.
-    fn emit_json_err_to_string(&self) -> Function {
-        // param err(0). local tag(1):i32
-        let mut f = Function::new([(1, ValType::I32)]);
-        ctor_tag(&mut f, 0);
-        f.instruction(&Instruction::LocalSet(1));
-        // Failure (3) → its message
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I32Const(3));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // Field (0) name err → "field `" ++ name ++ "` " ++ rec(err)
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I32Eqz);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_str_const(&mut f, "field `");
-        ctor_arg0(&mut f, 0);
-        f.instruction(&Instruction::Call(self.str_append_idx));
-        push_str_const(&mut f, "` ");
-        f.instruction(&Instruction::Call(self.str_append_idx));
-        ctor_argn(&mut f, 0, 1);
-        f.instruction(&Instruction::Call(self.json_err_to_string_idx));
-        f.instruction(&Instruction::Call(self.str_append_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // Index (1) i err → "index " ++ rec(err)  (index number omitted)
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        push_str_const(&mut f, "index ");
-        ctor_argn(&mut f, 0, 1);
-        f.instruction(&Instruction::Call(self.json_err_to_string_idx));
-        f.instruction(&Instruction::Call(self.str_append_idx));
-        f.instruction(&Instruction::Return);
-        f.instruction(&Instruction::End);
-        // OneOf (2) or anything else → a generic message
-        push_str_const(&mut f, "oneOf");
-        f.instruction(&Instruction::End);
-        f
-    }
 
     /// strip_keys(list) : `List (key, Html) -> List Html` — drop each keyed
     /// pair's key (tuple index 1 is the node), rebuilt head-first. Output is
@@ -23728,6 +22395,13 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::RefI31);
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
+        // A string and what is not one: two JSON values (`Encode.string "a"
+        // == Encode.int 1`), the only values `==` is given that need not be
+        // of one shape. Each arm below says so for its own shape, rather
+        // than cast the other operand to it.
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
         // Unboxed `List Float` operands widen to the boxed rep so the T_LIST
         // arm below compares them (and any nested float lists, via recursion).
@@ -23774,10 +22448,13 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::If(BlockType::Empty));
         false_ret(&mut f);
         f.instruction(&Instruction::End);
-        // i31 (Bool/Char/Unit, or a small Int) — unbox BOTH as i64 so a small
-        // i31 Int compares correctly against a large boxed-T_INT Int.
+        // i31 (Bool/Char/Unit, or a small Int). Another i31 is another value
+        // (the same one was the same reference, above); a boxed Int may still
+        // be this number; anything else is a JSON value of another kind.
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::RefTestNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        test(&mut f, 1, T_INT);
         f.instruction(&Instruction::If(BlockType::Empty));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::Call(self.unbox_int_idx));
@@ -23786,6 +22463,8 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I64Eq);
         f.instruction(&Instruction::RefI31);
         f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        false_ret(&mut f);
         f.instruction(&Instruction::End);
         // T_TNODE (Dict/Set): equal iff their sorted pair-lists are equal.
         test(&mut f, 0, T_TNODE);
@@ -23802,6 +22481,14 @@ impl<'a> Codegen<'a> {
         // T_INT (large Int)
         test(&mut f, 0, T_INT);
         f.instruction(&Instruction::If(BlockType::Empty));
+        test(&mut f, 1, T_INT);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        false_ret(&mut f);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::Call(self.unbox_int_idx));
         f.instruction(&Instruction::LocalGet(1));
@@ -23813,6 +22500,11 @@ impl<'a> Codegen<'a> {
         // T_FLOAT
         test(&mut f, 0, T_FLOAT);
         f.instruction(&Instruction::If(BlockType::Empty));
+        test(&mut f, 1, T_FLOAT);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        false_ret(&mut f);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(0));
         unbox_f64(&mut f);
         f.instruction(&Instruction::LocalGet(1));
@@ -23898,6 +22590,11 @@ impl<'a> Codegen<'a> {
         // T_CTOR: tags equal, then args arrays elementwise
         test(&mut f, 0, T_CTOR);
         f.instruction(&Instruction::If(BlockType::Empty));
+        test(&mut f, 1, T_CTOR);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        false_ret(&mut f);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&cast_to(T_CTOR));
         f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
@@ -23907,6 +22604,23 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Ne);
         f.instruction(&Instruction::If(BlockType::Empty));
         false_ret(&mut f);
+        f.instruction(&Instruction::End);
+        // A JSON object: the same keys with the same values, in any order.
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_CTOR));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
+        f.instruction(&Instruction::I32Const(J_OBJ));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_CTOR));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 1 });
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_CTOR));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 1 });
+        f.instruction(&Instruction::Call(self.jx[JX_OBJ_EQ]));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
         // nullary ctor (args null) → equal
         f.instruction(&Instruction::LocalGet(0));
@@ -28017,20 +26731,16 @@ impl<'a> Codegen<'a> {
     }
 
     /// Build a `Json.Value` object from a list of (key,value) `pairs` (a
-    /// `List (String, Value)`): `T_CTOR{tag:6, args:[pairs]}`.
-    fn hj_object(f: &mut Function, pairs_local: u32) {
-        f.instruction(&Instruction::I32Const(6)); // JOBJECT
+    /// `List (String, Value)`), as `Json.Encode.object` does: `object` is that
+    /// helper.
+    fn hj_object(f: &mut Function, pairs_local: u32, object: u32) {
         f.instruction(&Instruction::LocalGet(pairs_local));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-        f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::Call(object));
     }
 
-    /// Push a `Json.Value` string (`T_CTOR{tag:4,[str]}`) from a string local.
+    /// Push a `Json.Value` string from a string local: the string.
     fn hj_string(f: &mut Function, str_local: u32) {
-        f.instruction(&Instruction::I32Const(4)); // JSTRING
         f.instruction(&Instruction::LocalGet(str_local));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-        f.instruction(&Instruction::StructNew(T_CTOR));
     }
 
     /// Elm.Kernel.HtmlAsJson.toJson's `_HtmlAsJson_facts`: bucket a vdom node's
@@ -28045,6 +26755,7 @@ impl<'a> Codegen<'a> {
         let lidx = self.lifted_base + self.lifted.len() as u32;
         self.lifted.push((1, Function::new([])));
         let cons = self.list_cons_idx;
+        let object = self.jx[JX_OBJ_OF_LIST];
         let app = self.str_append_idx;
         let veq = self.val_eq_idx;
         // param node(0). eqref 1..=10, i32 11..=14.
@@ -28197,7 +26908,7 @@ impl<'a> Codegen<'a> {
             list_len(&mut f, bucket);
             f.instruction(&Instruction::If(BlockType::Empty));
             push_str_const(&mut f, nm);
-            Self::hj_object(&mut f, bucket);
+            Self::hj_object(&mut f, bucket, object);
             f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
             f.instruction(&Instruction::LocalGet(tmp));
             f.instruction(&Instruction::Call(cons));
@@ -28216,7 +26927,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Call(cons));
         f.instruction(&Instruction::LocalSet(tmp));
         f.instruction(&Instruction::End);
-        Self::hj_object(&mut f, tmp);
+        Self::hj_object(&mut f, tmp, object);
         f.instruction(&Instruction::End); // function
         let slot = (lidx - self.lifted_base) as usize;
         self.lifted[slot] = (1, f);
@@ -28238,19 +26949,17 @@ impl<'a> Codegen<'a> {
         self.htmljson_node_idx = Some(lidx); // register before body (recursion)
         let facts = self.htmljson_facts();
         let cons = self.list_cons_idx;
+        let object = self.jx[JX_OBJ_OF_LIST];
         let force = self.force_lazy_idx;
         let box_int = self.box_int_idx;
         // param node(0). eqref 1..=6, i32 7..=10.
         let mut f = Function::new([(6, eqref()), (4, ValType::I32)]);
         let (obj, kids, kid, transl, tmp, kkey) = (1, 2, 3, 4, 5, 6);
         let (ntag, klen, ki, keyed) = (7, 8, 9, 10);
-        // small helper: push JInt(n)
+        // small helper: push the JSON number n, which is the Int
         let jint = |f: &mut Function, n: i32| {
-            f.instruction(&Instruction::I32Const(2));
             f.instruction(&Instruction::I64Const(n as i64));
             f.instruction(&Instruction::Call(box_int));
-            f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-            f.instruction(&Instruction::StructNew(T_CTOR));
         };
         // force any VLAZY (tag 3) wrapper(s).
         f.instruction(&Instruction::Block(BlockType::Empty));
@@ -28284,7 +26993,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Call(cons)); // cons(pairA, []) → [pairA]
         f.instruction(&Instruction::Call(cons)); // cons(pair$, [pairA]) → [pair$,pairA]
         f.instruction(&Instruction::LocalSet(tmp));
-        Self::hj_object(&mut f, tmp);
+        Self::hj_object(&mut f, tmp, object);
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
         // VNODE (1) / VKEYED (2): build the node object.
@@ -28342,7 +27051,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Call(cons));
         f.instruction(&Instruction::Call(cons));
         f.instruction(&Instruction::LocalSet(tmp));
-        Self::hj_object(&mut f, tmp);
+        Self::hj_object(&mut f, tmp, object);
         f.instruction(&Instruction::Else);
         f.instruction(&Instruction::LocalGet(transl));
         f.instruction(&Instruction::End);
@@ -28363,12 +27072,10 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(tmp));
         f.instruction(&Instruction::Call(cons));
         f.instruction(&Instruction::LocalSet(tmp));
-        // ("e", JArray kids)
+        // ("e", the array of kids)
         push_str_const(&mut f, "e");
-        f.instruction(&Instruction::I32Const(5));
         f.instruction(&Instruction::LocalGet(obj));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-        f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::Call(self.jx[JX_ARR_OF_LIST]));
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::LocalGet(tmp));
         f.instruction(&Instruction::Call(cons));
@@ -28390,19 +27097,16 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(tmp));
         f.instruction(&Instruction::Call(cons));
         f.instruction(&Instruction::LocalSet(tmp));
-        // ("$", JInt ntag)
+        // ("$", the number ntag)
         push_str_const(&mut f, "$");
-        f.instruction(&Instruction::I32Const(2));
         f.instruction(&Instruction::LocalGet(ntag));
         f.instruction(&Instruction::I64ExtendI32S);
         f.instruction(&Instruction::Call(box_int));
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-        f.instruction(&Instruction::StructNew(T_CTOR));
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::LocalGet(tmp));
         f.instruction(&Instruction::Call(cons));
         f.instruction(&Instruction::LocalSet(tmp));
-        Self::hj_object(&mut f, tmp);
+        Self::hj_object(&mut f, tmp, object);
         f.instruction(&Instruction::End); // function
         let slot = (lidx - self.lifted_base) as usize;
         self.lifted[slot] = (1, f);
@@ -28419,6 +27123,7 @@ impl<'a> Codegen<'a> {
         let lidx = self.lifted_base + self.lifted.len() as u32;
         self.lifted.push((1, Function::new([])));
         let cons = self.list_cons_idx;
+        let object = self.jx[JX_OBJ_OF_LIST];
         let box_int = self.box_int_idx;
         // param attr(0). eqref 1..=3, i32 4.
         let mut f = Function::new([(3, eqref()), (1, ValType::I32)]);
@@ -28446,7 +27151,7 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::Call(cons));
                 f.instruction(&Instruction::LocalSet(tmp));
                 push_str_const(f, "o");
-                Self::hj_object(f, tmp);
+                Self::hj_object(f, tmp, object);
             } else {
                 push_str_const(f, "o");
                 Self::hj_string(f, val);
@@ -28465,7 +27170,7 @@ impl<'a> Codegen<'a> {
             f.instruction(&Instruction::Call(cons)); // cons(n, ...)
             f.instruction(&Instruction::Call(cons)); // cons(o, ...)
             f.instruction(&Instruction::LocalSet(tmp));
-            Self::hj_object(f, tmp);
+            Self::hj_object(f, tmp, object);
         };
         let _ = box_int;
         // AAttr (0)
@@ -29046,6 +27751,23 @@ impl<'a> Codegen<'a> {
         // `Json.Decode.list` of an unboxed element: the list is built when the
         // decoder runs, by code that has no types, so the decoder is mapped
         // over with the conversion.
+        // `Json.Decode.oneOrMore` hands its function the rest as a list, made
+        // the same way: where that is a list of an unboxed element, the
+        // decoder carries the conversion for it.
+        if (module, name) == ("Json.Decode", "oneOrMore") && args.len() == 2 {
+            if let can::Type::Type(_, _, targs) = &args[1].tipe {
+                if let Some(sc) = targs.first().and_then(scalar_of) {
+                    let narrow = self.scalar_narrow(sc);
+                    f.instruction(&Instruction::I32Const(25));
+                    self.emit_expr(&args[0], ctx, f)?;
+                    self.emit_expr(&args[1], ctx, f)?;
+                    self.emit_make_closure(narrow, 1, f);
+                    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
+                    f.instruction(&Instruction::StructNew(T_CTOR));
+                    return Ok(());
+                }
+            }
+        }
         if (module, name) == ("Json.Decode", "list") {
             if let can::Type::Type(_, _, targs) = rty {
                 if let Some(sc) = targs.first().and_then(list_scalar) {
@@ -29770,14 +28492,20 @@ impl<'a> Codegen<'a> {
             }
             // Json.Encode: build a tagged Value (0 null 1 bool 2 int 3 float
             // 4 string 5 array 6 object), then encode via json_enc.
-            ("Json.Encode", "string") => self.emit_json_value(4, &args[0], ctx, f)?,
-            ("Json.Encode", "int") => self.emit_json_value(2, &args[0], ctx, f)?,
-            ("Json.Encode", "float") => self.emit_json_value(3, &args[0], ctx, f)?,
+            // A JSON string is the String, a JSON number the Int or Float
+            // (see `json.rs`): encoding one makes nothing.
+            ("Json.Encode", "string") | ("Json.Encode", "int") => self.emit_expr(&args[0], ctx, f)?,
+            ("Json.Encode", "float") => {
+                self.emit_expr(&args[0], ctx, f)?;
+                f.instruction(&Instruction::Call(self.jx[JX_NUMBER]));
+            }
             ("Json.Encode", "bool") => self.emit_json_value(1, &args[0], ctx, f)?,
-            ("Json.Encode", "object") => self.emit_json_value(6, &args[0], ctx, f)?,
+            ("Json.Encode", "object") => {
+                self.emit_expr(&args[0], ctx, f)?;
+                f.instruction(&Instruction::Call(self.jx[JX_OBJ_OF_LIST]));
+            }
             ("Json.Encode", "list") | ("Json.Encode", "array") | ("Json.Encode", "set") => {
-                // tag 5 with (List.map f coll), the Array or Set read as a list
-                f.instruction(&Instruction::I32Const(5));
+                // each item encoded into the array, the Array or Set read as a list
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 match name {
@@ -29787,20 +28515,16 @@ impl<'a> Codegen<'a> {
                     "set" => self.emit_set_to_list(f),
                     _ => {}
                 }
-                f.instruction(&Instruction::Call(self.list_map_idx));
-                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-                f.instruction(&Instruction::StructNew(T_CTOR));
+                f.instruction(&Instruction::Call(self.jx[JX_ARR_MAP]));
             }
             ("Json.Encode", "dict") => {
-                // tag 6 with json_dict_pairs(toKey, toVal, d)
-                f.instruction(&Instruction::I32Const(6));
+                // the object of json_dict_pairs(toKey, toVal, d)
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
                 self.emit_expr(&args[2], ctx, f)?;
                 self.call_tree(TreeKernel::ToList(Items::Pairs), f);
                 f.instruction(&Instruction::Call(self.json_dict_pairs_idx));
-                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
-                f.instruction(&Instruction::StructNew(T_CTOR));
+                f.instruction(&Instruction::Call(self.jx[JX_OBJ_OF_LIST]));
             }
             ("Json.Encode", "encode") => {
                 // json_enc(value, str_repeat(indent, " "), "")
@@ -29816,7 +28540,17 @@ impl<'a> Codegen<'a> {
             ("Json.Decode", "null") => self.emit_dnode(5, &[&args[0]], ctx, f)?,
             ("Json.Decode", "list") => self.emit_dnode(6, &[&args[0]], ctx, f)?,
             ("Json.Decode", "array") => self.emit_dnode(7, &[&args[0]], ctx, f)?,
-            ("Json.Decode", "field") => self.emit_dnode(8, &[&args[0], &args[1]], ctx, f)?,
+            ("Json.Decode", "field") => {
+                // [name, decoder, where the field last was, the key it was]
+                f.instruction(&Instruction::I32Const(8));
+                self.emit_expr(&args[0], ctx, f)?;
+                self.emit_expr(&args[1], ctx, f)?;
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::RefI31);
+                f.instruction(&Instruction::RefNull(eq_heap()));
+                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
+                f.instruction(&Instruction::StructNew(T_CTOR));
+            }
             ("Json.Decode", "index") => self.emit_dnode(9, &[&args[0], &args[1]], ctx, f)?,
             ("Json.Decode", "at") => self.emit_dnode(10, &[&args[0], &args[1]], ctx, f)?,
             ("Json.Decode", "keyValuePairs") => self.emit_dnode(11, &[&args[0]], ctx, f)?,
