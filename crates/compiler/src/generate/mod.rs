@@ -2379,18 +2379,19 @@ impl Generator {
                 out.push_str(&format!(".{}", field.value));
                 out
             }
+            // A spread, not a call to a loop over the record's keys: the
+            // engine copies an object whose shape it has seen in one step,
+            // and the copy has that shape, with its fields in the order the
+            // record was made with (which is the order `Debug.toString`
+            // prints them in).
             Update(record, fields) => {
-                let mut out = Mapped::raw("_Utils_update(");
+                let mut out = Mapped::raw("{ ...");
                 out.push(self.expr(record));
-                out.push_str(", { ");
-                for (i, (field, value)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&format!("{}: ", field.value));
+                for (field, value) in fields.iter() {
+                    out.push_str(&format!(", {}: ", field.value));
                     out.push(self.expr(value));
                 }
-                out.push_str(" })");
+                out.push_str(" }");
                 out
             }
             Record(fields) => {
