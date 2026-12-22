@@ -1847,7 +1847,7 @@ impl Generator {
         let disc_expr = match kind {
             Kind::Ctor => format!("{}.$", temp),
             Kind::Int | Kind::Str => temp.to_string(),
-            Kind::Chr => format!("{}.valueOf()", temp),
+            Kind::Chr => format!("{}.s", temp),
         };
         let mut out = Mapped::raw(format!("switch ({}) {{ ", disc_expr));
         for (label, pattern, branch) in cases {
@@ -2144,7 +2144,7 @@ impl Generator {
                     return out;
                 }
                 let disc = match edges.first() {
-                    Some((Test::Chr(_), _)) => format!("{}.valueOf()", d),
+                    Some((Test::Chr(_), _)) => format!("{}.s", d),
                     Some((Test::Int(_), _)) | Some((Test::Str(_), _)) => d.clone(),
                     _ => format!("{}.$", d), // ctor tag, or list '::' / '[]'
                 };
@@ -2838,9 +2838,9 @@ fn pattern_tests(
             bindings.push((name.value.to_string(), path.to_string()));
             pattern_tests(inner, path, tests, bindings);
         }
-        // A Char scrutinee is a boxed `new String(c)`; unwrap it to compare
-        // against the primitive char literal (`new String('a') === "a"` is false).
-        Chr(c) => tests.push(format!("{}.valueOf() === {}", path, js_string(&c.to_string()))),
+        // A Char scrutinee is a `String` object; its text is its `s` (see
+        // `_Utils_chr`), compared against the literal's.
+        Chr(c) => tests.push(format!("{}.s === {}", path, js_string(&c.to_string()))),
         Str(s) => tests.push(format!("{} === {}", path, js_string(s))),
         Int(n) => tests.push(format!("{} === {}", path, n)),
         Record(fields) => {

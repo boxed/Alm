@@ -1765,8 +1765,9 @@ impl Checker<'_> {
                     && match (home.as_str(), name.as_str()) {
                         ("Basics", "Int") | ("Basics", "Float") | ("String", "String") => true,
                         // A Char is a `String` object in the generated code:
-                        // `<` reads through it, `===` compares identities.
-                        ("Char", "Char") => !equality,
+                        // `<` reads through it, and there is one object for
+                        // each Char (`_Utils_chr`), so `===` compares them.
+                        ("Char", "Char") => true,
                         ("Basics", "Bool") => equality,
                         _ => false,
                     }

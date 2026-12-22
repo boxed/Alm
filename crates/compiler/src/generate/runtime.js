@@ -134,9 +134,40 @@ function _List_toArray(xs) {
     return out;
 }
 
-// CHAR — dev builds box every Char as a `new String(c)` object so `Debug.toString`
-// (and `instanceof String` checks) can tell a Char apart from a 1-char String.
-function _Utils_chr(c) { return new String(c); }
+// CHAR — a Char is a `String` object, so that `Debug.toString` (and
+// `instanceof String`) can tell it from a string of one character. There is
+// one object for each Char, made the first time it is asked for: a scanner
+// that takes a string apart a character at a time allocates nothing for the
+// characters, and two Chars are equal exactly when they are the same object,
+// so `==` on them is `===`. Every Char is made here.
+//
+// A method called on such an object (`charCodeAt`, `valueOf`, `toUpperCase`)
+// is a call the engine does not see through, so what the kernels ask of a
+// Char is kept on it as plain fields: `s` its text, `c` what `Char.toCode`
+// answers, `u` and `l` its upper and lower case once they have been asked for.
+var _Utils_chrAscii = new Array(128);
+var _Utils_chrOther = new Map();
+function _Utils_chrMake(c) {
+    var made = new String(c);
+    var code = c.charCodeAt(0);
+    made.s = c;
+    // As elm/core's `_Char_toCode`: NaN for a high surrogate on its own.
+    made.c = 0xD800 <= code && code <= 0xDBFF
+        ? (code - 0xD800) * 0x400 + c.charCodeAt(1) - 0xDC00 + 0x10000
+        : code;
+    made.u = made.l = null;
+    return made;
+}
+function _Utils_chr(c) {
+    if (c.length === 1) {
+        var code = c.charCodeAt(0);
+        if (code < 128) { return _Utils_chrAscii[code] || (_Utils_chrAscii[code] = _Utils_chrMake(c)); }
+    }
+    c = '' + c;
+    var known = _Utils_chrOther.get(c);
+    if (known === undefined) { _Utils_chrOther.set(c, known = _Utils_chrMake(c)); }
+    return known;
+}
 
 // EQUALITY — structural, like _Utils_eq
 
@@ -616,7 +647,14 @@ var $List$unzip = function (pairs) {
 
 var $String$isEmpty = function (s) { return s === ''; };
 var $String$length = function (s) { return s.length; };
-var $String$reverse = function (s) { return Array.from(s).reverse().join(''); };
+var $String$reverse = function (s) {
+    // Only a string with a character of two units has to be taken apart by
+    // character; otherwise the units are the characters.
+    if (/[\uD800-\uDFFF]/.test(s)) { return Array.from(s).reverse().join(''); }
+    var out = '';
+    for (var i = s.length; i--;) { out += s[i]; }
+    return out;
+};
 var $String$repeat = F2(function (n, s) { return n < 1 ? '' : s.repeat(n); });
 var $String$replace = F3(function (before, after, s) { return s.split(before).join(after); });
 var $String$append = F2(function (a, b) { return a + b; });
@@ -667,9 +705,27 @@ var $String$toFloat = function (s) {
     return n === n ? $Maybe$Just(n) : $Maybe$Nothing;
 };
 var $String$fromFloat = function (n) { return String(n); };
-var $String$fromChar = function (c) { return c + ''; };
-var $String$toList = function (s) { return _List_fromArray(Array.from(s, _Utils_chr)); };
-var $String$fromList = function (cs) { return _List_toArray(cs).join(''); };
+var $String$fromChar = function (c) { return c.s; };
+// The character of `s` that starts at unit `i`: two units when the first is
+// a high surrogate, as elm's kernel reads it.
+function _String_charAt(s, i) {
+    var word = s.charCodeAt(i);
+    return 0xD800 <= word && word <= 0xDBFF ? s[i] + s[i + 1] : s[i];
+}
+var $String$toList = function (s) {
+    var out = [];
+    for (var i = 0; i < s.length;) {
+        var c = _String_charAt(s, i);
+        i += c.length;
+        out.push(_Utils_chr(c));
+    }
+    return _List_fromArray(out);
+};
+var $String$fromList = function (cs) {
+    var out = '';
+    for (var arr = _List_toArray(cs), i = 0; i < arr.length; i++) { out += arr[i].s; }
+    return out;
+};
 var $String$toUpper = function (s) { return s.toUpperCase(); };
 var $String$toLower = function (s) { return s.toLowerCase(); };
 var $String$trim = function (s) { return s.trim(); };
@@ -686,36 +742,42 @@ var $String$padRight = F3(function (n, c, s) {
     return s + c.repeat(Math.max(0, n - s.length));
 });
 var $String$filter = F2(function (isGood, s) {
-    return Array.from(s).filter(function (c) { return isGood(_Utils_chr(c)); }).join('');
+    var out = '';
+    for (var i = 0; i < s.length;) {
+        var c = _String_charAt(s, i);
+        i += c.length;
+        if (isGood(_Utils_chr(c))) { out += c; }
+    }
+    return out;
 });
 var $String$map = F2(function (f, s) {
-    return Array.from(s).map(function (c) { return f(_Utils_chr(c)); }).join('');
+    var out = '';
+    for (var i = 0; i < s.length;) {
+        var c = _String_charAt(s, i);
+        i += c.length;
+        out += f(_Utils_chr(c)).s;
+    }
+    return out;
 });
 
 // CHAR
 
-var $Char$toCode = function (c) {
-    // Match elm/core Elm.Kernel.Char._Char_toCode exactly. For a lone high
-    // surrogate charCodeAt(1) is NaN, so the result is NaN (not the surrogate
-    // value that codePointAt would give) — elm-syntax relies on this to detect
-    // 2-part UTF-16 chars via isNaN.
-    var code = c.charCodeAt(0);
-    if (0xD800 <= code && code <= 0xDBFF) {
-        return (code - 0xD800) * 0x400 + c.charCodeAt(1) - 0xDC00 + 0x10000;
-    }
-    return code;
-};
+var $Char$toCode = function (c) { return c.c; };
 var $Char$fromCode = function (n) {
     return _Utils_chr(n < 0 || 0x10FFFF < n ? '�' : String.fromCodePoint(n));
 };
-var $Char$isDigit = function (c) { return c >= '0' && c <= '9'; };
-var $Char$isAlpha = function (c) { return /^[a-zA-Z]$/.test(c); };
-var $Char$isUpper = function (c) { return c >= 'A' && c <= 'Z'; };
-var $Char$isLower = function (c) { return c >= 'a' && c <= 'z'; };
-var $Char$toUpper = function (c) { return _Utils_chr(c.toUpperCase()); };
-var $Char$toLower = function (c) { return _Utils_chr(c.toLowerCase()); };
-var $Char$toLocaleUpper = function (c) { return _Utils_chr(c.toLocaleUpperCase()); };
-var $Char$toLocaleLower = function (c) { return _Utils_chr(c.toLocaleLowerCase()); };
+// The tests elm/core writes in Elm on `Char.toCode`.
+var $Char$isDigit = function (c) { var code = c.c; return code <= 0x39 && 0x30 <= code; };
+var $Char$isUpper = function (c) { var code = c.c; return code <= 0x5A && 0x41 <= code; };
+var $Char$isLower = function (c) { var code = c.c; return 0x61 <= code && code <= 0x7A; };
+var $Char$isAlpha = function (c) {
+    var code = c.c;
+    return (0x61 <= code && code <= 0x7A) || (code <= 0x5A && 0x41 <= code);
+};
+var $Char$toUpper = function (c) { return c.u || (c.u = _Utils_chr(c.s.toUpperCase())); };
+var $Char$toLower = function (c) { return c.l || (c.l = _Utils_chr(c.s.toLowerCase())); };
+var $Char$toLocaleUpper = function (c) { return _Utils_chr(c.s.toLocaleUpperCase()); };
+var $Char$toLocaleLower = function (c) { return _Utils_chr(c.s.toLocaleLowerCase()); };
 
 // TUPLE
 
@@ -1432,10 +1494,10 @@ var $List$map5 = F6(function (f, vs, ws, xs, ys, zs) {
 
 var $String$uncons = function (s) {
     if (s === '') { return $Maybe$Nothing; }
-    var c = Array.from(s)[0];
+    var c = _String_charAt(s, 0);
     return $Maybe$Just({ $: '#2', a: _Utils_chr(c), b: s.slice(c.length) });
 };
-var $String$cons = F2(function (c, s) { return c + s; });
+var $String$cons = F2(function (c, s) { return c.s + s; });
 var $String$indexes = F2(function (sub, s) {
     if (sub === '') { return _List_Nil; }
     var out = [];
@@ -1445,27 +1507,50 @@ var $String$indexes = F2(function (sub, s) {
 });
 var $String$indices = $String$indexes;
 var $String$any = F2(function (isGood, s) {
-    return Array.from(s).some(function (c) { return isGood(_Utils_chr(c)); });
+    for (var i = 0; i < s.length;) {
+        var c = _String_charAt(s, i);
+        i += c.length;
+        if (isGood(_Utils_chr(c))) { return true; }
+    }
+    return false;
 });
 var $String$all = F2(function (isGood, s) {
-    return Array.from(s).every(function (c) { return isGood(_Utils_chr(c)); });
+    for (var i = 0; i < s.length;) {
+        var c = _String_charAt(s, i);
+        i += c.length;
+        if (!isGood(_Utils_chr(c))) { return false; }
+    }
+    return true;
 });
 var $String$foldl = F3(function (f, acc, s) {
-    var chars = Array.from(s);
-    for (var i = 0; i < chars.length; i++) { acc = A2(f, _Utils_chr(chars[i]), acc); }
+    for (var i = 0; i < s.length;) {
+        var c = _String_charAt(s, i);
+        i += c.length;
+        acc = A2(f, _Utils_chr(c), acc);
+    }
     return acc;
 });
 var $String$foldr = F3(function (f, acc, s) {
-    var chars = Array.from(s);
-    for (var i = chars.length; i--;) { acc = A2(f, _Utils_chr(chars[i]), acc); }
+    for (var i = s.length; i > 0;) {
+        var word = s.charCodeAt(--i);
+        var c = s[i];
+        if (0xDC00 <= word && word <= 0xDFFF && i > 0) { c = s[--i] + c; }
+        acc = A2(f, _Utils_chr(c), acc);
+    }
     return acc;
 });
 
 // CHAR — extras
 
-var $Char$isAlphaNum = function (c) { return /^[a-zA-Z0-9]$/.test(c); };
-var $Char$isHexDigit = function (c) { return /^[0-9a-fA-F]$/.test(c); };
-var $Char$isOctDigit = function (c) { return c >= '0' && c <= '7'; };
+var $Char$isAlphaNum = function (c) {
+    var code = c.c;
+    return (0x61 <= code && code <= 0x7A) || (code <= 0x5A && 0x41 <= code) || (code <= 0x39 && 0x30 <= code);
+};
+var $Char$isHexDigit = function (c) {
+    var code = c.c;
+    return (code <= 0x39 && 0x30 <= code) || (0x41 <= code && code <= 0x46) || (0x61 <= code && code <= 0x66);
+};
+var $Char$isOctDigit = function (c) { var code = c.c; return code <= 0x37 && 0x30 <= code; };
 
 // MAYBE — extras
 
