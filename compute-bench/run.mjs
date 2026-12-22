@@ -61,6 +61,19 @@ const WORKLOADS = [
   { name: "list named fns 500k",      module: "ListFunctions", size: 500000 },
   { name: "list filterMap 500k",      module: "ListMaybe",     size: 500000 },
   { name: "list of lists 500k",       module: "ListNested",    size: 500000 },
+  // The rest of the language: what a program does when it is not in a list.
+  { name: "strings 50k",            module: "Strings",       size: 50000 },
+  { name: "string scanner 20k",     module: "StringChars",   size: 20000 },
+  { name: "Dict String 100k",       module: "DictStrings",   size: 100000 },
+  { name: "Set 50k",                module: "Sets",          size: 50000 },
+  { name: "Array 200k",             module: "Arrays",        size: 200000 },
+  { name: "interpreter d12×300",    module: "Interpreter",   size: 300 },
+  { name: "records 5k×200",         module: "Records",       size: 5000 },
+  { name: "closures 300k",          module: "Closures",      size: 300000 },
+  { name: "Maybe/Result 500k",      module: "MaybeResult",   size: 500000 },
+  { name: "update loop 200k",       module: "Update",        size: 200000 },
+  { name: "Json 20k",               module: "JsonCodec",     size: 20000 },
+  { name: "queens 9",               module: "Queens",        size: 9 },
 ];
 
 // `node run.mjs <text>` runs the workloads whose module name contains the
@@ -78,12 +91,31 @@ const NATIVE_RUNS = 12;
 const WARMUP = 10;
 const TIMED = 25;
 
-// Stub the env imports (pure compute touches none except Math.*).
+// The host functions a program without a DOM can reach: Math.*, and a float
+// written to or read from text (String.fromFloat, Json), which goes through
+// the module's memory.
+let wasmMemory = null;
+const host = {
+  host_now: () => 0,
+  host_ftoa: (x, out) => {
+    const text = Buffer.from(String(x));
+    new Uint8Array(wasmMemory.buffer, out, text.length).set(text);
+    return text.length;
+  },
+  host_atof: (at, length, out) => {
+    const text = Buffer.from(new Uint8Array(wasmMemory.buffer, at, length)).toString();
+    if (text.length === 0 || /[\sxbo]/.test(text)) return 0;
+    const number = +text;
+    if (number !== number) return 0;
+    new DataView(wasmMemory.buffer).setFloat64(out, number, true);
+    return 1;
+  },
+};
 const env = new Proxy({}, {
   get: (_, n) => {
     const s = String(n);
     if (s.startsWith("math_")) return Math[s.slice(5)] || (() => 0);
-    return () => 0;
+    return host[s] || (() => 0);
   },
 });
 
@@ -95,6 +127,7 @@ function median(xs) {
 
 async function loadWasm(file) {
   const { instance } = await WebAssembly.instantiate(fs.readFileSync(file), { env });
+  wasmMemory = instance.exports.memory;
   return instance.exports.main_int;
 }
 
