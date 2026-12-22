@@ -152,11 +152,17 @@ function timeNative(bin, runs) {
   let best = Infinity, out = null;
   execFileSync("python3", ["-I", path.join(dir, "caprun.py"), bin], { stdio: ["ignore", "pipe", "inherit"] });
   for (let i = 0; i < runs; i++) {
-    const t = process.hrtime.bigint();
-    out = execFileSync(bin, { timeout: 20000 }).toString().trim();
-    best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6);
+    const once = timeOnce(bin);
+    out = once.out;
+    best = Math.min(best, once.ms);
   }
   return { ms: best, out };
+}
+
+function timeOnce(bin) {
+  const t = process.hrtime.bigint();
+  const out = execFileSync(bin, { timeout: 20000 }).toString().trim();
+  return { ms: Number(process.hrtime.bigint() - t) / 1e6, out };
 }
 
 // Official-elm harness: a Platform.worker; `send` computes synchronously (see
@@ -211,7 +217,16 @@ if (child) {
 // Startup floor: wall-time of a no-work native binary (dyld + GC init +
 // worker-thread spawn). Subtracted from each workload so the reported figure
 // is compute only, comparable to the warm in-process JS and wasm numbers.
-const startupFloor = timeNative(path.join(build, "Noop.native"), NATIVE_RUNS).ms;
+//
+// A program of a few milliseconds is mostly that start-up, which is not the
+// same from one minute to the next: twelve runs of it against a floor taken
+// minutes earlier gave `queens 9` as 0.8 ms one day and 1.7 the next, the
+// program unchanged. Such a program is run `SHORT_RUNS` more times, turn
+// about with the no-work binary, and the floor that is taken off every
+// program is the least the no-work binary ever took.
+const noop = path.join(build, "Noop.native");
+let startupFloor = timeNative(noop, NATIVE_RUNS).ms;
+const SHORT_MS = 10, SHORT_RUNS = 40;
 
 const results = [];
 for (const w of selected) {
@@ -220,17 +235,24 @@ for (const w of selected) {
     { stdio: ["ignore", "pipe", "inherit"], timeout: 120000 },
   ).toString());
   const [elm, js, wasm] = [timed("elm"), timed("js"), timed("wasm")];
-  const native = timeNative(path.join(build, w.module + ".native"), NATIVE_RUNS);
+  const bin = path.join(build, w.module + ".native");
+  const native = timeNative(bin, NATIVE_RUNS);
+  if (native.ms - startupFloor < SHORT_MS) {
+    for (let i = 0; i < SHORT_RUNS; i++) {
+      startupFloor = Math.min(startupFloor, timeOnce(noop).ms);
+      native.ms = Math.min(native.ms, timeOnce(bin).ms);
+    }
+  }
   if (js.value !== wasm.value || js.value !== native.out || js.value !== elm.value) {
     console.error(
       `DISAGREE ${w.name}: elm=${elm.value} js=${js.value} wasm=${wasm.value} native=${native.out}`);
     process.exit(1);
   }
-  // Report native COMPUTE only: take off the fixed process-startup cost the
-  // warm in-process figures never pay.
-  const nativeMs = Math.max(0, native.ms - startupFloor);
-  results.push({ name: w.name, elm: elm.ms, js: js.ms, wasm: wasm.ms, native: nativeMs });
+  results.push({ name: w.name, elm: elm.ms, js: js.ms, wasm: wasm.ms, native: native.ms });
 }
+// Report native COMPUTE only: take off the fixed process-startup cost the
+// warm in-process figures never pay.
+for (const r of results) r.native = Math.max(0, r.native - startupFloor);
 
 const pad = (s, n) => String(s).padEnd(n);
 const num = (x) => x.toFixed(2).padStart(9);
@@ -251,5 +273,6 @@ if (!only) fs.writeFileSync(path.join(dir, "results.json"), JSON.stringify(resul
 console.log(
   "\n" + (only ? "results.json left alone" : "wrote results.json") + "  (ms, lower is better; median of " + TIMED +
   " timed calls after " + WARMUP + " warmup; native = min of " + NATIVE_RUNS +
-  " runs minus a " + startupFloor.toFixed(2) + " ms startup floor)"
+  " runs, " + (NATIVE_RUNS + SHORT_RUNS) + " where under " + SHORT_MS + " ms, minus a " +
+  startupFloor.toFixed(2) + " ms startup floor)"
 );
