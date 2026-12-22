@@ -333,7 +333,9 @@ unsafe fn immix_size(obj: usize) -> usize {
 /// `immix_alloc`, with `flag` either 0 or `IMMIX_NO_POINTERS`.
 #[inline]
 unsafe fn immix_alloc_as(size: usize, align: usize, flag: usize) -> *mut u8 {
-    immix_ensure_init();
+    // Nothing here asks whether the heap is set up: until it is, the current
+    // block is empty (both ends 0), nothing fits, and the slow path sets it
+    // up. Asking was a call, at every allocation.
     let align = if align < 8 { 8 } else { align };
     let cur = *std::ptr::addr_of!(IMMIX_CUR);
     let obj = (cur + 8 + align - 1) & !(align - 1); // 8-byte header, then aligned
@@ -350,6 +352,7 @@ unsafe fn immix_alloc_as(size: usize, align: usize, flag: usize) -> *mut u8 {
 
 #[inline(never)]
 unsafe fn immix_alloc_slow(size: usize, align: usize, flag: usize) -> *mut u8 {
+    immix_ensure_init();
     IMMIX_SINCE_GC += size + 8;
     if size + 8 + align >= IMMIX_BLOCK {
         let base = immix_large(size + 8 + align) as usize;
@@ -700,6 +703,12 @@ static ALLOCATOR: Bump = Bump;
 
 // VALUES
 
+/// Laid out as C would lay it out (`repr(u8)`): a byte that says which, then
+/// the fields in the order written. Generated code reads a constructor's
+/// index and arguments where that puts them (`CTOR_*` in the code generator,
+/// checked by `ctor_layout_check`), which the default layout, the
+/// compiler's to choose, could not be counted on for.
+#[repr(u8)]
 pub enum Value {
     Float(f64),
     Char(u32),
@@ -739,6 +748,7 @@ pub enum Value {
     },
     /// The empty list. A single shared instance lives in `NIL`.
     Nil,
+    /// Its number is the one generated code tests for: `CTOR_TAG`.
     Ctor {
         name: *const u8,
         index: u32,
@@ -749,7 +759,7 @@ pub enum Value {
         // arguments 1.. and stays unallocated (empty Vec) for argc <= 1.
         arg0: u64,
         rest: Vec<u64>,
-    },
+    } = 10,
     Closure {
         func: *const (),
         arity: u32,
@@ -878,7 +888,12 @@ pub enum Decoder {
 static mut FLAG_ARG_CHECK: bool = false;
 
 /// Allocate a `Value` on the immix heap and return it as a value word.
-#[inline(never)]
+///
+/// Inlined, so that the value is written where it will be. As a function it
+/// was handed the value on the stack, written there a field at a time, and
+/// copied it out sixteen bytes at a time: loads the processor cannot serve
+/// from stores narrower than they are, so each waited for the stores to land.
+#[inline(always)]
 fn alloc(value: Value) -> u64 {
     unsafe {
         let p = immix_alloc(std::mem::size_of::<Value>(), std::mem::align_of::<Value>());
@@ -1768,17 +1783,27 @@ pub unsafe extern "C" fn rt_str(ptr: *const u8, len: i64) -> u64 {
 }
 
 unsafe fn ctor(name: *const u8, index: u32, args: Vec<u64>) -> u64 {
-    let argc = args.len() as u32;
-    let mut it = args.into_iter();
-    let arg0 = it.next().unwrap_or(0u64);
-    let rest: Vec<u64> = it.collect();
-    alloc(Value::Ctor {
-        name,
-        index,
-        argc,
-        arg0,
-        rest,
-    })
+    rt_ctor(name, index as i32, args.len() as i32, args.as_ptr())
+}
+
+// Generated code tests a constructor's index and reads its arguments where
+// they are (`CTOR_*` in the code generator): the index and the first argument
+// in the `Value`, the others behind it. Every constructor is made by `ctor0`,
+// `ctor1` or `rt_ctor*`, which put them there.
+const _: () = assert!(std::mem::size_of::<Value>() == 56);
+
+/// A constructor is laid out as generated code takes it to be.
+unsafe fn ctor_layout_check() {
+    let made = rt_ctor(b"layout\0".as_ptr(), 0x1234_5678, 3, [0x11u64, 0x22, 0x33].as_ptr());
+    let at = made as *const u8;
+    if *at != 10
+        || *(at.add(16) as *const u32) != 0x1234_5678
+        || *(at.add(24) as *const u64) != 0x11
+        || *(at.add(56) as *const u64) != 0x22
+        || *(at.add(64) as *const u64) != 0x33
+    {
+        crash!("a constructor is not laid out as generated code expects");
+    }
 }
 
 /// Allocate a 0- or 1-argument constructor without building an argument
@@ -1860,6 +1885,49 @@ pub unsafe extern "C" fn rt_ctor(
             argc: argc as u32,
             arg0,
             rest: Vec::from_raw_parts(behind, argc - 1, argc - 1),
+        },
+    );
+    value as u64
+}
+
+/// `rt_ctor` for one, two and three arguments, which is nearly every
+/// constructor there is: the arguments come as they are, not in an array the
+/// caller filled, and nothing asks how many there are.
+#[no_mangle]
+pub unsafe extern "C" fn rt_ctor1(name: *const u8, index: i32, a: u64) -> u64 {
+    alloc(Value::Ctor { name, index: index as u32, argc: 1, arg0: a, rest: Vec::new() })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_ctor2(name: *const u8, index: i32, a: u64, b: u64) -> u64 {
+    let (value, behind) = alloc_behind::<u64>(1);
+    behind.write(b);
+    std::ptr::write(
+        value,
+        Value::Ctor {
+            name,
+            index: index as u32,
+            argc: 2,
+            arg0: a,
+            rest: Vec::from_raw_parts(behind, 1, 1),
+        },
+    );
+    value as u64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_ctor3(name: *const u8, index: i32, a: u64, b: u64, c: u64) -> u64 {
+    let (value, behind) = alloc_behind::<u64>(2);
+    behind.write(b);
+    behind.add(1).write(c);
+    std::ptr::write(
+        value,
+        Value::Ctor {
+            name,
+            index: index as u32,
+            argc: 3,
+            arg0: a,
+            rest: Vec::from_raw_parts(behind, 2, 2),
         },
     );
     value as u64
@@ -11089,6 +11157,7 @@ unsafe fn runtime_init() {
     G_SET_EMPTY.set(alloc(Value::Set(0)));
     G_ARRAY_EMPTY.set(mk_array(0, 5, 0, 0));
     record_layout_check();
+    ctor_layout_check();
     G_RANDOM_INDEPENDENTSEED
         .set(mk_generator(closure(random_independent_seed_gen as *const (), 1, &[])));
     G_JSOND_STRING.set(mk_decoder(Decoder::Str));

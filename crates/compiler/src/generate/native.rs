@@ -616,6 +616,15 @@ const FIMM_SHIFT: u64 = 2305 << 52;
 /// tuple's items are in the same place, a value word each (`tuple_of`).
 const RECORD_FIELDS_AT: u64 = 56;
 
+/// A constructor: the byte that says the `Value` is one, and where its index
+/// and its first argument are in it. The other arguments are behind it, at
+/// `RECORD_FIELDS_AT`. The runtime's `Value` is laid out as C would (so these
+/// follow from its declaration), and checks all of it when a program starts
+/// (`ctor_layout_check`).
+const CTOR_TAG: u64 = 10;
+const CTOR_INDEX_AT: u64 = 16;
+const CTOR_ARG0_AT: u64 = 24;
+
 /// A runtime function's return shape.
 enum Ret {
     /// A value word (i64).
@@ -738,6 +747,9 @@ impl<'ctx> Codegen<'ctx> {
             ("rt_chr", Value, &[I32]),
             ("rt_str", Value, &[P, I64]),
             ("rt_ctor", Value, &[P, I32, I32, P]),
+            ("rt_ctor1", Value, &[P, I32, Val]),
+            ("rt_ctor2", Value, &[P, I32, Val, Val]),
+            ("rt_ctor3", Value, &[P, I32, Val, Val, Val]),
             ("rt_list", Value, &[I32, P]),
             ("rt_tuple", Value, &[I32, P]),
             ("rt_closure", Value, &[P, I32, I32, P]),
@@ -1217,6 +1229,12 @@ impl<'ctx> Codegen<'ctx> {
             Expr::Ctor { name, index, args } => {
                 let name_ptr = self.cstring(name.as_str());
                 let args = self.gen_all(args)?;
+                if let Some(direct) = ["rt_ctor1", "rt_ctor2", "rt_ctor3"].get(args.len() - 1) {
+                    let mut all: Vec<BasicMetadataValueEnum<'ctx>> =
+                        vec![name_ptr.into(), self.i32c(*index).into()];
+                    all.extend(args.iter().map(|arg| BasicMetadataValueEnum::from(*arg)));
+                    return Some(self.call_val(direct, &all));
+                }
                 let array = self.value_array(&args);
                 Some(self.call_val(
                     "rt_ctor",
@@ -1345,8 +1363,15 @@ impl<'ctx> Codegen<'ctx> {
             Expr::GetField { of, step } => {
                 let v = self.gen(of)?;
                 Some(match step {
+                    // The pattern being matched is of this constructor, so
+                    // `v` is one: its first argument is in it and the others
+                    // are behind it.
                     Step::CtorArg(i) => {
-                        self.call_val("rt_ctor_arg", &[v.into(), self.i32c(*i).into()])
+                        let at = match i {
+                            0 => CTOR_ARG0_AT,
+                            i => RECORD_FIELDS_AT + 8 * (*i as u64 - 1),
+                        };
+                        self.load_at(v, at, self.i64_t, "arg")
                     }
                     // A tuple's items are behind it, like a record's fields:
                     // the pattern being matched is of a tuple, so `v` is one.
@@ -1603,8 +1628,46 @@ impl<'ctx> Codegen<'ctx> {
 
     fn gen_test(&mut self, subject: IntValue<'ctx>, test: &Test) -> IntValue<'ctx> {
         match test {
+            // A pointer (no low bits) to a constructor (its first byte) of
+            // this index. Read here and not by the runtime, the tests of a
+            // `case` are loads the optimizer makes once and switches on.
             Test::IsCtor { index, .. } => {
-                self.call_bool("rt_is_ctor", &[subject.into(), self.i32c(*index).into()])
+                let from = self.builder.get_insert_block().unwrap();
+                let look = self.block("ctor");
+                let done = self.block("tested");
+                let low = self
+                    .builder
+                    .build_and(subject, self.i64_t.const_int(7, false), "low")
+                    .unwrap();
+                let pointer = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, low, self.i64_t.const_zero(), "pointer")
+                    .unwrap();
+                self.builder.build_conditional_branch(pointer, look, done).unwrap();
+                self.builder.position_at_end(look);
+                let i8_t = self.ctx.i8_type();
+                let i32_t = self.ctx.i32_type();
+                let tag = self.load_at(subject, 0, i8_t, "tag");
+                let found = self.load_at(subject, CTOR_INDEX_AT, i32_t, "index");
+                let is_ctor = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, tag, i8_t.const_int(CTOR_TAG, false), "is")
+                    .unwrap();
+                let is_this = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        found,
+                        i32_t.const_int(*index as u64, false),
+                        "this",
+                    )
+                    .unwrap();
+                let both = self.builder.build_and(is_ctor, is_this, "both").unwrap();
+                self.builder.build_unconditional_branch(done).unwrap();
+                self.builder.position_at_end(done);
+                let phi = self.builder.build_phi(self.i1_t, "is_ctor").unwrap();
+                phi.add_incoming(&[(&self.i1_t.const_zero(), from), (&both, look)]);
+                phi.as_basic_value().into_int_value()
             }
             Test::IsBool(b) => self.call_bool(
                 "rt_is_bool",
@@ -1996,6 +2059,20 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap();
         let fits = self.builder.build_and(not_int, tagged, "fits").unwrap();
         (word, fits)
+    }
+
+    /// What is `at` bytes into the object the value word `of` points to.
+    fn load_at(
+        &self,
+        of: IntValue<'ctx>,
+        at: u64,
+        tipe: inkwell::types::IntType<'ctx>,
+        name: &str,
+    ) -> IntValue<'ctx> {
+        let at = self.i64_t.const_int(at, false);
+        let at = self.builder.build_int_add(of, at, "at").unwrap();
+        let slot = self.builder.build_int_to_ptr(at, self.ptr_t, "slot").unwrap();
+        self.builder.build_load(tipe, slot, name).unwrap().into_int_value()
     }
 
     /// Where field number `place` of the record `record` has its name and
