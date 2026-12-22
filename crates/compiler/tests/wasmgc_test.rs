@@ -4178,6 +4178,152 @@ fn arrays_are_persistent_vectors() {
 }
 
 #[test]
+fn a_pair_made_to_be_matched_is_not_made() {
+    // `case ( a, b ) of`: native code matches each part where it is. With
+    // patterns inside patterns, a branch that takes anything, three parts, a
+    // branch that names the whole pair (which then has to exist), parts that
+    // are calls, and tuples that do exist read item by item.
+    assert_str_prog(
+        "case_of_pair",
+        r#"module Test exposing (main)
+
+
+type Shape
+    = Circle Float
+    | Rect Float Float
+    | Dot
+
+
+both : Maybe Int -> Maybe Int -> String
+both a b =
+    case ( a, b ) of
+        ( Just x, Just y ) ->
+            String.fromInt (x + y)
+
+        ( Just x, Nothing ) ->
+            "left " ++ String.fromInt x
+
+        ( Nothing, Just y ) ->
+            "right " ++ String.fromInt y
+
+        _ ->
+            "neither"
+
+
+fizz : Int -> String
+fizz n =
+    case ( modBy 3 n, modBy 5 n ) of
+        ( 0, 0 ) ->
+            "fizzbuzz"
+
+        ( 0, _ ) ->
+            "fizz"
+
+        ( _, 0 ) ->
+            "buzz"
+
+        ( r, _ ) ->
+            String.fromInt (n * 10 + r)
+
+
+three : Int -> Shape -> List Int -> String
+three n shape items =
+    case ( n, shape, items ) of
+        ( 0, _, [] ) ->
+            "nothing"
+
+        ( _, Circle r, first :: _ ) ->
+            "circle " ++ String.fromFloat r ++ " " ++ String.fromInt first
+
+        ( k, Rect w h, [ only ] ) ->
+            "rect " ++ String.fromFloat (w * h) ++ " " ++ String.fromInt (k + only)
+
+        ( k, Dot, _ ) ->
+            "dot " ++ String.fromInt k
+
+        _ ->
+            "other"
+
+
+whole : Int -> Int -> String
+whole a b =
+    case ( a, b ) of
+        ( 0, _ ) ->
+            "zero"
+
+        pair ->
+            String.fromInt (Tuple.first pair) ++ "/" ++ String.fromInt (Tuple.second pair)
+
+
+named : Int -> Int -> String
+named a b =
+    case ( a + 1, b * 2 ) of
+        (( 1, _ ) as pair) ->
+            "one " ++ Debug.toString pair
+
+        ( x, y ) ->
+            String.fromInt (x - y)
+
+
+split : Int -> ( Int, ( String, Bool ) )
+split n =
+    ( n // 2, ( String.fromInt n, modBy 2 n == 0 ) )
+
+
+viaFunction : Int -> String
+viaFunction n =
+    case split n of
+        ( 0, ( text, _ ) ) ->
+            "small " ++ text
+
+        ( half, ( text, True ) ) ->
+            "even " ++ text ++ " " ++ String.fromInt half
+
+        ( half, ( _, False ) ) ->
+            "odd " ++ String.fromInt half
+
+
+count : Int -> Int -> Int -> Int
+count i a acc =
+    if i <= 0 then
+        acc
+
+    else
+        case ( modBy 2 i, modBy 3 a ) of
+            ( 0, 0 ) ->
+                count (i - 1) (a + 1) (acc + 1)
+
+            ( 1, k ) ->
+                count (i - 1) (a + k) (acc + 2)
+
+            _ ->
+                count (i - 1) (a + 2) acc
+
+
+main : String
+main =
+    let
+        ( q, r ) =
+            ( 17 // 5, modBy 5 17 )
+
+        ( a, b, c ) =
+            ( "x", 2, [ 3.5 ] )
+    in
+    String.join "\n"
+        [ String.join "," [ both (Just 1) (Just 2), both (Just 1) Nothing, both Nothing (Just 2), both Nothing Nothing ]
+        , String.join "," (List.map fizz [ 15, 9, 10, 7 ])
+        , String.join "," [ three 0 Dot [], three 1 (Circle 1.5) [ 4, 5 ], three 2 (Rect 2 3) [ 7 ], three 3 Dot [ 1 ], three 4 (Rect 1 1) [], three 0 (Circle 2) [] ]
+        , whole 0 5 ++ " " ++ whole 3 4
+        , named 0 3 ++ " " ++ named 4 3
+        , String.join "," (List.map viaFunction [ 1, 6, 7 ])
+        , String.fromInt (count 1000 0 0)
+        , String.fromInt q ++ " " ++ String.fromInt r ++ " " ++ a ++ String.fromInt b ++ Debug.toString c
+        ]
+"#,
+    );
+}
+
+#[test]
 fn record_fields_have_their_places() {
     // Native code lays a record's fields out in order of name and reads a
     // field of a record whose whole type is known straight from its place.

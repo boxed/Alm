@@ -1368,7 +1368,28 @@ impl Lowerer<'_> {
             }
         }
         let temp = self.fresh_temp();
-        let scrutinee = self.expr(scrutinee, &TailCtx::No, false);
+        // `case ( a, b ) of ( p, q ) -> …`: a pair made to be taken apart
+        // again by the patterns. Each part is matched where it is, and no
+        // pair is made. (Not when a branch wants the pair itself: a name for
+        // the whole of it.)
+        let mut parts: Vec<(String, Expr)> = Vec::new();
+        if let can::Expr_::Tuple(a, b, rest) = &scrutinee.value {
+            let apart = branches.iter().all(|(pattern, _)| {
+                matches!(pattern.value, can::Pattern_::Tuple(..) | can::Pattern_::Anything)
+            });
+            if apart {
+                for item in [&**a, &**b].into_iter().chain(rest.iter()) {
+                    let part = self.fresh_temp();
+                    let value = self.expr(item, &TailCtx::No, false);
+                    parts.push((part, value));
+                }
+            }
+        }
+        let scrutinee = if parts.is_empty() {
+            self.expr(scrutinee, &TailCtx::No, false)
+        } else {
+            Expr::Unit
+        };
         let subject = Expr::Local(temp.clone());
 
         let mut lowered: Vec<Branch> = Vec::new();
@@ -1376,7 +1397,15 @@ impl Lowerer<'_> {
         for (pattern, body) in branches {
             let mut tests = Vec::new();
             let mut bindings = Vec::new();
-            self.pattern_tests(pattern, &subject, &mut tests, &mut bindings);
+            match &pattern.value {
+                can::Pattern_::Tuple(pa, pb, prest) if !parts.is_empty() => {
+                    let patterns = [&**pa, &**pb].into_iter().chain(prest.iter());
+                    for (pattern, (part, _)) in patterns.zip(&parts) {
+                        self.pattern_tests(pattern, &Expr::Local(part.clone()), &mut tests, &mut bindings);
+                    }
+                }
+                _ => self.pattern_tests(pattern, &subject, &mut tests, &mut bindings),
+            }
             let body = self.expr(body, tail, is_tail);
             let catch_all = tests.is_empty();
             lowered.push(Branch {
@@ -1401,11 +1430,14 @@ impl Lowerer<'_> {
             });
         }
 
-        Expr::Case {
-            scrutinee: Box::new(scrutinee),
-            temp,
-            branches: lowered,
-        }
+        let_all(
+            parts,
+            Expr::Case {
+                scrutinee: Box::new(scrutinee),
+                temp,
+                branches: lowered,
+            },
+        )
     }
 
     /// The tests and bindings for matching `pattern` against `subject` —

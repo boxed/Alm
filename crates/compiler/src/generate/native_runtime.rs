@@ -920,7 +920,9 @@ unsafe fn copy_words(from: *const u64, to: *mut u64, n: usize) {
     }
 }
 
-/// A tuple of the given items.
+/// A tuple of the given items. This is the one place a tuple is made, and
+/// generated code counts on what it does: the items are behind the `Value`,
+/// where a pattern reads them without asking (`Step::TupleField`).
 #[inline(always)]
 unsafe fn tuple_of(items: &[u64]) -> u64 {
     let n = items.len();

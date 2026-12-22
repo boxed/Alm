@@ -612,7 +612,8 @@ const FIMM_SHIFT: u64 = 2305 << 52;
 
 /// Where a record's fields start, from the record: behind the runtime's
 /// `Value`, a name (a pointer to its text) and a value word for each. The
-/// runtime checks that this is so when it is compiled (`rt_record_new`).
+/// runtime checks that this is so when it is compiled (`rt_record_new`). A
+/// tuple's items are in the same place, a value word each (`tuple_of`).
 const RECORD_FIELDS_AT: u64 = 56;
 
 /// A runtime function's return shape.
@@ -1347,8 +1348,13 @@ impl<'ctx> Codegen<'ctx> {
                     Step::CtorArg(i) => {
                         self.call_val("rt_ctor_arg", &[v.into(), self.i32c(*i).into()])
                     }
+                    // A tuple's items are behind it, like a record's fields:
+                    // the pattern being matched is of a tuple, so `v` is one.
                     Step::TupleField(i) => {
-                        self.call_val("rt_tuple_item", &[v.into(), self.i32c(*i).into()])
+                        let at = self.i64_t.const_int(RECORD_FIELDS_AT + 8 * *i as u64, false);
+                        let at = self.builder.build_int_add(v, at, "item_at").unwrap();
+                        let slot = self.builder.build_int_to_ptr(at, self.ptr_t, "item_slot").unwrap();
+                        self.builder.build_load(self.i64_t, slot, "item").unwrap().into_int_value()
                     }
                     Step::ListHead => self.call_val("rt_list_head", &[v.into()]),
                     Step::ListTail => self.call_val("rt_list_tail", &[v.into()]),
