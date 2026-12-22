@@ -59,6 +59,7 @@ pub fn lower_project_typed(modules: &[can::Module], types: &HashMap<Name, NodeTy
     }
 
     let mut lowerer = Lowerer {
+        types: None,
         arities,
         module: Name::from(""),
         current_global: String::new(),
@@ -74,6 +75,7 @@ pub fn lower_project_typed(modules: &[can::Module], types: &HashMap<Name, NodeTy
 
     for module in modules {
         lowerer.module = module.name.clone();
+        lowerer.types = types.get(&module.name);
         lowerer.float_nodes.clear();
         lowerer.float_args.clear();
         for (region, tipe) in types.get(&module.name).into_iter().flatten() {
@@ -257,7 +259,10 @@ impl SelfKind {
     }
 }
 
-struct Lowerer {
+struct Lowerer<'t> {
+    /// The type of each expression of the current module, if lowering was
+    /// given them.
+    types: Option<&'t NodeTypes>,
     /// Arity of every user-defined top-level definition, across modules.
     arities: HashMap<(Name, Name), usize>,
     module: Name,
@@ -323,7 +328,28 @@ fn let_all(lets: Vec<(String, Expr)>, body: Expr) -> Expr {
     })
 }
 
-impl Lowerer {
+impl Lowerer<'_> {
+    /// Where `field` is among the fields of the record the expression at
+    /// `region` is, in order of name: known when the checker gave that
+    /// expression a record type with no row variable.
+    fn field_place(&self, region: Region, field: &Name) -> Option<u32> {
+        match self.types?.get(&region)? {
+            can::Type::Record(fields, None) => {
+                let mut before = 0;
+                let mut found = false;
+                for (name, _) in fields.iter() {
+                    if name == field {
+                        found = true;
+                    } else if name.as_str() < field.as_str() {
+                        before += 1;
+                    }
+                }
+                found.then_some(before)
+            }
+            _ => None,
+        }
+    }
+
     fn fresh(&mut self, suffix: &str) -> String {
         self.counter += 1;
         format!("{}${}{}", self.current_global, suffix, self.counter)
@@ -873,9 +899,14 @@ impl Lowerer {
             Access(record, field) => Expr::Access {
                 record: Box::new(self.expr(record, &TailCtx::No, false)),
                 field: field.value.clone(),
+                at: self.field_place(record.region, &field.value),
             },
             Update(record, fields) => Expr::Update {
                 record: Box::new(self.expr(record, &TailCtx::No, false)),
+                at: fields
+                    .iter()
+                    .map(|(name, _)| self.field_place(record.region, &name.value))
+                    .collect(),
                 fields: self.fields(fields),
             },
             Record(fields) => Expr::Record(self.fields(fields)),
@@ -977,6 +1008,7 @@ impl Lowerer {
                 body: Expr::Access {
                     record: Box::new(Expr::Local("r".to_string())),
                     field: field.clone(),
+                    at: None,
                 },
             });
         }
@@ -1407,6 +1439,7 @@ impl Lowerer {
                         Expr::Access {
                             record: Box::new(subject.clone()),
                             field: field.value.clone(),
+                            at: None,
                         },
                     ));
                 }

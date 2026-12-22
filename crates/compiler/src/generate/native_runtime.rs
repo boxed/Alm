@@ -2105,6 +2105,23 @@ pub unsafe extern "C" fn rt_closure_set(closure: u64, i: i32, value: u64) {
     }
 }
 
+// Generated code reads and writes a record's fields where they are: behind
+// the `Value`, a name and a value word to each (`RECORD_FIELDS_AT` in the
+// code generator). Every record is made by `rt_record_new` or
+// `rt_record_clone`, which put them there.
+const _: () = assert!(std::mem::size_of::<Value>() == 56);
+const _: () = assert!(std::mem::size_of::<(*const u8, u64)>() == 16);
+
+/// A field is its name and then its value, which is how generated code
+/// takes it to be and not something the language promises of a pair.
+unsafe fn record_layout_check() {
+    let field: (*const u8, u64) = (1 as *const u8, 2);
+    let words: [u64; 2] = std::mem::transmute(field);
+    if words != [1, 2] {
+        crash!("a record field is not laid out as generated code expects");
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rt_record_new(n: i32) -> u64 {
     let n = n.max(0) as usize;
@@ -11068,6 +11085,7 @@ unsafe fn runtime_init() {
     G_DICT_EMPTY.set(alloc(Value::Dict(0)));
     G_SET_EMPTY.set(alloc(Value::Set(0)));
     G_ARRAY_EMPTY.set(mk_array(0, 5, 0, 0));
+    record_layout_check();
     G_RANDOM_INDEPENDENTSEED
         .set(mk_generator(closure(random_independent_seed_gen as *const (), 1, &[])));
     G_JSOND_STRING.set(mk_decoder(Decoder::Str));

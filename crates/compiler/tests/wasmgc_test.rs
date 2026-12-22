@@ -4178,6 +4178,133 @@ fn arrays_are_persistent_vectors() {
 }
 
 #[test]
+fn record_fields_have_their_places() {
+    // Native code lays a record's fields out in order of name and reads a
+    // field of a record whose whole type is known straight from its place.
+    // So: one type written with its fields in several orders, and made by
+    // its alias's constructor (which takes them in the order declared); a
+    // function over any record with a field, given records of several
+    // shapes; updates of one field and of several, through such a function
+    // too; an accessor, a record pattern, a record in a record.
+    assert_str_prog(
+        "record_field_places",
+        r#"module Test exposing (main)
+
+
+type alias Shape =
+    { zeta : Int, name : String, alpha : Float, mid : Bool, beta : List Int }
+
+
+type alias Wide =
+    { h : Int, a : Int, g : Int, b : Int, f : Int, c : Int, e : Int, d : Int, i : Int, j : Int }
+
+
+type alias Outer =
+    { inner : Shape, count : Int, tag : String }
+
+
+written : Shape
+written =
+    { name = "w", beta = [ 1, 2 ], zeta = 26, alpha = 1.5, mid = True }
+
+
+sorted : Shape
+sorted =
+    { alpha = 2.5, beta = [ 3 ], mid = False, name = "s", zeta = 52 }
+
+
+built : Shape
+built =
+    Shape 78 "b" 3.5 True [ 4, 5, 6 ]
+
+
+show : Shape -> String
+show s =
+    s.name ++ " " ++ String.fromInt s.zeta ++ " " ++ String.fromFloat s.alpha ++ " " ++ (if s.mid then "T" else "F") ++ " " ++ String.fromInt (List.sum s.beta)
+
+
+nameOf : { r | name : String } -> String
+nameOf r =
+    r.name ++ "!"
+
+
+rename : String -> { r | name : String } -> { r | name : String }
+rename to r =
+    { r | name = to ++ r.name }
+
+
+bump : Shape -> Shape
+bump s =
+    { s | zeta = s.zeta + 1, alpha = s.alpha * 2, beta = s.zeta :: s.beta }
+
+
+wide : Int -> Wide
+wide n =
+    { a = n, b = n + 1, c = n + 2, d = n + 3, e = n + 4, f = n + 5, g = n + 6, h = n + 7, i = n + 8, j = n + 9 }
+
+
+mix : Wide -> Int
+mix w =
+    w.a + 2 * w.b + 3 * w.c + 4 * w.d + 5 * w.e + 6 * w.f + 7 * w.g + 8 * w.h + 9 * w.i + 10 * w.j
+
+
+turn : Wide -> Wide
+turn w =
+    { w | a = w.j, j = w.a, e = w.e * 2 }
+
+
+spin : Int -> Wide -> Wide
+spin n w =
+    if n <= 0 then
+        w
+
+    else
+        spin (n - 1) (turn w)
+
+
+sumXY : { x : Int, y : Int } -> Int
+sumXY { x, y } =
+    x * 10 + y
+
+
+deep : Outer -> Outer
+deep o =
+    let
+        inner =
+            o.inner
+    in
+    { o | inner = { inner | name = inner.name ++ o.tag, zeta = inner.zeta + o.count }, count = o.count + 1 }
+
+
+main : String
+main =
+    let
+        outer =
+            deep (deep { tag = "+", inner = written, count = 3 })
+    in
+    String.join "\n"
+        [ show written
+        , show sorted
+        , show built
+        , String.join "," (List.map nameOf [ written, sorted, built ])
+        , nameOf { name = "only" } ++ nameOf { name = "two", age = 3 } ++ nameOf { zzz = 1, name = "three", aaa = 2 }
+        , show (rename "re" written) ++ " | " ++ (rename "x" { name = "y", aaa = 1 }).name
+        , show (bump built) ++ " | " ++ show (bump (bump sorted))
+        , String.join "," (List.map (.zeta >> String.fromInt) [ written, sorted, built ])
+        , String.join "," (List.map .name [ written, sorted, built ])
+        , String.fromInt (mix (wide 1)) ++ " " ++ String.fromInt (mix (spin 7 (wide 1))) ++ " " ++ String.fromInt (spin 2 (wide 5)).e
+        , String.fromInt (sumXY { y = 2, x = 1 }) ++ " " ++ String.fromInt (sumXY { x = 3, y = 4 })
+        , show outer.inner ++ " " ++ String.fromInt outer.count ++ " " ++ outer.tag
+        , Debug.toString written
+        , Debug.toString (wide 0)
+        , if written == { written | name = "w" } then "same" else "different"
+        , if sorted == { zeta = 52, name = "s", mid = False, beta = [ 3 ], alpha = 2.5 } then "same" else "different"
+        ]
+"#,
+    );
+}
+
+#[test]
 fn floats_held_as_doubles() {
     // Native code does arithmetic the checker typed as Float on doubles, and
     // holds a Float parameter or `let` that takes part in it as one: a loop

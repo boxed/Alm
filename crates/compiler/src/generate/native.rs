@@ -610,6 +610,11 @@ fn run_linker(linker: &str, args: &[&Path]) -> Result<(), String> {
 /// `native_runtime.rs`, which says which floats are their own value word.
 const FIMM_SHIFT: u64 = 2305 << 52;
 
+/// Where a record's fields start, from the record: behind the runtime's
+/// `Value`, a name (a pointer to its text) and a value word for each. The
+/// runtime checks that this is so when it is compiled (`rt_record_new`).
+const RECORD_FIELDS_AT: u64 = 56;
+
 /// A runtime function's return shape.
 enum Ret {
     /// A value word (i64).
@@ -1239,37 +1244,102 @@ impl<'ctx> Codegen<'ctx> {
                 ))
             }
             Expr::Record(fields) => {
+                // The fields are laid out in order of name, whatever order
+                // they are written (and evaluated) in: a record of a given
+                // type has each field in one place, which is what lets a
+                // read of one go straight there (`Expr::Access::at`).
                 let record =
                     self.call_val("rt_record_new", &[self.i32c(fields.len() as u32).into()]);
-                for (i, (name, value)) in fields.iter().enumerate() {
+                for (name, value) in fields.iter() {
                     let v = self.gen(value)?;
+                    let place =
+                        fields.iter().filter(|(other, _)| other.as_str() < name.as_str()).count();
                     let name_ptr = self.cstring(name.as_str());
-                    self.call_void(
-                        "rt_record_set",
-                        &[record.into(), self.i32c(i as u32).into(), name_ptr.into(), v.into()],
-                    );
+                    let (name_slot, value_slot) = self.field_slots(record, place as u32);
+                    self.builder.build_store(name_slot, name_ptr).unwrap();
+                    self.builder.build_store(value_slot, v).unwrap();
                 }
                 Some(record)
             }
-            Expr::Update { record, fields } => {
+            Expr::Update { record, fields, at } => {
                 let base = self.gen(record)?;
                 let clone = self.call_val("rt_record_clone", &[base.into()]);
-                for (name, value) in fields {
+                for (i, (name, value)) in fields.iter().enumerate() {
                     let v = self.gen(value)?;
                     let name_ptr = self.cstring(name.as_str());
-                    let at = self.field_place();
+                    let remembered = self.field_place();
+                    let Some(place) = at.as_ref().map(|places| places[i]) else {
+                        self.call_void(
+                            "rt_record_replace_at",
+                            &[clone.into(), name_ptr.into(), v.into(), remembered.into()],
+                        );
+                        continue;
+                    };
+                    // The field is where its type says, and the name there
+                    // says so too; were it ever not, the runtime finds it.
+                    let direct = self.block("field");
+                    let search = self.block("search");
+                    let done = self.block("replaced");
+                    let (name_slot, value_slot) = self.field_slots(clone, place);
+                    let found = self.builder.build_load(self.ptr_t, name_slot, "name").unwrap();
+                    let same = self
+                        .builder
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            found.into_pointer_value(),
+                            name_ptr,
+                            "same",
+                        )
+                        .unwrap();
+                    self.builder.build_conditional_branch(same, direct, search).unwrap();
+                    self.builder.position_at_end(direct);
+                    self.builder.build_store(value_slot, v).unwrap();
+                    self.builder.build_unconditional_branch(done).unwrap();
+                    self.builder.position_at_end(search);
                     self.call_void(
                         "rt_record_replace_at",
-                        &[clone.into(), name_ptr.into(), v.into(), at.into()],
+                        &[clone.into(), name_ptr.into(), v.into(), remembered.into()],
                     );
+                    self.builder.build_unconditional_branch(done).unwrap();
+                    self.builder.position_at_end(done);
                 }
                 Some(clone)
             }
-            Expr::Access { record, field } => {
+            Expr::Access { record, field, at } => {
                 let r = self.gen(record)?;
                 let name_ptr = self.cstring(field.as_str());
-                let at = self.field_place();
-                Some(self.call_val("rt_access_at", &[r.into(), name_ptr.into(), at.into()]))
+                let remembered = self.field_place();
+                let Some(place) = at else {
+                    return Some(self.call_val(
+                        "rt_access_at",
+                        &[r.into(), name_ptr.into(), remembered.into()],
+                    ));
+                };
+                // The type says where the field is: read it there. The name
+                // kept with it is checked all the same, and the runtime
+                // looks the field up if it is not the one.
+                let direct = self.block("field");
+                let search = self.block("search");
+                let done = self.block("read");
+                let (name_slot, value_slot) = self.field_slots(r, *place);
+                let found = self.builder.build_load(self.ptr_t, name_slot, "name").unwrap();
+                let same = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, found.into_pointer_value(), name_ptr, "same")
+                    .unwrap();
+                self.builder.build_conditional_branch(same, direct, search).unwrap();
+                self.builder.position_at_end(direct);
+                let here =
+                    self.builder.build_load(self.i64_t, value_slot, "field").unwrap().into_int_value();
+                self.builder.build_unconditional_branch(done).unwrap();
+                self.builder.position_at_end(search);
+                let looked_up =
+                    self.call_val("rt_access_at", &[r.into(), name_ptr.into(), remembered.into()]);
+                self.builder.build_unconditional_branch(done).unwrap();
+                self.builder.position_at_end(done);
+                let phi = self.builder.build_phi(self.i64_t, "field").unwrap();
+                phi.add_incoming(&[(&here, direct), (&looked_up, search)]);
+                Some(phi.as_basic_value().into_int_value())
             }
             Expr::GetField { of, step } => {
                 let v = self.gen(of)?;
@@ -1920,6 +1990,19 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap();
         let fits = self.builder.build_and(not_int, tagged, "fits").unwrap();
         (word, fits)
+    }
+
+    /// Where field number `place` of the record `record` has its name and
+    /// its value: see `RECORD_FIELDS_AT`.
+    fn field_slots(&self, record: IntValue<'ctx>, place: u32) -> (PointerValue<'ctx>, PointerValue<'ctx>) {
+        let name_at = self.i64_t.const_int(RECORD_FIELDS_AT + 16 * place as u64, false);
+        let value_at = self.i64_t.const_int(RECORD_FIELDS_AT + 16 * place as u64 + 8, false);
+        let name = self.builder.build_int_add(record, name_at, "name_at").unwrap();
+        let value = self.builder.build_int_add(record, value_at, "value_at").unwrap();
+        (
+            self.builder.build_int_to_ptr(name, self.ptr_t, "name_slot").unwrap(),
+            self.builder.build_int_to_ptr(value, self.ptr_t, "value_slot").unwrap(),
+        )
     }
 
     /// The value word of a double: the double itself, rotated, for nearly

@@ -136,10 +136,18 @@ pub enum Expr {
     Update {
         record: Box<Expr>,
         fields: Vec<(Name, Expr)>,
+        /// Where each of `fields` is in the record, when the type checker
+        /// knows every field the record has: see `Access::at`.
+        at: Option<Vec<u32>>,
     },
     Access {
         record: Box<Expr>,
         field: Name,
+        /// Where the field is among the record's fields in order of name,
+        /// when the type checker knows every field the record has (its type
+        /// is a record with no row variable). A backend that lays a record's
+        /// fields out in that order finds the field there.
+        at: Option<u32>,
     },
     /// Structural access produced by pattern compilation.
     GetField {
@@ -218,7 +226,7 @@ impl Expr {
                 std::iter::once(&**function).chain(args.iter()).collect()
             }
             Expr::Record(fields) => fields.iter().map(|(_, value)| value).collect(),
-            Expr::Update { record, fields } => {
+            Expr::Update { record, fields, .. } => {
                 std::iter::once(&**record).chain(fields.iter().map(|(_, value)| value)).collect()
             }
             Expr::Access { record: of, .. } | Expr::GetField { of, .. } | Expr::WordAdd(of, _) => {
@@ -520,14 +528,14 @@ fn inline_expr(expr: &Expr) -> String {
                 .collect();
             format!("(record {})", rendered.join(" "))
         }
-        Expr::Update { record, fields } => {
+        Expr::Update { record, fields, .. } => {
             let rendered: Vec<String> = fields
                 .iter()
                 .map(|(name, value)| format!("({} {})", name, inline_expr(value)))
                 .collect();
             format!("(update {} {})", inline_expr(record), rendered.join(" "))
         }
-        Expr::Access { record, field } => {
+        Expr::Access { record, field, .. } => {
             format!("(access {} {})", inline_expr(record), field)
         }
         Expr::GetField { of, step } => {
