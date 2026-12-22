@@ -41,6 +41,22 @@ changes the answer by more than the differences being measured:
 
 A native binary's first run is under a memory cap and a deadline (`caprun.py`).
 
+## A native baseline
+
+```sh
+./baseline.py           # mandelbrot 400² in Rust (rustc -O) beside alm's native code
+./baseline.py 2000      # another size; alm's is compiled for it under build/
+```
+
+`baseline/mandelbrot.rs` is `src/Mandelbrot.elm` in Rust, the same expressions
+on `i64` and `f64`, timed as alm's native binary is: the whole process, the
+fastest of a number of runs taken turn about, less a process that does nothing.
+It is there twice, as the Elm is written and with the new `zi` worked out
+before the new `zr`, because the two differ by a quarter (6.4 ms and 5.2 at
+400², 158 and 127 at 2000²; alm's native code 5.2 and 127): in the first order
+the compiler copies a register inside the loop, on the path each turn waits for
+the last on.
+
 ## Workloads
 
 | file | stresses |

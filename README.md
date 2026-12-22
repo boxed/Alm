@@ -274,43 +274,44 @@ row is bold.
 
 | workload | elm | alm-js | alm-wasm | alm-native |
 |---|---|---|---|---|
-| fib 35 | 46.9 ms | 47.0 ms | 46.4 ms | **25.9 ms** |
-| binary-trees d14×60 | 8.3 ms | 8.8 ms | **6.6 ms** | 7.7 ms |
-| list map 1M | 25.7 ms | 10.3 ms | **1.82 ms** | 3.7 ms |
-| list filter 1M | 22.8 ms | 7.9 ms | **2.32 ms** | 4.6 ms |
+| fib 35 | 46.7 ms | 46.9 ms | 46.2 ms | **18.2 ms** |
+| binary-trees d14×60 | 8.3 ms | 8.8 ms | **6.5 ms** | 7.4 ms |
+| list map 1M | 25.7 ms | 10.3 ms | **1.82 ms** | 3.5 ms |
+| list filter 1M | 22.3 ms | 7.9 ms | **2.32 ms** | 4.2 ms |
 | list fold 1M | 13.2 ms | 8.2 ms | **4.3 ms** | 4.7 ms |
-| Dict 100k build+get | 45.5 ms | 29.6 ms | **15.8 ms** | 29.3 ms |
-| mandelbrot 400² | 5.8 ms | **5.6 ms** | 5.7 ms | 7.1 ms |
-| sort 100k ints | 24.9 ms | 9.0 ms | 8.0 ms | **7.0 ms** |
-| float-list sum 1M | 56.0 ms | 22.1 ms | **3.1 ms** | 11.1 ms |
-| list cons + match 500k | 22.5 ms | 20.0 ms | 8.2 ms | **8.1 ms** |
-| list recursion 1k×500 | 8.2 ms | **5.7 ms** | 9.1 ms | 7.4 ms |
-| list append 300k | 21.3 ms | 6.0 ms | 8.9 ms | **5.2 ms** |
-| list of records 300k | 31.4 ms | 9.8 ms | 9.3 ms | **8.8 ms** |
-| list of strings 200k | 23.0 ms | 13.0 ms | 8.6 ms | **6.0 ms** |
-| list foldr cons 500k | 21.5 ms | 10.8 ms | **4.3 ms** | 8.1 ms |
-| list zip/unzip 300k | 61.8 ms | 33.8 ms | 27.0 ms | **9.5 ms** |
-| list sortBy 100k | 69.8 ms | 45.5 ms | 25.9 ms | **24.4 ms** |
-| list search 1k×2000 | 57.2 ms | **10.9 ms** | 15.8 ms | 21.4 ms |
-| list take/drop 300k | 16.1 ms | 4.5 ms | **1.84 ms** | 3.1 ms |
-| list named fns 500k | 43.2 ms | 16.1 ms | 16.3 ms | **5.6 ms** |
-| list filterMap 500k | 37.5 ms | 7.8 ms | 8.0 ms | **5.3 ms** |
-| list of lists 500k | 18.7 ms | 8.4 ms | 5.5 ms | **2.63 ms** |
-| strings 50k | 22.6 ms | 20.0 ms | 20.3 ms | **11.9 ms** |
-| string scanner 20k | 140.8 ms | 74.1 ms | **47.4 ms** | 55.6 ms |
-| Dict String 100k | 84.5 ms | 79.9 ms | 88.4 ms | **63.8 ms** |
-| Set 50k | 124.0 ms | 94.2 ms | 52.2 ms | **44.2 ms** |
-| Array 200k | 87.1 ms | 83.5 ms | 53.4 ms | **39.5 ms** |
-| interpreter d12×300 | 1.87 ms | 1.76 ms | 1.11 ms | **1.03 ms** |
-| records 5k×200 | 113.4 ms | 20.2 ms | **11.1 ms** | 32.2 ms |
-| closures 300k | 55.0 ms | 52.1 ms | 58.4 ms | **30.8 ms** |
-| Maybe/Result 500k | 44.1 ms | **15.7 ms** | 42.3 ms | 31.6 ms |
-| update loop 200k | 77.4 ms | 15.3 ms | **11.1 ms** | 16.4 ms |
-| Json 20k | 37.3 ms | 28.3 ms | 28.2 ms | **22.8 ms** |
-| queens 9 | 2.21 ms | **1.03 ms** | 1.50 ms | 1.60 ms |
+| Dict 100k build+get | 44.6 ms | 28.6 ms | **15.7 ms** | 30.7 ms |
+| mandelbrot 400² | 5.8 ms | 5.6 ms | 5.4 ms | **5.3 ms** |
+| sort 100k ints | 24.8 ms | 8.9 ms | 7.8 ms | **7.0 ms** |
+| float-list sum 1M | 56.0 ms | 22.1 ms | **3.1 ms** | 11.2 ms |
+| list cons + match 500k | 22.2 ms | 19.9 ms | 8.1 ms | **7.4 ms** |
+| list recursion 1k×500 | 8.2 ms | **5.4 ms** | 9.1 ms | 5.8 ms |
+| list append 300k | 21.0 ms | 6.0 ms | 8.7 ms | **4.8 ms** |
+| list of records 300k | 28.8 ms | 9.8 ms | 9.3 ms | **8.6 ms** |
+| list of strings 200k | 21.3 ms | 13.0 ms | 8.6 ms | **5.9 ms** |
+| list foldr cons 500k | 21.3 ms | 10.8 ms | **4.3 ms** | 7.3 ms |
+| list zip/unzip 300k | 61.2 ms | 33.5 ms | 27.0 ms | **9.2 ms** |
+| list sortBy 100k | 69.8 ms | 43.7 ms | 25.3 ms | **23.7 ms** |
+| list search 1k×2000 | 56.5 ms | **10.9 ms** | 15.4 ms | 19.9 ms |
+| list take/drop 300k | 16.1 ms | 4.3 ms | **1.81 ms** | 3.1 ms |
+| list named fns 500k | 42.0 ms | 15.8 ms | 15.5 ms | **5.2 ms** |
+| list filterMap 500k | 35.9 ms | 7.8 ms | 7.7 ms | **4.9 ms** |
+| list of lists 500k | 18.7 ms | 7.8 ms | 5.2 ms | **2.64 ms** |
+| strings 50k | 22.6 ms | 19.7 ms | 19.8 ms | **11.6 ms** |
+| string scanner 20k | 96.6 ms | 71.4 ms | **46.7 ms** | 52.0 ms |
+| Dict String 100k | 81.1 ms | 76.9 ms | 85.5 ms | **60.1 ms** |
+| Set 50k | 120.0 ms | 91.1 ms | 50.9 ms | **42.3 ms** |
+| Array 200k | 84.0 ms | 80.0 ms | 53.4 ms | **39.3 ms** |
+| interpreter d12×300 | 1.87 ms | 1.75 ms | 1.08 ms | **0.99 ms** |
+| records 5k×200 | 113.4 ms | 20.1 ms | **11.0 ms** | 30.1 ms |
+| closures 300k | 54.0 ms | 51.7 ms | 57.5 ms | **29.8 ms** |
+| Maybe/Result 500k | 44.1 ms | **15.6 ms** | 41.5 ms | 29.2 ms |
+| update loop 200k | 76.8 ms | 15.3 ms | **11.1 ms** | 16.4 ms |
+| Json 20k | 37.0 ms | 28.3 ms | 27.7 ms | **21.9 ms** |
+| queens 9 | 2.01 ms | 0.94 ms | 1.47 ms | **0.83 ms** |
 
-Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (1.97x as a
-geometric mean), its wasm-gc on 31 (2.71x) and its native code on 33 (2.79x).
+Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (1.94x as a
+geometric mean), its wasm-gc on 31 (2.68x) and its native code on all of them
+(2.94x).
 A native figure is the time of the whole program less that of one that does
 nothing, both the least of a dozen runs and, for a program of a few
 milliseconds, of fifty with the two run turn about: against a floor taken
@@ -326,17 +327,19 @@ same code.
 The same choice makes walking a list by hand the hard case: the `rest` of
 `x :: rest` is not a pointer that is already there, as it is in elm, but a view
 of the remainder of a chunk. So a function that walks a list is compiled to do
-it without one. It holds the list as a cursor, a chunk and an index, and only
-makes the view where the list is wanted as a value (JavaScript and native). And
+it without one. It holds the list as a cursor, a chunk and a place in it, and
+only makes the view where the list is wanted as a value (JavaScript and native;
+in native code the place is the address of the element, which is read and
+stepped past without the runtime library). And
 `x :: f rest`, where `f` is the function itself and nothing is left to do after
 it, is a loop that fills the chunk the result will be, not a call (all three):
 the textbook `map`, written by hand, runs in constant stack, so on a list of a
 million elements it returns where elm's overflows. `list recursion` is that
-`map`, a `filter` and a `sum`: 1.5x elm on JavaScript, level with it in native
-code, and a tenth slower on wasm-gc.
+`map`, a `filter` and a `sum`: 1.5x elm on JavaScript, 1.4x in native code, and
+a tenth slower on wasm-gc.
 
 The last twelve rows are what a program does when it is not walking a list, and
-there the gap is narrower (1.7x on JavaScript, 1.9x on wasm-gc, 2.1x in native
+there the gap is narrower (1.7x on JavaScript, 1.9x on wasm-gc, 2.2x in native
 code). Records are where it is widest: a record update is an object spread on
 JavaScript, where elm copies the fields in a loop, and a struct copy on
 wasm-gc, which is most of `records` and of `update loop` (a model, a message,
@@ -370,10 +373,26 @@ Allocation was what remained, and is most of what this table gained last: a
 constructor, a tuple or a string is one allocation written in place
 (`binary-trees` went from 13.6 ms to 7.7, `strings` from 27.7 to 11.9), a run
 of `++` makes its string once, and a short string is searched for without the
-set-up a long one earns. It still trails elm on `mandelbrot`, and alm's own
-JavaScript on `list search`, `records`, `Maybe/Result` and `queens`: a walk
-over a list asks the library for each element, and a record or a `Just` is a
-value of 56 bytes whatever it holds.
+set-up a long one earns.
+
+What it gained last is in loops of numbers. A top-level number written out
+(`maxIter = 100`) is that number where it is used. Arithmetic the checker typed
+as `Int` still asks its operands what they are, but the answer it does not
+expect is out of the way (`fib` went from 25.9 ms to 18.2), and a loop's
+counter, which is an Int every time round if it is the first time, is asked
+once, where the loop is entered. A function of Floats is entered on doubles by
+a call that names it. And a loop's new Floats are finished together, after
+everything that reads the old ones. That last is `mandelbrot`, where a turn of
+the loop waits on the turn before: made any earlier, the new `zr` is made
+beside the old and copied over it, and the copy is a fourth step in a wait of
+three. It took 7.1 ms and takes 5.3. The same program in Rust
+(`compute-bench/baseline.py`) takes 6.4 ms from `rustc -O` as the Elm is
+written, with that copy, and 5.2 with the two lines the other way round.
+
+Native code still trails alm's own JavaScript on `list search`, `records`,
+`Maybe/Result`, `update loop` and by a little on `Dict` and `list recursion`:
+`List.member`, `any` and `filter` compare and call through the library, and a
+record or a `Just` is a value of 56 bytes whatever it holds.
 
 Each figure comes from a process of its own, started with a heap that has held
 a couple of million objects. That last part is for elm's benefit: in a process
