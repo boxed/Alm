@@ -221,16 +221,20 @@ each with a `main` that pulls in every module:
 
 | native | full | incremental | no-op |
 |---|---|---|---|
-| terezka/elm-charts | 487 ms | 472 ms | 5 ms |
-| terezka/elm-charts `--dev` | 205 ms | 159 ms | 5 ms |
-| ianmackenzie/elm-geometry | 778 ms | 762 ms | 7 ms |
-| ianmackenzie/elm-geometry `--dev` | 260 ms | 198 ms | 7 ms |
+| terezka/elm-charts | 1291 ms | 1238 ms | 6 ms |
+| terezka/elm-charts `--dev` | 330 ms | 274 ms | 6 ms |
+| ianmackenzie/elm-geometry | 2693 ms | 2704 ms | 6 ms |
+| ianmackenzie/elm-geometry `--dev` | 422 ms | 421 ms | 6 ms |
 
 Nearly all of a native build is LLVM and the linker. Optimization runs over the
 whole program on one thread; turning the result into machine code is then shared
 between up to four, each writing an object file for its share of the functions
 (`ALM_NATIVE_UNITS=n` to choose, `1` for a single object). Every function
 compiles to the same instructions either way. `--dev` skips the optimizer.
+These builds took 487 and 778 ms before the work on how fast native programs
+run ([Runtime](#runtime)): arithmetic, a field read or an allocation done where
+it stands is more for LLVM to optimize than a call to the library, and the
+optimizer is two thirds of the time now.
 
 Bundle sizes for exosphere, pre-minification: alm 3591 KB, elm dev 3312 KB, elm
 `--optimize` 3093 KB — 8% larger than elm's development build here. On a smaller
@@ -275,43 +279,43 @@ row is bold.
 | workload | elm | alm-js | alm-wasm | alm-native |
 |---|---|---|---|---|
 | fib 35 | 46.7 ms | 46.9 ms | 46.2 ms | **18.2 ms** |
-| binary-trees d14×60 | 8.3 ms | 8.8 ms | **6.5 ms** | 7.4 ms |
-| list map 1M | 25.7 ms | 10.3 ms | **1.82 ms** | 3.5 ms |
-| list filter 1M | 22.3 ms | 7.9 ms | **2.32 ms** | 4.2 ms |
-| list fold 1M | 13.2 ms | 8.2 ms | **4.3 ms** | 4.7 ms |
-| Dict 100k build+get | 44.6 ms | 28.6 ms | **15.7 ms** | 30.7 ms |
-| mandelbrot 400² | 5.8 ms | 5.6 ms | 5.4 ms | **5.3 ms** |
+| binary-trees d14×60 | 8.3 ms | 8.8 ms | **6.5 ms** | 7.8 ms |
+| list map 1M | 25.7 ms | 10.3 ms | **1.82 ms** | 2.41 ms |
+| list filter 1M | 22.3 ms | 7.9 ms | **2.32 ms** | 3.4 ms |
+| list fold 1M | 13.2 ms | 8.2 ms | **4.3 ms** | 4.6 ms |
+| Dict 100k build+get | 44.6 ms | 28.6 ms | **15.7 ms** | 29.5 ms |
+| mandelbrot 400² | 5.8 ms | 5.6 ms | 5.4 ms | **5.2 ms** |
 | sort 100k ints | 24.8 ms | 8.9 ms | 7.8 ms | **7.0 ms** |
-| float-list sum 1M | 56.0 ms | 22.1 ms | **3.1 ms** | 11.2 ms |
-| list cons + match 500k | 22.2 ms | 19.9 ms | 8.1 ms | **7.4 ms** |
+| float-list sum 1M | 56.0 ms | 22.1 ms | **3.1 ms** | 9.2 ms |
+| list cons + match 500k | 22.2 ms | 19.9 ms | 8.1 ms | **7.0 ms** |
 | list recursion 1k×500 | 8.2 ms | **5.4 ms** | 9.1 ms | 5.8 ms |
 | list append 300k | 21.0 ms | 6.0 ms | 8.7 ms | **4.8 ms** |
-| list of records 300k | 28.8 ms | 9.8 ms | 9.3 ms | **8.6 ms** |
-| list of strings 200k | 21.3 ms | 13.0 ms | 8.6 ms | **5.9 ms** |
-| list foldr cons 500k | 21.3 ms | 10.8 ms | **4.3 ms** | 7.3 ms |
-| list zip/unzip 300k | 61.2 ms | 33.5 ms | 27.0 ms | **9.2 ms** |
-| list sortBy 100k | 69.8 ms | 43.7 ms | 25.3 ms | **23.7 ms** |
-| list search 1k×2000 | 56.5 ms | **10.9 ms** | 15.4 ms | 19.9 ms |
-| list take/drop 300k | 16.1 ms | 4.3 ms | **1.81 ms** | 3.1 ms |
-| list named fns 500k | 42.0 ms | 15.8 ms | 15.5 ms | **5.2 ms** |
-| list filterMap 500k | 35.9 ms | 7.8 ms | 7.7 ms | **4.9 ms** |
-| list of lists 500k | 18.7 ms | 7.8 ms | 5.2 ms | **2.64 ms** |
-| strings 50k | 22.6 ms | 19.7 ms | 19.8 ms | **11.6 ms** |
-| string scanner 20k | 96.6 ms | 71.4 ms | **46.7 ms** | 52.0 ms |
+| list of records 300k | 28.8 ms | 9.8 ms | 9.3 ms | **5.8 ms** |
+| list of strings 200k | 21.1 ms | 13.0 ms | 6.8 ms | **5.6 ms** |
+| list foldr cons 500k | 21.3 ms | 10.6 ms | **4.3 ms** | 7.1 ms |
+| list zip/unzip 300k | 61.2 ms | 33.5 ms | 27.0 ms | **9.3 ms** |
+| list sortBy 100k | 69.8 ms | 43.7 ms | 25.3 ms | **23.1 ms** |
+| list search 1k×2000 | 56.2 ms | 10.8 ms | 15.4 ms | **10.3 ms** |
+| list take/drop 300k | 16.1 ms | 4.3 ms | **1.81 ms** | 2.98 ms |
+| list named fns 500k | 41.7 ms | 15.8 ms | 15.5 ms | **4.6 ms** |
+| list filterMap 500k | 32.9 ms | 7.8 ms | 7.7 ms | **4.5 ms** |
+| list of lists 500k | 18.3 ms | 7.8 ms | 5.2 ms | **2.01 ms** |
+| strings 50k | 22.6 ms | 19.7 ms | 19.8 ms | **12.1 ms** |
+| string scanner 20k | 96.6 ms | 71.4 ms | **46.7 ms** | 52.1 ms |
 | Dict String 100k | 81.1 ms | 76.9 ms | 85.5 ms | **60.1 ms** |
-| Set 50k | 120.0 ms | 91.1 ms | 50.9 ms | **42.3 ms** |
-| Array 200k | 84.0 ms | 80.0 ms | 53.4 ms | **39.3 ms** |
-| interpreter d12×300 | 1.87 ms | 1.75 ms | 1.08 ms | **0.99 ms** |
-| records 5k×200 | 113.4 ms | 20.1 ms | **11.0 ms** | 30.1 ms |
-| closures 300k | 54.0 ms | 51.7 ms | 57.5 ms | **29.8 ms** |
-| Maybe/Result 500k | 44.1 ms | **15.6 ms** | 41.5 ms | 29.2 ms |
-| update loop 200k | 76.8 ms | 15.3 ms | **11.1 ms** | 16.4 ms |
-| Json 20k | 37.0 ms | 28.3 ms | 27.7 ms | **21.9 ms** |
+| Set 50k | 120.0 ms | 91.1 ms | 50.9 ms | **43.0 ms** |
+| Array 200k | 84.0 ms | 80.0 ms | 53.4 ms | **39.5 ms** |
+| interpreter d12×300 | 1.84 ms | 1.75 ms | 1.08 ms | **0.99 ms** |
+| records 5k×200 | 113.4 ms | 19.5 ms | **10.9 ms** | 15.2 ms |
+| closures 300k | 53.9 ms | 51.7 ms | 57.5 ms | **28.2 ms** |
+| Maybe/Result 500k | 38.5 ms | **15.6 ms** | 41.3 ms | 30.3 ms |
+| update loop 200k | 76.8 ms | 15.3 ms | **10.9 ms** | 13.5 ms |
+| Json 20k | 37.0 ms | 28.3 ms | 27.7 ms | **22.2 ms** |
 | queens 9 | 2.01 ms | 0.94 ms | 1.47 ms | **0.83 ms** |
 
-Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (1.94x as a
-geometric mean), its wasm-gc on 31 (2.68x) and its native code on all of them
-(2.94x).
+Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (1.93x as a
+geometric mean), its wasm-gc on 30 (2.68x) and its native code on all of them
+(3.21x).
 A native figure is the time of the whole program less that of one that does
 nothing, both the least of a dozen runs and, for a program of a few
 milliseconds, of fifty with the two run turn about: against a floor taken
@@ -339,7 +343,7 @@ million elements it returns where elm's overflows. `list recursion` is that
 a tenth slower on wasm-gc.
 
 The last twelve rows are what a program does when it is not walking a list, and
-there the gap is narrower (1.7x on JavaScript, 1.9x on wasm-gc, 2.2x in native
+there the gap is narrower (1.7x on JavaScript, 1.9x on wasm-gc, 2.3x in native
 code). Records are where it is widest: a record update is an object spread on
 JavaScript, where elm copies the fields in a loop, and a struct copy on
 wasm-gc, which is most of `records` and of `update loop` (a model, a message,
@@ -389,10 +393,23 @@ three. It took 7.1 ms and takes 5.3. The same program in Rust
 (`compute-bench/baseline.py`) takes 6.4 ms from `rustc -O` as the Elm is
 written, with that copy, and 5.2 with the two lines the other way round.
 
-Native code still trails alm's own JavaScript on `list search`, `records`,
-`Maybe/Result`, `update loop` and by a little on `Dict` and `list recursion`:
-`List.member`, `any` and `filter` compare and call through the library, and a
-record or a `Just` is a value of 56 bytes whatever it holds.
+Then records, and searching a list. A record was a list of names and values
+that the library made and looked each field up in. It is now its values, in
+order of name, behind a pointer to the names of its type, which every record of
+that type shares. Code that knows the type makes one, copies one with some
+fields new and reads a field where it is, having asked once, for the code that
+follows, whether the record points to those names (one the runtime made, a URL
+say, is given them then); and the room for it is taken from the collector's
+current block without a call. `records` went from 30.1 ms to 15.2,
+`update loop` from 16.4 to 13.5 and `list of records` from 8.6 to 5.8. The
+kernels that call a function on every element (`map`, `filter`, `any`,
+`foldl`, ...) find out once what the function is and how it is called, and
+those that compare (`member`, `maximum`) compare two Ints as the words they
+are: `list search` went from 19.9 ms to 10.3 and `list map` from 3.5 to 2.4.
+
+Native code still trails alm's own JavaScript on `Maybe/Result`, where it
+takes twice as long, and by a little on `Dict` and `list recursion`: a `Just`
+is a value of 56 bytes whatever it holds, made by the library.
 
 Each figure comes from a process of its own, started with a heap that has held
 a couple of million objects. That last part is for elm's benefit: in a process
