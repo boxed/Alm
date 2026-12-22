@@ -2076,21 +2076,74 @@ pub unsafe extern "C" fn rt_cur_norm(xs: u64) -> u64 {
     cur
 }
 
-/// Where the chunk `n` starts in its backing. `0` for the empty list.
-#[no_mangle]
-pub unsafe extern "C" fn rt_cur_off(n: u64) -> u64 {
-    match deref(n) {
-        Value::List { off, .. } => *off as u64,
-        _ => 0,
+// A cursor is three words: the chunk it is in, the address of the element it
+// is at, and the address the chunk's elements end at (the two are the same
+// only for the empty list, where both are 0). Generated code reads the
+// element, steps to the next and goes on to the next chunk itself (`LIST_*`
+// in the code generator), so a chunk and its backing are laid out as it takes
+// them to be: `Value` as C would lay it out, and a `Vec` beginning with the
+// address of its elements. The second is the compiler's to choose, so it is
+// checked here, where a compiler that chose otherwise does not get past, and
+// again by `list_layout_check` when a program starts.
+//
+// The addresses are into the backing's buffer, which they keep alive: the
+// collector takes a pointer into an object, or just past it, for one to it.
+// Nothing moves or frees a buffer that a list has been made of (consing in
+// place writes below where any list starts), so they stay good.
+const _: () = {
+    // The address in a `Vec` with nothing in it is its alignment, and its
+    // other two words are 0.
+    let words: [usize; 3] = unsafe { std::mem::transmute(Vec::<u64>::new()) };
+    assert!(words[0] == std::mem::align_of::<u64>() && words[1] == 0 && words[2] == 0);
+};
+
+/// A chunk and its backing are laid out as generated code takes them to be.
+unsafe fn list_layout_check() {
+    let made = cons(0x33, cons(0x55, nil()));
+    let at = made as *const u8;
+    let data = *(at.add(8) as *const u64) as *const u8;
+    let (off, len) = (*(at.add(16) as *const u32), *(at.add(20) as *const u32));
+    let items = *(data.add(8) as *const u64) as *const u64;
+    if *at != 7
+        || *data != 8
+        || len != 2
+        || *(at.add(24) as *const u64) != nil()
+        || *items.add(off as usize) != 0x33
+        || *items.add(off as usize + 1) != 0x55
+        || rt_cur_off(made) != items.add(off as usize) as u64
+        || rt_cur_end(made) != items.add(off as usize + 2) as u64
+    {
+        crash!("a list is not laid out as generated code expects");
     }
 }
 
-/// Where the chunk `n` ends in its backing. `0` for the empty list.
+/// Where the elements of a chunk are, if `n` is one.
+#[inline]
+unsafe fn chunk_items(n: u64) -> Option<(*const u64, usize, usize)> {
+    match deref(n) {
+        Value::List { data, off, len, .. } => match deref(*data) {
+            Value::LBack { buf, .. } => Some((buf.as_ptr(), *off as usize, *len as usize)),
+            _ => crash!("a list chunk without a backing"),
+        },
+        _ => None,
+    }
+}
+
+/// The address of the first element of the chunk `n`. `0` for the empty list.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cur_off(n: u64) -> u64 {
+    match chunk_items(n) {
+        Some((items, off, _)) => items.add(off) as u64,
+        None => 0,
+    }
+}
+
+/// The address the elements of the chunk `n` end at. `0` for the empty list.
 #[no_mangle]
 pub unsafe extern "C" fn rt_cur_end(n: u64) -> u64 {
-    match deref(n) {
-        Value::List { off, len, .. } => (*off + *len) as u64,
-        _ => 0,
+    match chunk_items(n) {
+        Some((items, off, len)) => items.add(off + len) as u64,
+        None => 0,
     }
 }
 
@@ -2105,14 +2158,8 @@ pub unsafe extern "C" fn rt_cur_next(n: u64) -> u64 {
 
 /// The element a cursor is at.
 #[no_mangle]
-pub unsafe extern "C" fn rt_cur_head(n: u64, o: u64) -> u64 {
-    match deref(n) {
-        Value::List { data, .. } => match deref(*data) {
-            Value::LBack { buf, .. } => buf[o as usize],
-            _ => crash!("head of an empty list"),
-        },
-        _ => crash!("head of an empty list"),
-    }
+pub unsafe extern "C" fn rt_cur_head(_n: u64, o: u64) -> u64 {
+    *(o as *const u64)
 }
 
 /// The list a cursor stands for, as a value: the view that was not built
@@ -2121,7 +2168,8 @@ pub unsafe extern "C" fn rt_cur_head(n: u64, o: u64) -> u64 {
 pub unsafe extern "C" fn rt_cur_list(n: u64, o: u64) -> u64 {
     match deref(n) {
         Value::List { data, off, len, next } => {
-            let o = o as u32;
+            let Some((items, _, _)) = chunk_items(n) else { return n };
+            let o = ((o as usize - items as usize) / 8) as u32;
             if o == *off {
                 n
             } else {
@@ -11857,6 +11905,7 @@ unsafe fn runtime_init() {
     record_layout_check();
     ctor_layout_check();
     closure_layout_check();
+    list_layout_check();
     G_RANDOM_INDEPENDENTSEED
         .set(mk_generator(closure(random_independent_seed_gen as *const (), 1, &[])));
     G_JSOND_STRING.set(mk_decoder(Decoder::Str));

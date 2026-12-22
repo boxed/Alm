@@ -4630,6 +4630,189 @@ main =
 }
 
 #[test]
+fn lists_are_walked_where_their_elements_are() {
+    // Native code walks a list with a cursor that is the address of the
+    // element it is at, reading it and stepping on without the runtime, and
+    // asks the runtime only for the list a cursor stands for. So: walks over
+    // lists of one chunk and of many (consed one at a time onto a shared
+    // tail, appended, with chunks of nothing between), patterns that take
+    // one element, two and a fixed number, a walk that stops early, one that
+    // wants the rest as a list, one that allocates as it goes, two lists
+    // walked together, and `abs`, `min` and `max` of Ints and of what is not.
+    assert_str_prog(
+        "list_cursors",
+        r##"module Test exposing (main)
+
+
+sum : List Int -> Int -> Int
+sum xs acc =
+    case xs of
+        [] ->
+            acc
+
+        x :: rest ->
+            sum rest (acc + x)
+
+
+pairs : List Int -> Int -> Int
+pairs xs acc =
+    case xs of
+        a :: b :: rest ->
+            pairs rest (acc * 3 + a - b)
+
+        [ a ] ->
+            acc * 7 + a
+
+        [] ->
+            acc
+
+
+shape : List Int -> String
+shape xs =
+    case xs of
+        [] ->
+            "none"
+
+        [ a ] ->
+            "one " ++ String.fromInt a
+
+        [ a, b ] ->
+            "two " ++ String.fromInt (a + b)
+
+        [ a, b, c ] ->
+            "three " ++ String.fromInt (a + b + c)
+
+        a :: _ :: _ :: rest ->
+            "more " ++ String.fromInt a ++ "+" ++ String.fromInt (List.length rest)
+
+
+safe : Int -> Int -> List Int -> Bool
+safe col dist placed =
+    case placed of
+        [] ->
+            True
+
+        q :: rest ->
+            q /= col && abs (q - col) /= dist && safe col (dist + 1) rest
+
+
+queens : Int -> Int -> Int -> List Int -> Int
+queens n row col placed =
+    if row == n then
+        1
+
+    else if col >= n then
+        0
+
+    else
+        (if safe col 1 placed then
+            queens n (row + 1) 0 (col :: placed)
+
+         else
+            0
+        )
+            + queens n row (col + 1) placed
+
+
+after : Int -> List Int -> List Int
+after n xs =
+    case xs of
+        [] ->
+            []
+
+        x :: rest ->
+            if x == n then
+                rest
+
+            else
+                after n rest
+
+
+labels : List Int -> List String -> List String
+labels xs acc =
+    case xs of
+        [] ->
+            List.reverse acc
+
+        x :: rest ->
+            labels rest ((String.fromInt x ++ "!") :: acc)
+
+
+dot : List Int -> List Int -> Int -> Int
+dot xs ys acc =
+    case ( xs, ys ) of
+        ( x :: xrest, y :: yrest ) ->
+            dot xrest yrest (acc + x * y)
+
+        _ ->
+            acc
+
+
+doubled : List Int -> List Int
+doubled xs =
+    case xs of
+        [] ->
+            []
+
+        x :: rest ->
+            (x * 2) :: doubled rest
+
+
+consed : Int -> List Int
+consed n =
+    List.foldl (\i acc -> i :: acc) [] (List.range 1 n)
+
+
+chunked : List Int
+chunked =
+    List.concat [ [], [ 1, 2 ], [], [], consed 5, List.filter (\x -> x > 100) [ 1, 2 ], [ 9 ] ] ++ [] ++ List.drop 3 (List.range 1 6) ++ List.take 0 [ 1 ]
+
+
+shared : List (List Int)
+shared =
+    let
+        tail =
+            [ 4, 5, 6 ]
+    in
+    [ 1 :: tail, 2 :: tail, 3 :: 2 :: tail, tail, List.drop 1 tail, 0 :: List.drop 3 tail ]
+
+
+ints : List Int -> String
+ints items =
+    String.join "," (List.map String.fromInt items)
+
+
+floats : List Float -> String
+floats items =
+    String.join "," (List.map String.fromFloat items)
+
+
+terms : List (() -> String)
+terms =
+    [ \_ -> ints [ sum [] 0, sum [ 5 ] 0, sum (List.range 1 100) 0, sum (consed 1000) 0, sum chunked 0, sum (List.range 1 20000) 0 ]
+    , \_ -> ints (List.map (\xs -> sum xs 0) shared) ++ " " ++ ints (List.map (\xs -> pairs xs 1) shared)
+    , \_ -> ints [ pairs [] 1, pairs [ 4 ] 1, pairs [ 4, 9 ] 1, pairs chunked 1, pairs (consed 9) 1, pairs (consed 10) 1 ]
+    , \_ -> String.join "; " (List.map shape [ [], [ 1 ], [ 1, 2 ], [ 1, 2, 3 ], [ 1, 2, 3, 4 ], chunked, consed 3, consed 2 ++ consed 2, List.drop 2 (consed 3) ])
+    , \_ -> ints (List.map (\n -> queens n 0 0 []) [ 1, 2, 3, 4, 5, 6, 7 ])
+    , \_ -> ints (after 3 (consed 6)) ++ " / " ++ ints (after 9 chunked) ++ " / " ++ ints (after 2 chunked) ++ " / " ++ ints (after 77 chunked) ++ " / " ++ ints (after 1 [ 1 ])
+    , \_ -> String.join "" (labels chunked []) ++ " " ++ String.fromInt (List.length (labels (List.range 1 5000) []))
+    , \_ -> ints [ dot [ 1, 2, 3 ] [ 4, 5, 6 ] 0, dot chunked (consed 4) 0, dot [] chunked 0, dot (consed 300) (List.range 1 300) 0 ]
+    , \_ -> ints (doubled chunked) ++ " " ++ ints [ sum (doubled (List.range 1 3000)) 0, List.length (doubled (consed 2500)) ]
+    , \_ -> ints [ abs 5, abs -5, abs 0, min 3 4, min 4 3, min -1 -2, max 3 4, max 4 3, max -1 -2, min 7 7, abs (min -3 (max 2 -9)) ]
+    , \_ -> floats [ abs 2.5, abs -2.5, abs -0.5, min 1.5 2.5, max 1.5 2.5, min 2 1.5, max 2 1.5, min 1.5 2, max -1.5 -2, toFloat (abs -3) / 2 ]
+    , \_ -> String.join "," [ min "b" "a", max "b" "a", String.fromList [ min 'x' 'y', max 'x' 'y' ], Debug.toString (min ( 1, "b" ) ( 1, "a" )), Debug.toString (max [ 1, 2 ] [ 1, 3 ]) ]
+    , \_ -> ints (List.map2 max [ 1, 5, 3 ] [ 4, 2, 3 ]) ++ " " ++ ints (List.map abs [ -1, 2, -3 ]) ++ " " ++ String.fromInt (List.foldl min 99 [ 7, 3, 9 ]) ++ " " ++ floats (List.map2 min [ 1.5, 0 / 0 ] [ 0.5, 1 ])
+    ]
+
+
+main : String
+main =
+    String.join "\n" (List.map (\term -> term ()) terms)
+"##,
+    );
+}
+
+#[test]
 fn function_values_are_called_where_they_can_be() {
     // Native code calls a function value itself where the value is a function
     // nothing was applied to and the call gives it all it takes, makes the

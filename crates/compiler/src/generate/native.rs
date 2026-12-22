@@ -634,6 +634,17 @@ const CLOSURE_TAG: u64 = 11;
 const CLOSURE_FUNC_AT: u64 = 8;
 const CLOSURE_COUNTS_AT: u64 = 16;
 
+/// A list chunk: the byte that says the `Value` is one, and where in it are
+/// its backing, the index of its first element there, how many it has, and
+/// the chunk after it. The backing's elements are at the address its second
+/// word holds. The runtime checks all of this (`list_layout_check`).
+const LIST_TAG: u64 = 7;
+const LIST_DATA_AT: u64 = 8;
+const LIST_OFF_AT: u64 = 16;
+const LIST_LEN_AT: u64 = 20;
+const LIST_NEXT_AT: u64 = 24;
+const LBACK_ITEMS_AT: u64 = 8;
+
 /// A runtime function's return shape.
 enum Ret {
     /// A value word (i64).
@@ -701,6 +712,12 @@ struct Codegen<'ctx> {
     plain_closures: HashMap<String, GlobalValue<'ctx>>,
     /// See `literal`.
     literals: HashMap<String, GlobalValue<'ctx>>,
+    /// Whether a call through a function value and a step of a list cursor
+    /// are done here or left to the runtime: `ALM_NO_INLINE_APPLY` and
+    /// `ALM_NO_INLINE_CURSOR`, for telling which of the two a fault is in
+    /// (and `ALM_ARG_CHECK` sees only the calls the runtime makes).
+    inline_apply: bool,
+    inline_cursor: bool,
 
     // Per-function state.
     cur_fn: Option<FunctionValue<'ctx>>,
@@ -736,6 +753,8 @@ impl<'ctx> Codegen<'ctx> {
             nullaries: HashMap::new(),
             plain_closures: HashMap::new(),
             literals: HashMap::new(),
+            inline_apply: std::env::var_os("ALM_NO_INLINE_APPLY").is_none(),
+            inline_cursor: std::env::var_os("ALM_NO_INLINE_CURSOR").is_none(),
             cur_fn: None,
             locals: HashMap::new(),
             slots: Vec::new(),
@@ -1225,6 +1244,103 @@ impl<'ctx> Codegen<'ctx> {
                     Division::Remainder
                 };
                 Some(self.divide(division, n, by))
+            }
+            // `abs`, `min` and `max` of Ints: a compare and a choice, where a
+            // call was. Of anything else (Floats, and for the last two
+            // whatever can be compared) the runtime's.
+            Expr::CallBuiltin { symbol, args }
+                if matches!(
+                    (symbol.as_str(), args.len()),
+                    ("rtk$Basics$abs", 1) | ("rtk$Basics$min", 2) | ("rtk$Basics$max", 2)
+                ) =>
+            {
+                let function = self.builtin_fn(symbol, args.len());
+                let args = self.gen_all(args)?;
+                let mut both = args[0];
+                for arg in &args[1..] {
+                    both = self.builder.build_and(both, *arg, "both").unwrap();
+                }
+                let low = self.builder.build_and(both, self.i64_t.const_int(1, false), "low").unwrap();
+                let ints = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, low, self.i64_t.const_zero(), "ints")
+                    .unwrap();
+                let quick = self.block("ints");
+                let slow = self.block("others");
+                let done = self.block("chosen");
+                self.builder.build_conditional_branch(ints, quick, slow).unwrap();
+
+                self.builder.position_at_end(quick);
+                let chosen = match symbol.as_str() {
+                    // The word of `-n` is 2 less the word of `n`.
+                    "rtk$Basics$abs" => {
+                        let negative = self
+                            .builder
+                            .build_int_compare(IntPredicate::SLT, args[0], self.i64_t.const_zero(), "negative")
+                            .unwrap();
+                        let negated = self
+                            .builder
+                            .build_int_sub(self.i64_t.const_int(2, false), args[0], "negated")
+                            .unwrap();
+                        self.builder.build_select(negative, negated, args[0], "abs").unwrap()
+                    }
+                    // The words of two Ints are in the order the Ints are.
+                    // `min` is its first argument where that is the lesser,
+                    // `max` its first unless that is the lesser.
+                    "rtk$Basics$min" => {
+                        let less = self
+                            .builder
+                            .build_int_compare(IntPredicate::SLT, args[0], args[1], "less")
+                            .unwrap();
+                        self.builder.build_select(less, args[0], args[1], "min").unwrap()
+                    }
+                    _ => {
+                        let less = self
+                            .builder
+                            .build_int_compare(IntPredicate::SLT, args[0], args[1], "less")
+                            .unwrap();
+                        self.builder.build_select(less, args[1], args[0], "max").unwrap()
+                    }
+                }
+                .into_int_value();
+                self.builder.build_unconditional_branch(done).unwrap();
+
+                self.builder.position_at_end(slow);
+                let metas: Vec<BasicMetadataValueEnum> = args.iter().map(|a| (*a).into()).collect();
+                let called = self
+                    .builder
+                    .build_call(function, &metas, "b")
+                    .unwrap()
+                    .try_as_basic_value()
+                    .left()
+                    .unwrap()
+                    .into_int_value();
+                self.builder.build_unconditional_branch(done).unwrap();
+
+                self.builder.position_at_end(done);
+                let phi = self.builder.build_phi(self.i64_t, "chosen").unwrap();
+                phi.add_incoming(&[(&chosen, quick), (&called, slow)]);
+                Some(phi.as_basic_value().into_int_value())
+            }
+            // A step of a list cursor: a load or two, done here.
+            Expr::CallBuiltin { symbol, args }
+                if self.inline_cursor
+                    && matches!(
+                        symbol.as_str(),
+                        "rt_cur_head" | "rt_cur_next" | "rt_cur_off" | "rt_cur_end" | "rt_cur_norm"
+                    ) =>
+            {
+                let args = self.gen_all(args)?;
+                Some(match symbol.as_str() {
+                    "rt_cur_head" => self.load_at(args[1], 0, self.i64_t, "head"),
+                    "rt_cur_norm" => self.cursor_chunk(args[0]),
+                    "rt_cur_next" => {
+                        let next = self.load_at(args[0], LIST_NEXT_AT, self.i64_t, "next");
+                        self.cursor_chunk(next)
+                    }
+                    "rt_cur_off" => self.cursor_bound(args[0], false),
+                    _ => self.cursor_bound(args[0], true),
+                })
             }
             Expr::CallBuiltin { symbol, args } => {
                 let function = self.builtin_fn(symbol, args.len());
@@ -2089,6 +2205,75 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// What is `at` bytes into the object the value word `of` points to.
+    /// The chunk a cursor over the list `xs` is in: `xs`, unless it is a
+    /// chunk with nothing in it, which is rare enough to ask the runtime
+    /// about. (The count read where `xs` is the empty list is whatever is
+    /// there in the value that is the empty list, and is not used.)
+    fn cursor_chunk(&mut self, xs: IntValue<'ctx>) -> IntValue<'ctx> {
+        let i8_t = self.ctx.i8_type();
+        let tag = self.load_at(xs, 0, i8_t, "tag");
+        let len = self.load_at(xs, LIST_LEN_AT, self.i32_t, "len");
+        let is_chunk = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, tag, i8_t.const_int(LIST_TAG, false), "chunk")
+            .unwrap();
+        let none = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, len, self.i32_t.const_zero(), "none")
+            .unwrap();
+        let empty = self.builder.build_and(is_chunk, none, "empty").unwrap();
+        let from = self.builder.get_insert_block().unwrap();
+        let skip = self.block("skip");
+        let done = self.block("in");
+        self.builder.build_conditional_branch(empty, skip, done).unwrap();
+        self.builder.position_at_end(skip);
+        let norm = self.builtin_fn("rt_cur_norm", 1);
+        let skipped = self
+            .builder
+            .build_call(norm, &[xs.into()], "n")
+            .unwrap()
+            .try_as_basic_value()
+            .left()
+            .unwrap()
+            .into_int_value();
+        self.builder.build_unconditional_branch(done).unwrap();
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.i64_t, "chunk").unwrap();
+        phi.add_incoming(&[(&xs, from), (&skipped, skip)]);
+        phi.as_basic_value().into_int_value()
+    }
+
+    /// The address of the first element of the chunk `n`, or with `end` the
+    /// address its elements end at. 0 where `n` is the empty list.
+    fn cursor_bound(&mut self, n: IntValue<'ctx>, end: bool) -> IntValue<'ctx> {
+        let i8_t = self.ctx.i8_type();
+        let tag = self.load_at(n, 0, i8_t, "tag");
+        let is_chunk = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, tag, i8_t.const_int(LIST_TAG, false), "chunk")
+            .unwrap();
+        let from = self.builder.get_insert_block().unwrap();
+        let look = self.block("items");
+        let done = self.block("bound");
+        self.builder.build_conditional_branch(is_chunk, look, done).unwrap();
+        self.builder.position_at_end(look);
+        let data = self.load_at(n, LIST_DATA_AT, self.i64_t, "data");
+        let items = self.load_at(data, LBACK_ITEMS_AT, self.i64_t, "elements");
+        let mut index = self.load_at(n, LIST_OFF_AT, self.i32_t, "off");
+        if end {
+            let len = self.load_at(n, LIST_LEN_AT, self.i32_t, "len");
+            index = self.builder.build_int_add(index, len, "end").unwrap();
+        }
+        let index = self.builder.build_int_z_extend(index, self.i64_t, "index").unwrap();
+        let bytes = self.builder.build_left_shift(index, self.i64_t.const_int(3, false), "bytes").unwrap();
+        let address = self.builder.build_int_add(items, bytes, "address").unwrap();
+        self.builder.build_unconditional_branch(done).unwrap();
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.i64_t, "bound").unwrap();
+        phi.add_incoming(&[(&self.i64_t.const_zero(), from), (&address, look)]);
+        phi.as_basic_value().into_int_value()
+    }
+
     /// The function `function` with `caps` as the first of its arguments: a
     /// closure that takes the rest.
     fn closure_of(&mut self, function: &str, caps: &[IntValue<'ctx>]) -> IntValue<'ctx> {
@@ -2143,9 +2328,7 @@ impl<'ctx> Codegen<'ctx> {
                 )
             }
         };
-        // `ALM_ARG_CHECK` looks at every argument of every call in the
-        // runtime: a program built to be looked at so calls nothing here.
-        if args.is_empty() || args.len() > 4 || std::env::var("ALM_NO_INLINE_APPLY").is_ok() {
+        if args.is_empty() || args.len() > 4 || !self.inline_apply {
             return through_runtime(self);
         }
         let look = self.block("closure");

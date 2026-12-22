@@ -185,8 +185,8 @@ pub enum Expr {
     },
     /// Unreachable (missing case branch — a compiler bug if ever hit).
     Crash(String),
-    /// A machine word that is not a value: where a list cursor is in its
-    /// chunk. Only ever held in a local or handed to the runtime as one.
+    /// A machine word that is not a value: the address of the element a list
+    /// cursor is at. Only ever held in a local or handed to the runtime as one.
     Word(u64),
     /// A word and a constant, added.
     WordAdd(Box<Expr>, u64),

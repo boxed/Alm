@@ -288,10 +288,11 @@ struct Lowerer<'t> {
     float_args: HashMap<Region, Vec<bool>>,
 }
 
-/// A list held as a cursor: the locals that hold the chunk it is in, the index
-/// of its first element in that chunk's backing, and the index the chunk ends
-/// at. The two indexes are the same only for the empty list. The runtime's
-/// `rt_cur_*` functions are the other half of this.
+/// A list held as a cursor: the locals that hold the chunk it is in, the
+/// address of its first element, and the address the chunk's elements end at.
+/// The two addresses are the same only for the empty list. The runtime's
+/// `rt_cur_*` functions are the other half of this, and what the code
+/// generator makes of a call to one of them.
 #[derive(Clone)]
 struct Cursor {
     n: String,
@@ -622,7 +623,7 @@ impl Lowerer<'_> {
             then: Box::new(then),
             otherwise: Box::new(otherwise),
         };
-        tests.push((Expr::WordAdd(Box::new(local(&cursor.o)), 1), Test::Bind(plus.clone())));
+        tests.push((Expr::WordAdd(Box::new(local(&cursor.o)), 8), Test::Bind(plus.clone())));
         tests.push((
             at_end(builtin("rt_cur_next", vec![local(&cursor.n)]), local(&cursor.n)),
             Test::Bind(n.clone()),
