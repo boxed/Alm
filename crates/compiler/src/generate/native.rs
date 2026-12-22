@@ -548,6 +548,7 @@ fn emit_objects(
 
     let bitcode = module.write_bitcode_to_memory();
     let bitcode: &[u8] = bitcode.as_slice();
+    stages.done("share");
     let objects: Vec<PathBuf> =
         (0..units).map(|unit| build_dir.join(format!("program.{unit}.o"))).collect();
     let (owner, objects_ref) = (&owner, &objects);
@@ -576,8 +577,10 @@ fn emit_objects(
             .collect()
     });
     let mut spent = Spent::default();
+    let mut longest: f64 = 0.0;
     for result in emitted {
         for unit in result? {
+            longest = longest.max(unit.read + unit.optimize + unit.object);
             spent.read += unit.read;
             spent.optimize += unit.optimize;
             spent.object += unit.object;
@@ -585,7 +588,7 @@ fn emit_objects(
     }
     stages.done("units");
     stages.notes.push(format!(
-        "{units} units on {threads} threads, of whose time: read {:.0} ms, optimize {:.0} ms, object {:.0} ms",
+        "{units} units on {threads} threads, of whose time: read {:.0} ms, optimize {:.0} ms, object {:.0} ms; the longest unit {longest:.0} ms",
         spent.read, spent.optimize, spent.object
     ));
     Ok(objects)
@@ -1159,42 +1162,74 @@ impl<'ctx> Codegen<'ctx> {
     /// for the optimizer to go over and the code generator to lay out. Making
     /// a few thousand strings takes a program a fraction of a millisecond.
     fn emit_constants(&mut self, constants: FunctionValue<'ctx>) {
+        /// What is to be made: a string, a constructor without arguments,
+        /// the closure of a function.
+        enum Constant {
+            Text(String),
+            Nullary(String, u32),
+            Plain(String),
+        }
+        let mut wanted: Vec<(Constant, inkwell::values::GlobalValue<'ctx>)> = Vec::new();
+        if self.eager_constants {
+            // In an order that is the same every time: the tables are not.
+            let mut literals: Vec<_> = self.literals.iter().map(|(text, global)| (text.clone(), *global)).collect();
+            literals.sort_by(|a, b| a.0.cmp(&b.0));
+            wanted.extend(literals.into_iter().map(|(text, global)| (Constant::Text(text), global)));
+            let mut nullaries: Vec<_> = self.nullaries.iter().map(|(key, global)| (key.clone(), *global)).collect();
+            nullaries.sort_by(|a, b| a.0.cmp(&b.0));
+            wanted.extend(nullaries.into_iter().map(|((name, index), global)| (Constant::Nullary(name, index), global)));
+            let mut plain: Vec<_> = self.plain_closures.iter().map(|(function, global)| (function.clone(), *global)).collect();
+            plain.sort_by(|a, b| a.0.cmp(&b.0));
+            wanted.extend(plain.into_iter().map(|(function, global)| (Constant::Plain(function), global)));
+        }
+        // A function for every so many of them, and `init.constants` to call
+        // each: all in one, a program's two thousand were a single block
+        // that took the code generator of a `--dev` build as long as the
+        // rest of the object it was in.
+        const TOGETHER: usize = 128;
+        let mut parts = Vec::new();
+        for (i, chunk) in wanted.chunks(TOGETHER).enumerate() {
+            let part = self.module.add_function(
+                &format!("init.constants.{i}"),
+                self.ctx.void_type().fn_type(&[], false),
+                Some(Linkage::Internal),
+            );
+            self.cur_fn = Some(part);
+            let block = self.ctx.append_basic_block(part, "entry");
+            self.builder.position_at_end(block);
+            for (constant, global) in chunk {
+                let null = self.ptr_t.const_null();
+                let made = match constant {
+                    Constant::Text(text) => {
+                        let (ptr, len) = self.string_data(text);
+                        self.call_val("rt_str", &[ptr.into(), self.i64_t.const_int(len, false).into()])
+                    }
+                    Constant::Nullary(name, index) => {
+                        let name_ptr = self.cstring(name);
+                        self.call_val(
+                            "rt_ctor",
+                            &[name_ptr.into(), self.i32c(*index).into(), self.i32c(0).into(), null.into()],
+                        )
+                    }
+                    Constant::Plain(function) => {
+                        let arity = self.arities[function] as u32;
+                        let fn_ptr = self.functions[function].as_global_value().as_pointer_value();
+                        self.call_val(
+                            "rt_closure",
+                            &[fn_ptr.into(), self.i32c(arity).into(), self.i32c(0).into(), null.into()],
+                        )
+                    }
+                };
+                self.builder.build_store(global.as_pointer_value(), made).unwrap();
+            }
+            self.builder.build_return(None).unwrap();
+            parts.push(part);
+        }
         self.cur_fn = Some(constants);
         let block = self.ctx.append_basic_block(constants, "entry");
         self.builder.position_at_end(block);
-        if self.eager_constants {
-            // In an order that is the same every time: the tables are not.
-            let mut literals: Vec<(String, inkwell::values::GlobalValue<'ctx>)> =
-                self.literals.iter().map(|(text, global)| (text.clone(), *global)).collect();
-            literals.sort_by(|a, b| a.0.cmp(&b.0));
-            for (text, global) in literals {
-                let (ptr, len) = self.string_data(&text);
-                let made = self.call_val("rt_str", &[ptr.into(), self.i64_t.const_int(len, false).into()]);
-                self.builder.build_store(global.as_pointer_value(), made).unwrap();
-            }
-            let mut nullaries: Vec<((String, u32), inkwell::values::GlobalValue<'ctx>)> =
-                self.nullaries.iter().map(|(key, global)| (key.clone(), *global)).collect();
-            nullaries.sort_by(|a, b| a.0.cmp(&b.0));
-            for ((name, index), global) in nullaries {
-                let name_ptr = self.cstring(&name);
-                let made = self.call_val(
-                    "rt_ctor",
-                    &[name_ptr.into(), self.i32c(index).into(), self.i32c(0).into(), self.ptr_t.const_null().into()],
-                );
-                self.builder.build_store(global.as_pointer_value(), made).unwrap();
-            }
-            let mut plain: Vec<(String, inkwell::values::GlobalValue<'ctx>)> =
-                self.plain_closures.iter().map(|(function, global)| (function.clone(), *global)).collect();
-            plain.sort_by(|a, b| a.0.cmp(&b.0));
-            for (function, global) in plain {
-                let arity = self.arities[&function] as u32;
-                let fn_ptr = self.functions[&function].as_global_value().as_pointer_value();
-                let made = self.call_val(
-                    "rt_closure",
-                    &[fn_ptr.into(), self.i32c(arity).into(), self.i32c(0).into(), self.ptr_t.const_null().into()],
-                );
-                self.builder.build_store(global.as_pointer_value(), made).unwrap();
-            }
+        for part in parts {
+            self.builder.build_call(part, &[], "").unwrap();
         }
         self.builder.build_return(None).unwrap();
     }
