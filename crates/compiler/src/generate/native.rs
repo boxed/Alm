@@ -79,6 +79,9 @@ pub fn build(program: &Program, output: &Path, opt: OptLevel) -> Result<(), Stri
 
 /// `build`, with a directory that outlives the build for the files every
 /// program is linked with (see `link_inputs`).
+///
+/// A program of any size is generated, optimized and compiled as several
+/// objects at once: see `emit_units`.
 pub fn build_keeping(
     program: &Program,
     output: &Path,
@@ -86,17 +89,41 @@ pub fn build_keeping(
     kept: Option<&Path>,
 ) -> Result<(), String> {
     let mut stages = Stages::start();
-    let context = Context::create();
-    let mut cg = Codegen::new(&context);
-    cg.emit_program(program);
-    stages.done("emit");
+    LlvmTarget::initialize_native(&InitializationConfig::default())?;
 
-    cg.module
-        .verify()
-        .map_err(|e| format!("internal error: generated invalid LLVM IR:\n{}", e))?;
-    stages.done("verify");
+    let build_dir = output.with_extension("build");
+    std::fs::create_dir_all(&build_dir)
+        .map_err(|e| format!("could not create {}: {}", build_dir.display(), e))?;
+    // The build dir only holds transient link inputs (runtime archive, regex
+    // object, program objects) — the final binary is written straight to
+    // `output`. Remove it when the build ends, on success or error, so
+    // repeated builds don't accumulate ~7MB apiece. ALM_DUMP_IR keeps it so the
+    // dumped `program.ll` (and the rest) survive for inspection.
+    let _cleanup = BuildDirGuard {
+        dir: build_dir.clone(),
+        keep: std::env::var_os("ALM_DUMP_IR").is_some()
+            || std::env::var_os("ALM_DUMP_IR_PRE").is_some(),
+    };
 
-    finish(&cg.module, &context, output, opt, kept, &mut stages)
+    // With the runtime's bitcode merged in (`ALM_MERGE_RUNTIME`) there is
+    // one module, the program and the runtime, and it stays whole.
+    let merge_runtime = std::env::var("ALM_MERGE_RUNTIME").is_ok();
+    let plan = Plan::of(program, merge_runtime);
+    stages.done("plan");
+    let objects = if plan.units > 1 {
+        emit_units(program, &plan, opt, &build_dir, &mut stages)?
+    } else {
+        let context = Context::create();
+        let mut cg = Codegen::new(&context, 0, 1);
+        cg.emit_program(program, &plan);
+        stages.done("emit");
+        cg.module
+            .verify()
+            .map_err(|e| format!("internal error: generated invalid LLVM IR:\n{}", e))?;
+        stages.done("verify");
+        vec![emit_whole(&cg.module, &context, opt, merge_runtime, &build_dir, &mut stages)?]
+    };
+    link(&objects, &build_dir, output, kept, &mut stages)
 }
 
 /// `ALM_TIMING`: how long each stage of a native build took. Nearly all of a
@@ -135,38 +162,22 @@ impl Drop for Stages {
     }
 }
 
-/// Shared back half of the native build: pick the host target machine, merge
-/// the runtime bitcode for cross-module inlining, run the optimizer, emit an
-/// object, and link it against the runtime.
-pub(crate) fn finish<'ctx>(
+/// A program that is one module, as one object: the runtime's bitcode
+/// merged in for cross-module inlining if that was asked for, the optimizer,
+/// and the object written. Where the object is.
+fn emit_whole<'ctx>(
     module: &Module<'ctx>,
     context: &'ctx Context,
-    output: &Path,
     opt: OptLevel,
-    kept: Option<&Path>,
+    merge_runtime: bool,
+    build_dir: &Path,
     stages: &mut Stages,
-) -> Result<(), String> {
-    LlvmTarget::initialize_native(&InitializationConfig::default())?;
+) -> Result<PathBuf, String> {
     let (triple, machine) = host_machine(opt)?;
     module.set_triple(&triple);
     module
         .set_data_layout(&machine.get_target_data().get_data_layout());
     stages.done("target");
-
-
-    let build_dir = output.with_extension("build");
-    std::fs::create_dir_all(&build_dir)
-        .map_err(|e| format!("could not create {}: {}", build_dir.display(), e))?;
-    // The build dir only holds transient link inputs (runtime archive, regex
-    // object, program object, bitcode) — the final binary is written straight
-    // to `output`. Remove it when the build ends, on success or error, so
-    // repeated builds don't accumulate ~7MB apiece. ALM_DUMP_IR keeps it so the
-    // dumped `program.ll` (and the rest) survive for inspection.
-    let _cleanup = BuildDirGuard {
-        dir: build_dir.clone(),
-        keep: std::env::var_os("ALM_DUMP_IR").is_some()
-            || std::env::var_os("ALM_DUMP_IR_PRE").is_some(),
-    };
 
     // The pure generated IR, before the runtime is merged in and before LLVM
     // optimizes — so it shows exactly what the typed backend emitted, with no
@@ -197,7 +208,6 @@ pub(crate) fn finish<'ctx>(
     // ALM_MERGE_RUNTIME=1 re-enables the merge for perf experiments; the parse
     // and relinkage below are only needed for it, so the default (unmerged)
     // build skips them entirely.
-    let merge_runtime = std::env::var("ALM_MERGE_RUNTIME").is_ok();
     if merge_runtime {
         let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(
             RUNTIME_BC,
@@ -247,10 +257,30 @@ pub(crate) fn finish<'ctx>(
         let _ = module.print_to_file(build_dir.join("program.merged.ll"));
     }
 
-    let objects = emit_objects(module, context, &machine, opt, &build_dir, stages)?;
+    optimize(module, context, &machine, opt)?;
+    stages.done("optimize");
+    if std::env::var_os("ALM_DUMP_IR").is_some() {
+        let _ = module.print_to_file(build_dir.join("program.ll"));
+    }
+    let object = build_dir.join("program.o");
+    machine
+        .write_to_file(module, FileType::Object, &object)
+        .map_err(|e| e.to_string())?;
+    stages.done("object");
+    Ok(object)
+}
 
+/// The objects of a program and what every program is linked with
+/// (`link_inputs`), made the executable at `output`.
+fn link(
+    objects: &[PathBuf],
+    build_dir: &Path,
+    output: &Path,
+    kept: Option<&Path>,
+    stages: &mut Stages,
+) -> Result<(), String> {
     // The C compiler driver is used purely as a linker — no C is compiled.
-    let inputs = link_inputs(&build_dir, kept)?;
+    let inputs = link_inputs(build_dir, kept)?;
     let mut args: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     args.extend(inputs.iter().map(PathBuf::as_path));
     // macOS has all of these in libSystem, which `cc` always links. Elsewhere
@@ -364,23 +394,81 @@ fn host_machine(opt: OptLevel) -> Result<(inkwell::targets::TargetTriple, Target
     Ok((triple, machine))
 }
 
-/// How many instructions, as the generator wrote them, a share of a module
-/// has at least: below this, reading the module in again costs a thread more
-/// than optimizing the instructions and selecting machine code for them.
-const UNIT_FLOOR: usize = 4_000;
+/// How much of a program, by `weight`, an object has at least: below this,
+/// what a thread spends on setting itself up (a module of its own, with
+/// everything declared that the others define) is more than it saves.
+const UNIT_FLOOR: usize = 1_500;
 
-/// The most shares a module is divided in. How many depends on the program
+/// The most objects a program is divided in. How many depends on the program
 /// and on nothing else, so that it is built the same on any machine; how many
 /// are worked on at once is up to the machine (`job_threads`).
 const UNIT_MOST: usize = 8;
 
-/// A function the generator writes for itself (`Codegen::helper`, `alloc`)
-/// is called by this name. Each object has its own copy.
-const HELPER: &[u8] = b"alm.";
+/// How much there is of an expression: the expressions it is made of, one
+/// by one. It is what a program is shared out between objects by, so all it
+/// has to say is which of two functions is the larger, roughly.
+fn weight(expr: &Expr) -> usize {
+    1 + expr.children().into_iter().map(weight).sum::<usize>()
+}
 
-/// And one by this name is a sequence written once that is to end up in
-/// place wherever it is called, but only after the optimizer has been over
-/// the program: see `optimize`.
+/// Which object each part of a program goes in: every function, and the
+/// function that works out each top-level value. The parts are taken in the
+/// order the program has them, a run of them to each object, the runs about
+/// the same `weight`.
+///
+/// It is decided here, before any code is generated, because each object is
+/// generated by the thread that goes on to optimize and compile it
+/// (`emit_units`): that thread has to know what is its own.
+struct Plan {
+    units: usize,
+    /// The `weight` of the whole program.
+    weight: usize,
+    /// The object of each of `Program::functions`.
+    functions: Vec<usize>,
+    /// The object of the initializer of each of `Program::values`.
+    values: Vec<usize>,
+}
+
+impl Plan {
+    /// `whole`: the program is to be one object whatever its size.
+    /// `ALM_NATIVE_UNITS` sets the number of objects (`1`: one).
+    fn of(program: &Program, whole: bool) -> Plan {
+        let weights: Vec<usize> = program
+            .functions
+            .iter()
+            .map(|function| function.params.len() + weight(&function.body))
+            .chain(program.values.iter().map(|value| weight(&value.body)))
+            .collect();
+        let total: usize = weights.iter().sum();
+        let units = std::env::var("ALM_NATIVE_UNITS")
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| (total / UNIT_FLOOR).clamp(1, UNIT_MOST))
+            .min(weights.len().max(1));
+        let units = if whole { 1 } else { units };
+        let share = total / units + 1;
+        let (mut unit, mut filled) = (0, 0);
+        let mut owner: Vec<usize> = weights
+            .iter()
+            .map(|weight| {
+                if filled >= share && unit + 1 < units {
+                    unit += 1;
+                    filled = 0;
+                }
+                filled += weight;
+                unit
+            })
+            .collect();
+        let values = owner.split_off(program.functions.len());
+        Plan { units: unit + 1, weight: total, functions: owner, values }
+    }
+}
+
+/// A function the generator writes for itself (`Codegen::helper`, `alloc`)
+/// is `internal`, and each object has its own copy. One by this name is a
+/// sequence written once that is to end up in place wherever it is called,
+/// but only after the optimizer has been over the program: see `optimize`.
 const LATE: &[u8] = b"alm.late.";
 
 /// What runs after LLVM's own pipeline in an optimized build, once the
@@ -420,138 +508,46 @@ fn optimize(module: &Module, context: &Context, machine: &TargetMachine, opt: Op
     Ok(())
 }
 
-/// Optimize the module and turn it into object files, and say where they
-/// are.
+/// A program as several objects, and where they are.
 ///
-/// Nearly all of a native build is this, and nearly all of this takes one
-/// function at a time: so a module of any size is shared out between
-/// threads, a run of its functions to each, and each share is optimized and
-/// compiled by itself. LLVM keeps a module and everything in it to one
-/// thread, so each thread reads its own copy from bitcode and takes out of
-/// it every function that is not its to emit, leaving a declaration: a
-/// reference to it is then a reference to the object that does emit it. A
-/// definition local to the module (`internal`, `private`) has to become
-/// visible to the other objects first: hidden, so no further than that.
+/// Nearly all of a native build is LLVM, and nearly all of that takes one
+/// function at a time: so a program of any size is shared out between
+/// threads (`Plan`), and each generates its share as a module of its own,
+/// optimizes it and compiles it. LLVM keeps a module and everything in it to
+/// one thread, which is why a share is a module from the start: what the
+/// others define is declared in it, and a reference to it is then a
+/// reference to the object that does define it. So what would be local to a
+/// program that is one module (`internal`) is visible between its objects
+/// here, hidden so no further than that; and what a record is told by, the
+/// array of its fields' names, is one array whichever objects mention it
+/// (`Codegen::shape`).
 ///
 /// What is given up is what the optimizer does between two functions that
-/// are now in different shares, which is to put one inside the other. For
+/// are now in different objects, which is to put one inside the other. For
 /// what this generator writes that is very little: the 34 programs of
 /// `compute-bench`, each cut in four, ran 0.2% more instructions. The
 /// functions that are written to be inlined, the generator's own helpers
-/// (`HELPER`), are in every share.
+/// (`Codegen::helper`), are in every object.
 ///
-/// (The optimizer used to run once over the whole module, before this, on
-/// one thread: two thirds of a build.)
+/// (A module used to be generated whole, written out as bitcode and read
+/// back by each thread, which took out of it what was not its own: reading
+/// it was half of what a thread did in a `--dev` build, and every thread
+/// held the whole program.)
 ///
-/// `ALM_NATIVE_UNITS` sets the number of shares (`1`: the module as it is).
-/// `ALM_DUMP_IR` leaves the optimized module beside its object, as
-/// `program.ll`, or `program.<n>.ll` for each share.
-fn emit_objects(
-    module: &Module,
-    context: &Context,
-    machine: &TargetMachine,
+/// `ALM_DUMP_IR` leaves each optimized module beside its object, as
+/// `program.<n>.ll`; `ALM_DUMP_IR_PRE` each as it was generated, as
+/// `program.<n>.pre.ll`.
+fn emit_units(
+    program: &Program,
+    plan: &Plan,
     opt: OptLevel,
     build_dir: &Path,
     stages: &mut Stages,
 ) -> Result<Vec<PathBuf>, String> {
-    // Every function with a body that is not a helper, and how many
-    // instructions it has.
-    let mut sizes: Vec<(Vec<u8>, usize)> = Vec::new();
-    // With the runtime's bitcode merged in (`ALM_MERGE_RUNTIME`) the module
-    // holds bodies that are there to be inlined and not emitted, and local
-    // definitions with the names the runtime library has for its own. That
-    // module stays whole.
-    let mut whole = false;
-    for function in module.get_functions() {
-        if function.count_basic_blocks() == 0 {
-            continue;
-        }
-        whole |= function.get_linkage() == Linkage::AvailableExternally;
-        if function.get_name().to_bytes().starts_with(HELPER) {
-            continue;
-        }
-        let mut size = 0;
-        for block in function.get_basic_blocks() {
-            let mut next = block.get_first_instruction();
-            while let Some(instruction) = next {
-                size += 1;
-                next = instruction.get_next_instruction();
-            }
-        }
-        sizes.push((function.get_name().to_bytes().to_vec(), size));
-    }
-    // So does one with a global LLVM gives a meaning of its own
-    // (`llvm.global_ctors`, `llvm.used`): those have a linkage that cannot be
-    // changed, and no single object they belong in. The generator makes none.
-    whole |= module.get_globals().any(|global| global.get_name().to_bytes().starts_with(b"llvm."));
-    let total: usize = sizes.iter().map(|(_, size)| size).sum();
-    let units = std::env::var("ALM_NATIVE_UNITS")
-        .ok()
-        .and_then(|text| text.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| (total / UNIT_FLOOR).clamp(1, UNIT_MOST))
-        .min(sizes.len().max(1));
-    let dump = std::env::var_os("ALM_DUMP_IR").is_some();
-    if units <= 1 || whole {
-        optimize(module, context, machine, opt)?;
-        stages.done("optimize");
-        if dump {
-            let _ = module.print_to_file(build_dir.join("program.ll"));
-        }
-        let object = build_dir.join("program.o");
-        machine
-            .write_to_file(module, FileType::Object, &object)
-            .map_err(|e| e.to_string())?;
-        stages.done("object");
-        return Ok(vec![object]);
-    }
-
-    // What was local to the module is now shared between objects, but for
-    // the helpers, which every object has for itself.
-    let local = |linkage: Linkage| matches!(linkage, Linkage::Internal | Linkage::Private);
-    for function in module.get_functions() {
-        if function.count_basic_blocks() > 0
-            && local(function.get_linkage())
-            && !function.get_name().to_bytes().starts_with(HELPER)
-        {
-            function.set_linkage(Linkage::External);
-            function.as_global_value().set_visibility(inkwell::GlobalVisibility::Hidden);
-        }
-    }
-    for (at, global) in module.get_globals().enumerate() {
-        if global.is_declaration() || !local(global.get_linkage()) {
-            continue;
-        }
-        // A private global's name was never a symbol, and it may have none.
-        if global.get_linkage() == Linkage::Private {
-            global.set_name(&format!("alm.local.{at}"));
-        }
-        global.set_linkage(Linkage::External);
-        global.set_visibility(inkwell::GlobalVisibility::Hidden);
-    }
-
-    // Functions in the order the module has them, a run of them to each
-    // object, the runs about the same size.
-    let share = total / units + 1;
-    let mut owner: std::collections::HashMap<Vec<u8>, usize> =
-        std::collections::HashMap::with_capacity(sizes.len());
-    let (mut unit, mut filled) = (0, 0);
-    for (name, size) in sizes {
-        if filled >= share && unit + 1 < units {
-            unit += 1;
-            filled = 0;
-        }
-        filled += size;
-        owner.insert(name, unit);
-    }
-    let units = unit + 1;
-
-    let bitcode = module.write_bitcode_to_memory();
-    let bitcode: &[u8] = bitcode.as_slice();
-    stages.done("share");
+    let units = plan.units;
     let objects: Vec<PathBuf> =
         (0..units).map(|unit| build_dir.join(format!("program.{unit}.o"))).collect();
-    let (owner, objects_ref) = (&owner, &objects);
+    let objects_ref = &objects;
     // Each thread takes the next share nobody has taken.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let next = &next;
@@ -566,7 +562,7 @@ fn emit_objects(
                         if unit >= units {
                             return Ok(spent);
                         }
-                        spent.push(emit_unit(bitcode, unit, owner, opt, &objects_ref[unit], dump)?);
+                        spent.push(emit_unit(program, plan, unit, opt, &objects_ref[unit])?);
                     }
                 })
             })
@@ -578,43 +574,38 @@ fn emit_objects(
     });
     let mut spent = Spent::default();
     let mut longest: f64 = 0.0;
+    let mut each = Vec::new();
     for result in emitted {
         for unit in result? {
-            longest = longest.max(unit.read + unit.optimize + unit.object);
-            spent.read += unit.read;
+            each.push(format!("{:.0}+{:.0}+{:.0}", unit.emit, unit.optimize, unit.object));
+            longest = longest.max(unit.emit + unit.optimize + unit.object);
+            spent.emit += unit.emit;
             spent.optimize += unit.optimize;
             spent.object += unit.object;
         }
     }
     stages.done("units");
+    if std::env::var_os("ALM_UNIT_TIMING").is_some() {
+        stages.notes.push(each.join(" "));
+    }
     stages.notes.push(format!(
-        "{units} units on {threads} threads, of whose time: read {:.0} ms, optimize {:.0} ms, object {:.0} ms; the longest unit {longest:.0} ms",
-        spent.read, spent.optimize, spent.object
+        "{units} units (of a weight of {}) on {threads} threads, of whose time: emit {:.0} ms, optimize {:.0} ms, object {:.0} ms; the longest unit {longest:.0} ms",
+        plan.weight, spent.emit, spent.optimize, spent.object
     ));
     Ok(objects)
 }
 
-/// What a thread spent on a share of the module, in milliseconds: reading
-/// the module and taking out what is not its own, optimizing, and writing
-/// the object.
+/// What a thread spent on a share of the program, in milliseconds:
+/// generating it, optimizing, and writing the object.
 #[derive(Default)]
 struct Spent {
-    read: f64,
+    emit: f64,
     optimize: f64,
     object: f64,
 }
 
-/// One share of `emit_objects`: the object for the functions `owner` gives
-/// to `unit`. Everything that is not a function, the globals, goes in the
-/// first.
-fn emit_unit(
-    bitcode: &[u8],
-    unit: usize,
-    owner: &std::collections::HashMap<Vec<u8>, usize>,
-    opt: OptLevel,
-    object: &Path,
-    dump: bool,
-) -> Result<Spent, String> {
+/// One share of `emit_units`: the object for what `plan` gives to `unit`.
+fn emit_unit(program: &Program, plan: &Plan, unit: usize, opt: OptLevel, object: &Path) -> Result<Spent, String> {
     let mut since = std::time::Instant::now();
     let mut lap = || {
         let now = std::time::Instant::now();
@@ -624,62 +615,39 @@ fn emit_unit(
     };
     let mut spent = Spent::default();
     let context = Context::create();
-    let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(bitcode, "unit");
-    let module = Module::parse_bitcode_from_buffer(&buffer, &context)
-        .map_err(|e| format!("could not read the module back: {e}"))?;
-    // A function that is another object's to emit is reduced to its
-    // declaration. Marking it `available_externally` would be enough to keep
-    // it out of the object, but not out of the way: every pass would still
-    // be run over it.
-    let others: Vec<FunctionValue> = module
-        .get_functions()
-        .filter(|function| {
-            function.count_basic_blocks() > 0
-                && owner.get(function.get_name().to_bytes()).is_some_and(|&its| its != unit)
-        })
-        .collect();
-    for function in others {
-        let name = function.get_name().to_string_lossy().into_owned();
-        let declared = module.add_function("alm.declared", function.get_type(), Some(Linkage::External));
-        declared.set_call_conventions(function.get_call_conventions());
-        // What the generator said of the function is what a call to it is
-        // compiled against, in this object as in the one that emits it.
-        let places = [AttributeLoc::Function, AttributeLoc::Return]
-            .into_iter()
-            .chain((0..function.count_params()).map(AttributeLoc::Param));
-        for place in places {
-            for attribute in function.attributes(place) {
-                declared.add_attribute(place, attribute);
-            }
-        }
-        declared
-            .as_global_value()
-            .set_visibility(function.as_global_value().get_visibility());
-        function.replace_all_uses_with(declared);
-        // Safe: nothing refers to `function` any more — every use has just
-        // moved to `declared` — and it is not used again here.
-        unsafe { function.delete() };
-        declared.as_global_value().set_name(&name);
+    let mut cg = Codegen::new(&context, unit, plan.units);
+    cg.emit_program(program, plan);
+    let module = &cg.module;
+    module
+        .verify()
+        .map_err(|e| format!("internal error: generated invalid LLVM IR:\n{}", e))?;
+    let (triple, machine) = host_machine(opt)?;
+    module.set_triple(&triple);
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    if std::env::var_os("ALM_DUMP_IR_PRE").is_some() {
+        let _ = module.print_to_file(object.with_extension("pre.ll"));
     }
-    if unit != 0 {
-        for global in module.get_globals() {
-            if !global.is_declaration() {
-                global.set_linkage(Linkage::AvailableExternally);
-            }
-        }
-    }
-    let (_, machine) = host_machine(opt)?;
-    spent.read = lap();
-    optimize(&module, &context, &machine, opt)?;
+    spent.emit = lap();
+    optimize(module, &context, &machine, opt)?;
     spent.optimize = lap();
-    if dump {
+    if std::env::var_os("ALM_DUMP_IR").is_some() {
         let _ = module.print_to_file(object.with_extension("ll"));
     }
     machine
-        .write_to_file(&module, FileType::Object, object)
+        .write_to_file(module, FileType::Object, object)
         .map_err(|e| e.to_string())?;
     spent.object = lap();
     Ok(spent)
+}
+
+/// The name of the function that makes the constants of one of a program's
+/// objects (`Codegen::emit_constants`).
+fn constants_of(unit: usize, units: usize) -> String {
+    if units > 1 {
+        format!("init.constants.of.{unit}")
+    } else {
+        "init.constants".to_string()
+    }
 }
 
 /// Removes the transient build dir when the build ends (success or error),
@@ -837,6 +805,10 @@ impl<'ctx> Known<'ctx> {
 struct Codegen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
+    /// Which of the program's objects this is the module of, and how many
+    /// there are (`Plan`): one, for a program that is a single module.
+    unit: usize,
+    units: usize,
     builder: Builder<'ctx>,
     /// A second builder kept at the current function's entry block, so all
     /// `alloca`s land there and never grow the stack inside a tail loop.
@@ -881,6 +853,8 @@ struct Codegen<'ctx> {
     /// The names of the fields of each shape of record the program makes, in
     /// order: a constant array that every record of the shape points to.
     shapes: HashMap<Vec<String>, PointerValue<'ctx>>,
+    /// See `field_name`.
+    field_names: HashMap<String, PointerValue<'ctx>>,
     /// The function that allocates (`alloc`), once there is one, and whether
     /// records are made and read here at all (`ALM_NO_INLINE_RECORD`).
     alloc_fn: Option<FunctionValue<'ctx>>,
@@ -918,12 +892,14 @@ struct Codegen<'ctx> {
 }
 
 impl<'ctx> Codegen<'ctx> {
-    fn new(ctx: &'ctx Context) -> Self {
+    fn new(ctx: &'ctx Context, unit: usize, units: usize) -> Self {
         let module = ctx.create_module("alm");
         let ptr_t = ctx.ptr_type(AddressSpace::default());
         let mut cg = Codegen {
             ctx,
             module,
+            unit,
+            units,
             builder: ctx.create_builder(),
             entry_builder: ctx.create_builder(),
             ptr_t,
@@ -948,6 +924,7 @@ impl<'ctx> Codegen<'ctx> {
             steady: HashSet::new(),
             steady_loops: std::env::var_os("ALM_NO_STEADY_INTS").is_none(),
             shapes: HashMap::new(),
+            field_names: HashMap::new(),
             alloc_fn: None,
             helpers: HashMap::new(),
             helping: false,
@@ -1075,7 +1052,26 @@ impl<'ctx> Codegen<'ctx> {
 
     // MODULE ASSEMBLY
 
-    fn emit_program(&mut self, program: &Program) {
+    /// Something that would be local to the program (`internal`) but that
+    /// more than one of its objects mentions, when it is in several: one
+    /// defines it and the others declare it, and it is seen that far and no
+    /// further.
+    fn among_units(&self, value: GlobalValue<'ctx>) {
+        if self.units > 1 {
+            value.set_linkage(Linkage::External);
+            value.set_visibility(inkwell::GlobalVisibility::Hidden);
+        } else {
+            value.set_linkage(Linkage::Internal);
+        }
+    }
+
+    /// The module of the program, or of this object's share of it (`plan`):
+    /// everything the program has is declared, and what is this object's is
+    /// defined. The first object has what there is one of besides: the
+    /// top-level values and the two functions the runtime starts a program
+    /// by.
+    fn emit_program(&mut self, program: &Program, plan: &Plan) {
+        let shared = self.units > 1;
         for f in &program.functions {
             self.arities.insert(f.name.clone(), f.params.len());
         }
@@ -1088,6 +1084,9 @@ impl<'ctx> Codegen<'ctx> {
             let fv = self
                 .module
                 .add_function(&f.name, fn_type, Some(Linkage::External));
+            if shared {
+                fv.as_global_value().set_visibility(inkwell::GlobalVisibility::Hidden);
+            }
             self.functions.insert(f.name.clone(), fv);
         }
         // And for a function that does arithmetic on a parameter that is a
@@ -1109,8 +1108,9 @@ impl<'ctx> Codegen<'ctx> {
                 let fv = self.module.add_function(
                     &format!("{}$$double", f.name),
                     self.i64_t.fn_type(&params, false),
-                    Some(Linkage::Internal),
+                    None,
                 );
+                self.among_units(fv.as_global_value());
                 self.workers.insert(f.name.clone(), (fv, doubles));
             }
         }
@@ -1118,35 +1118,45 @@ impl<'ctx> Codegen<'ctx> {
         // Declare the globals holding zero-argument top-level values.
         for value in &program.values {
             let g = self.module.add_global(self.i64_t, None, &value.name);
-            g.set_initializer(&self.i64_t.const_zero());
-            g.set_linkage(Linkage::Internal);
+            if self.unit == 0 {
+                g.set_initializer(&self.i64_t.const_zero());
+            }
+            self.among_units(g);
             self.globals.insert(value.name.clone(), g);
         }
 
-        for f in &program.functions {
-            self.emit_function(f);
+        for (f, unit) in program.functions.iter().zip(&plan.functions) {
+            if *unit == self.unit {
+                self.emit_function(f);
+            }
         }
 
-        // Each global value initializes in its own function.
+        // Each global value initializes in its own function, which the
+        // first object calls, whichever object has it.
         let mut init_fns = Vec::new();
         for (i, value) in program.values.iter().enumerate() {
-            let name = format!("init.{}", i);
-            let fv = self.module.add_function(
-                &name,
-                self.i64_t.fn_type(&[], false),
-                Some(Linkage::Internal),
-            );
-            self.emit_body(fv, &value.body, &[], 0, false, &[], None);
+            let mine = plan.values[i] == self.unit;
+            if !mine && self.unit != 0 {
+                continue;
+            }
+            let fv = self.module.add_function(&format!("init.{}", i), self.i64_t.fn_type(&[], false), None);
+            self.among_units(fv.as_global_value());
+            if mine {
+                self.emit_body(fv, &value.body, &[], 0, false, &[], None);
+            }
             init_fns.push((fv, value.name.clone()));
         }
 
         let constants = self.module.add_function(
-            "init.constants",
+            &constants_of(self.unit, self.units),
             self.ctx.void_type().fn_type(&[], false),
-            Some(Linkage::Internal),
+            None,
         );
-        self.emit_init(constants, &init_fns);
-        self.emit_main(program.main.as_deref());
+        self.among_units(constants.as_global_value());
+        if self.unit == 0 {
+            self.emit_init(constants, &init_fns);
+            self.emit_main(program.main.as_deref());
+        }
         self.emit_constants(constants);
     }
 
@@ -1155,6 +1165,10 @@ impl<'ctx> Codegen<'ctx> {
     /// each function that is passed around having captured nothing. A use of
     /// one is then a read of the global it is kept in, which the collector
     /// scans as a root.
+    ///
+    /// A program in several objects has such a function in each
+    /// (`constants_of`), for the constants that object mentions: each object
+    /// has its own `"px"`, which nothing can tell from another's.
     ///
     /// Each used to be made where it was first come to, so that every use
     /// asked first whether it had been: a load, a test and two more blocks
@@ -1234,9 +1248,9 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.build_return(None).unwrap();
     }
 
-    /// `alm_init` makes the program's constants (`emit_constants`), then
-    /// runs each global value's initializer in order and stores the result
-    /// into its global.
+    /// `alm_init` makes the program's constants (`emit_constants`), every
+    /// object's, then runs each global value's initializer in order and
+    /// stores the result into its global.
     fn emit_init(&mut self, constants: FunctionValue<'ctx>, inits: &[(FunctionValue<'ctx>, String)]) {
         let fv = self.module.add_function(
             "alm_init",
@@ -1246,6 +1260,15 @@ impl<'ctx> Codegen<'ctx> {
         let block = self.ctx.append_basic_block(fv, "entry");
         self.builder.position_at_end(block);
         self.builder.build_call(constants, &[], "").unwrap();
+        for unit in 1..self.units {
+            let theirs = self.module.add_function(
+                &constants_of(unit, self.units),
+                self.ctx.void_type().fn_type(&[], false),
+                None,
+            );
+            self.among_units(theirs.as_global_value());
+            self.builder.build_call(theirs, &[], "").unwrap();
+        }
         for (init_fn, global_name) in inits {
             let value = self
                 .builder
@@ -1531,7 +1554,7 @@ impl<'ctx> Codegen<'ctx> {
     /// `record`, whose type gives it the fields `shape` names, as a record
     /// of that shape (see the runtime's `rt_record_adopt`): asked of it once,
     /// and known from there on.
-    fn shaped(&mut self, record: IntValue<'ctx>, shape: &[crate::data::Name]) -> PointerValue<'ctx> {
+    fn shaped(&mut self, record: IntValue<'ctx>, shape: &[crate::ir::Name]) -> PointerValue<'ctx> {
         let names: Vec<&str> = shape.iter().map(|name| name.as_str()).collect();
         let expected = self.shape(&names);
         if self.known().shapes.get(&record) == Some(&expected) {
@@ -1643,6 +1666,29 @@ impl<'ctx> Codegen<'ctx> {
                 .unwrap()
                 .as_pointer_value()
         })
+    }
+
+    /// The name of a record's field, as the runtime is given it: a C string.
+    /// The runtime knows two names for the same by their being the same
+    /// string before it compares them, so in a program of several objects
+    /// each name is one string between them, like a shape (`shape`).
+    fn field_name(&mut self, text: &str) -> PointerValue<'ctx> {
+        if self.units == 1 {
+            return self.cstring(text);
+        }
+        if let Some(name) = self.field_names.get(text) {
+            return *name;
+        }
+        let bytes = self.ctx.const_string(text.as_bytes(), true);
+        let global = self.module.add_global(bytes.get_type(), None, &format!("alm.field.{text}"));
+        global.set_linkage(Linkage::LinkOnceODR);
+        global.set_visibility(inkwell::GlobalVisibility::Hidden);
+        global.set_constant(true);
+        global.set_alignment(1);
+        global.set_initializer(&bytes);
+        let name = global.as_pointer_value();
+        self.field_names.insert(text.to_string(), name);
+        name
     }
 
     /// Load a foreign global holding a value word (i64).
@@ -1978,7 +2024,7 @@ impl<'ctx> Codegen<'ctx> {
                     for (name, value) in fields.iter() {
                         let v = self.gen(value)?;
                         let place = names.binary_search(&name.as_str()).unwrap();
-                        let name_ptr = self.cstring(name.as_str());
+                        let name_ptr = self.field_name(name.as_str());
                         self.call_void(
                             "rt_record_set",
                             &[record.into(), self.i32c(place as u32).into(), name_ptr.into(), v.into()],
@@ -2013,7 +2059,7 @@ impl<'ctx> Codegen<'ctx> {
                     let clone = self.call_val("rt_record_clone", &[base.into()]);
                     for (name, value) in fields.iter() {
                         let v = self.gen(value)?;
-                        let name_ptr = self.cstring(name.as_str());
+                        let name_ptr = self.field_name(name.as_str());
                         let remembered = self.field_place();
                         self.call_void(
                             "rt_record_replace_at",
@@ -2060,7 +2106,7 @@ impl<'ctx> Codegen<'ctx> {
                     _ => None,
                 };
                 let Some((place, shape)) = typed else {
-                    let name_ptr = self.cstring(field.as_str());
+                    let name_ptr = self.field_name(field.as_str());
                     let remembered = self.field_place();
                     return Some(self.call_val(
                         "rt_access_at",
@@ -3147,13 +3193,24 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Never an array of none: a record of no fields has names too, to
         // point at.
-        let mut pointers: Vec<PointerValue<'ctx>> = names.iter().map(|name| self.cstring(name)).collect();
+        let mut pointers: Vec<PointerValue<'ctx>> = names.iter().map(|name| self.field_name(name)).collect();
         if pointers.is_empty() {
             pointers.push(self.ptr_t.const_null());
         }
         let array = self.ptr_t.const_array(&pointers);
-        let global = self.module.add_global(array.get_type(), None, "shape");
-        global.set_linkage(Linkage::Internal);
+        // The array is the shape: every object of the program that mentions
+        // the shape has to mean the same one. Each defines it, by a name
+        // that says which it is, and the linker keeps one of those.
+        let global = if self.units > 1 {
+            let global = self.module.add_global(array.get_type(), None, &format!("alm.shape.{}", names.join(".")));
+            global.set_linkage(Linkage::LinkOnceODR);
+            global.set_visibility(inkwell::GlobalVisibility::Hidden);
+            global
+        } else {
+            let global = self.module.add_global(array.get_type(), None, "shape");
+            global.set_linkage(Linkage::Internal);
+            global
+        };
         global.set_constant(true);
         global.set_initializer(&array);
         let shape = global.as_pointer_value();

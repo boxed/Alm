@@ -384,10 +384,10 @@ impl Lowerer<'_> {
     /// expression a record type with no row variable.
     /// Every field of the record the expression at `region` is, in order of
     /// name, when the checker gave it a record type with no row variable.
-    fn record_shape(&self, region: Region) -> Option<std::rc::Rc<[Name]>> {
+    fn record_shape(&self, region: Region) -> Option<std::sync::Arc<[super::Name]>> {
         match self.types?.get(&region)? {
             can::Type::Record(fields, None) => {
-                let mut names: Vec<Name> = fields.iter().map(|(name, _)| name.clone()).collect();
+                let mut names: Vec<super::Name> = fields.iter().map(|(name, _)| name.into()).collect();
                 names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
                 Some(names.into())
             }
@@ -925,8 +925,8 @@ impl Lowerer<'_> {
                     self.global_ref(module, name)
                 } else {
                     Expr::Foreign {
-                        module: module.clone(),
-                        name: name.clone(),
+                        module: module.clone().into(),
+                        name: name.clone().into(),
                     }
                 }
             }
@@ -980,7 +980,7 @@ impl Lowerer<'_> {
             Accessor(field) => self.accessor(field),
             Access(record, field) => Expr::Access {
                 record: Box::new(self.expr(record, &TailCtx::No, false)),
-                field: field.value.clone(),
+                field: field.value.clone().into(),
                 at: self.field_place(record.region, &field.value),
                 shape: self.record_shape(record.region),
             },
@@ -1014,10 +1014,10 @@ impl Lowerer<'_> {
             .collect()
     }
 
-    fn fields(&mut self, fields: &[(crate::reporting::Located<Name>, can::Expr)]) -> Vec<(Name, Expr)> {
+    fn fields(&mut self, fields: &[(crate::reporting::Located<Name>, can::Expr)]) -> Vec<(super::Name, Expr)> {
         fields
             .iter()
-            .map(|(name, value)| (name.value.clone(), self.expr(value, &TailCtx::No, false)))
+            .map(|(name, value)| ((&name.value).into(), self.expr(value, &TailCtx::No, false)))
             .collect()
     }
 
@@ -1048,7 +1048,7 @@ impl Lowerer<'_> {
         }
         if ctor.arity == 0 {
             return Expr::Ctor {
-                name: ctor.name.clone(),
+                name: ctor.name.clone().into(),
                 index: ctor.index,
                 args: Vec::new(),
             };
@@ -1074,7 +1074,7 @@ impl Lowerer<'_> {
                 floats: Vec::new(),
                 ints: Vec::new(),
                 body: Expr::Ctor {
-                    name: ctor.name.clone(),
+                    name: ctor.name.clone().into(),
                     index: ctor.index,
                     args: params.into_iter().map(Expr::Local).collect(),
                 },
@@ -1096,7 +1096,7 @@ impl Lowerer<'_> {
                 ints: Vec::new(),
                 body: Expr::Access {
                     record: Box::new(Expr::Local("r".to_string())),
-                    field: field.clone(),
+                    field: field.clone().into(),
                     at: None,
                     shape: None,
                 },
@@ -1152,7 +1152,7 @@ impl Lowerer<'_> {
         use can::Expr_::*;
         match &func.value {
             VarCtor(home, _union, ctor) if args.len() == ctor.arity as usize => Expr::Ctor {
-                name: ctor.name.clone(),
+                name: ctor.name.clone().into(),
                 index: ctor.index,
                 args: self.exprs(args),
             },
@@ -1311,8 +1311,8 @@ impl Lowerer<'_> {
                 } else {
                     Expr::CallClosure {
                         function: Box::new(Expr::Foreign {
-                            module: home.clone(),
-                            name: function.clone(),
+                            module: home.clone().into(),
+                            name: function.clone().into(),
                         }),
                         args: vec![
                             self.expr(left, &TailCtx::No, false),
@@ -1564,7 +1564,7 @@ impl Lowerer<'_> {
                         field.value.to_string(),
                         Expr::Access {
                             record: Box::new(subject.clone()),
-                            field: field.value.clone(),
+                            field: field.value.clone().into(),
                             at: None,
                             shape: None,
                         },
@@ -1587,7 +1587,7 @@ impl Lowerer<'_> {
                             tests.push((
                                 subject.clone(),
                                 Test::IsCtor {
-                                    name: ctor.name.clone(),
+                                    name: ctor.name.clone().into(),
                                     index: ctor.index,
                                 },
                             ));

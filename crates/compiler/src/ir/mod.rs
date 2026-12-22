@@ -29,7 +29,61 @@ pub mod mono;
 
 use std::fmt::Write;
 
-use crate::data::Name;
+/// A name the lowered program mentions: a field, a constructor, a value of
+/// the runtime's.
+///
+/// Not the front end's `Name`, which is counted by one thread at a time: a
+/// lowered program is read by every thread that generates code from it
+/// (`generate::native`), and nothing in it may be something only one of
+/// them can hold.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Name(std::sync::Arc<str>);
+
+impl Name {
+    pub fn from_str(text: &str) -> Name {
+        Name(std::sync::Arc::from(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", &*self.0)
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&crate::data::Name> for Name {
+    fn from(name: &crate::data::Name) -> Name {
+        Name::from_str(name.as_str())
+    }
+}
+
+impl From<crate::data::Name> for Name {
+    fn from(name: crate::data::Name) -> Name {
+        Name::from_str(name.as_str())
+    }
+}
+
+impl From<&str> for Name {
+    fn from(text: &str) -> Name {
+        Name::from_str(text)
+    }
+}
+
+/// A lowered program is shared between threads as it is.
+#[allow(dead_code)]
+fn shared_between_threads(program: &Program) -> &(dyn Sync + '_) {
+    program
+}
 
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -147,7 +201,7 @@ pub enum Expr {
         /// knows every field the record has: see `Access::at`.
         at: Option<Vec<u32>>,
         /// Every field the record has, in order of name, when `at` is known.
-        shape: Option<std::rc::Rc<[Name]>>,
+        shape: Option<std::sync::Arc<[Name]>>,
     },
     Access {
         record: Box<Expr>,
@@ -159,7 +213,7 @@ pub enum Expr {
         at: Option<u32>,
         /// Every field the record has, in order of name, when `at` is known:
         /// what a backend that marks a record with its shape looks for.
-        shape: Option<std::rc::Rc<[Name]>>,
+        shape: Option<std::sync::Arc<[Name]>>,
     },
     /// Structural access produced by pattern compilation.
     GetField {
