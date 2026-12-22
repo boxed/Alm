@@ -55,6 +55,9 @@ pub struct Function {
     /// The parameters the type checker found to be a `Float`, by name. A
     /// backend may hold one as a double. Empty when lowering had no types.
     pub floats: Vec<String>,
+    /// The parameters the type checker found to be an `Int`, by name. It is
+    /// a hint: a backend that acts on it asks the words first.
+    pub ints: Vec<String>,
     pub body: Expr,
 }
 
@@ -122,6 +125,10 @@ pub enum Expr {
         /// it is. Such an operand can still be a number written without a
         /// point (`x : Float`, `x = 3`), held as an Int.
         float: bool,
+        /// The operands are `Int`s, the type checker said. A backend still
+        /// asks, since a word that is not one costs nothing to send the long
+        /// way round, but may take it that the answer is yes.
+        int: bool,
     },
     /// Construct a custom type value.
     Ctor {
@@ -507,7 +514,7 @@ fn inline_expr(expr: &Expr) -> String {
             format!("(builtin {} {})", symbol, inline_list(args))
         }
         Expr::Foreign { module, name } => format!("(foreign {}.{})", module, name),
-        Expr::Prim { op, args, float } => {
+        Expr::Prim { op, args, float, .. } => {
             // `/` is of Floats always, and says so by its name.
             let of = if *float && *op != PrimOp::FDiv { "." } else { "" };
             format!("({}{} {})", op.name(), of, inline_list(args))

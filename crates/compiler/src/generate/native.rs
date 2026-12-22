@@ -11,7 +11,7 @@
 //! functions compile to a loop over stack slots. Memory is not yet
 //! reclaimed — reference counting is a later pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -718,6 +718,16 @@ struct Codegen<'ctx> {
     /// (and `ALM_ARG_CHECK` sees only the calls the runtime makes).
     inline_apply: bool,
     inline_cursor: bool,
+    /// The functions that are entered on doubles (`emit_function`), with
+    /// which of their parameters are, and whether any is to be
+    /// (`ALM_NO_FLOAT_ENTRY`).
+    workers: HashMap<String, (FunctionValue<'ctx>, Vec<bool>)>,
+    float_entry: bool,
+    /// The parameters of the loop being emitted that are Int words every
+    /// time round (`steady_ints`), and whether any loop is to have such
+    /// (`ALM_NO_STEADY_INTS`).
+    steady: HashSet<String>,
+    steady_loops: bool,
 
     // Per-function state.
     cur_fn: Option<FunctionValue<'ctx>>,
@@ -755,6 +765,10 @@ impl<'ctx> Codegen<'ctx> {
             literals: HashMap::new(),
             inline_apply: std::env::var_os("ALM_NO_INLINE_APPLY").is_none(),
             inline_cursor: std::env::var_os("ALM_NO_INLINE_CURSOR").is_none(),
+            workers: HashMap::new(),
+            float_entry: std::env::var_os("ALM_NO_FLOAT_ENTRY").is_none(),
+            steady: HashSet::new(),
+            steady_loops: std::env::var_os("ALM_NO_STEADY_INTS").is_none(),
             cur_fn: None,
             locals: HashMap::new(),
             slots: Vec::new(),
@@ -873,6 +887,30 @@ impl<'ctx> Codegen<'ctx> {
                 .add_function(&f.name, fn_type, Some(Linkage::External));
             self.functions.insert(f.name.clone(), fv);
         }
+        // And for a function that does arithmetic on a parameter that is a
+        // Float, a second way in, that takes it as a double.
+        for f in &program.functions {
+            let doubles: Vec<bool> = f
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    i >= f.captures && f.floats.contains(name) && used_as_float(&f.body, name)
+                })
+                .collect();
+            if self.float_entry && doubles.contains(&true) {
+                let params: Vec<inkwell::types::BasicMetadataTypeEnum> = doubles
+                    .iter()
+                    .map(|double| if *double { self.f64_t.into() } else { self.i64_t.into() })
+                    .collect();
+                let fv = self.module.add_function(
+                    &format!("{}$$double", f.name),
+                    self.i64_t.fn_type(&params, false),
+                    Some(Linkage::Internal),
+                );
+                self.workers.insert(f.name.clone(), (fv, doubles));
+            }
+        }
 
         // Declare the globals holding zero-argument top-level values.
         for value in &program.values {
@@ -895,7 +933,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.i64_t.fn_type(&[], false),
                 Some(Linkage::Internal),
             );
-            self.emit_body(fv, &value.body, &[], 0, false, &[]);
+            self.emit_body(fv, &value.body, &[], 0, false, &[], None);
             init_fns.push((fv, value.name.clone()));
         }
 
@@ -950,39 +988,116 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.build_return(Some(&result)).unwrap();
     }
 
+    /// A function. Its parameters are value words, as every caller that has
+    /// it only as a value takes them to be. One that does arithmetic on a
+    /// parameter that is a Float is two functions: the body, taking that
+    /// parameter as a double, which is what a call that names the function
+    /// calls, with the double it worked out and no value word made of it
+    /// (`Expr::CallDirect`); and the function of value words, which reads the
+    /// doubles out of them and hands on.
+    ///
+    /// A loop with parameters that are Ints every time round if they are the
+    /// first time (`steady_ints`) is emitted twice as well: once asking each
+    /// word what it is wherever it is used, as any function does, and once
+    /// asking those parameters as the loop is entered and never again, which
+    /// is the one that is called, and goes to the other if the answer is no.
     fn emit_function(&mut self, function: &Function) {
         let fv = self.functions[&function.name];
-        let params: Vec<IntValue> = (0..function.params.len())
-            .map(|i| fv.get_nth_param(i as u32).unwrap().into_int_value())
-            .collect();
+        let word = |i: usize| fv.get_nth_param(i as u32).unwrap().into_int_value();
+        let worker = self.workers.get(&function.name).cloned();
+        if let Some((worker, doubles)) = &worker {
+            self.cur_fn = Some(fv);
+            let entry = self.ctx.append_basic_block(fv, "entry");
+            self.builder.position_at_end(entry);
+            let mut handed: Vec<BasicMetadataValueEnum> = Vec::with_capacity(doubles.len());
+            for (i, double) in doubles.iter().enumerate() {
+                handed.push(if *double { self.number(word(i)).into() } else { word(i).into() });
+            }
+            let call = self.builder.build_call(*worker, &handed, "body").unwrap();
+            call.set_tail_call(true);
+            let result = call.try_as_basic_value().left().unwrap().into_int_value();
+            self.builder.build_return(Some(&result)).unwrap();
+        }
+        let body_fn = worker.as_ref().map_or(fv, |(worker, _)| *worker);
+        let params_of = |this: &Self, of: FunctionValue<'ctx>| -> Vec<(String, Param<'ctx>)> {
+            function
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let given = of.get_nth_param(i as u32).unwrap();
+                    let param = match &worker {
+                        Some((_, doubles)) if doubles[i] => Param::Double(given.into_float_value()),
+                        Some(_) => Param::Word(given.into_int_value()),
+                        None => {
+                            let float = i >= function.captures
+                                && function.floats.contains(name)
+                                && used_as_float(&function.body, name);
+                            let _ = this;
+                            if float {
+                                Param::WordOfDouble(given.into_int_value())
+                            } else {
+                                Param::Word(given.into_int_value())
+                            }
+                        }
+                    };
+                    (name.clone(), param)
+                })
+                .collect()
+        };
+        let steady = if self.steady_loops { steady_ints(function) } else { Vec::new() };
+        if steady.is_empty() {
+            let params = params_of(self, body_fn);
+            self.emit_body(body_fn, &function.body, &params, function.captures, function.tail_recursive, &[], None);
+            return;
+        }
+        let any = self.module.add_function(
+            &format!("{}$$any", body_fn.get_name().to_string_lossy()),
+            body_fn.get_type(),
+            Some(Linkage::Internal),
+        );
+        for name in ["cold", "noinline"] {
+            let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+            any.add_attribute(AttributeLoc::Function, self.ctx.create_enum_attribute(kind, 0));
+        }
+        let params = params_of(self, any);
+        self.emit_body(any, &function.body, &params, function.captures, function.tail_recursive, &[], None);
+        let params = params_of(self, body_fn);
         self.emit_body(
-            fv,
+            body_fn,
             &function.body,
-            &params_named(function, &params),
+            &params,
             function.captures,
             function.tail_recursive,
-            &function.floats,
+            &steady,
+            Some(any),
         );
     }
 
     /// Emit a function body. `params` pairs each parameter name with its
     /// incoming value; the first `captures` are closure captures. When
     /// `tail_recursive`, the non-capture parameters get stack slots and
-    /// the body runs in a loop block that `TailCall` re-enters. The
-    /// parameters named in `floats` are Floats, and one the body does
-    /// arithmetic on is read as a double once, here.
+    /// the body runs in a loop block that `TailCall` re-enters. A parameter
+    /// that is a Float the body does arithmetic on is held as a double: the
+    /// one it came as, or read out of its value word once, here. The
+    /// parameters named in `steady` are taken to be Int words all through,
+    /// which they are asked for here: if one is not, `otherwise` is called
+    /// with what this was, and its answer is the answer.
+    #[allow(clippy::too_many_arguments)]
     fn emit_body(
         &mut self,
         fv: FunctionValue<'ctx>,
         body: &Expr,
-        params: &[(String, IntValue<'ctx>)],
+        params: &[(String, Param<'ctx>)],
         captures: usize,
         tail_recursive: bool,
-        floats: &[String],
+        steady: &[String],
+        otherwise: Option<FunctionValue<'ctx>>,
     ) {
         self.cur_fn = Some(fv);
         self.locals.clear();
         self.slots.clear();
+        self.steady.clear();
         self.loop_bb = None;
 
         let entry = self.ctx.append_basic_block(fv, "entry");
@@ -997,27 +1112,68 @@ impl<'ctx> Codegen<'ctx> {
         }
 
         self.builder.position_at_end(init);
-        for (i, (name, value)) in params.iter().enumerate() {
-            let float = i >= captures && floats.contains(name) && used_as_float(body, name);
-            if !tail_recursive || i < captures {
-                let binding = if float {
-                    Binding::Both(*value, self.number(*value))
-                } else {
-                    Binding::Reg(*value)
-                };
-                self.locals.insert(name.clone(), binding);
-            } else if float {
-                let slot = self.entry_builder.build_alloca(self.f64_t, name).unwrap();
-                let double = self.number(*value);
-                self.builder.build_store(slot, double).unwrap();
-                self.slots.push((slot, true));
-                self.locals.insert(name.clone(), Binding::FloatSlot(slot));
-            } else {
-                let slot = self.entry_builder.build_alloca(self.i64_t, name).unwrap();
-                self.entry_builder.build_store(slot, *value).unwrap();
-                self.slots.push((slot, false));
-                self.locals.insert(name.clone(), Binding::Slot(slot));
+        if let Some(otherwise) = otherwise {
+            let mut all: Option<IntValue<'ctx>> = None;
+            for (name, param) in &params[captures..] {
+                if let (true, Param::Word(word)) = (steady.contains(name), param) {
+                    all = Some(match all {
+                        Some(so_far) => self.builder.build_and(so_far, *word, "all").unwrap(),
+                        None => *word,
+                    });
+                    self.steady.insert(name.clone());
+                }
             }
+            if let Some(all) = all {
+                let low = self.builder.build_and(all, self.i64_t.const_int(1, false), "low").unwrap();
+                let ints = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, low, self.i64_t.const_zero(), "ints")
+                    .unwrap();
+                let go = self.ctx.append_basic_block(fv, "ints");
+                let leave = self.ctx.append_basic_block(fv, "others");
+                self.branch(ints, go, leave, true);
+
+                self.builder.position_at_end(leave);
+                let handed: Vec<BasicMetadataValueEnum> = params
+                    .iter()
+                    .map(|(_, param)| match param {
+                        Param::Word(word) | Param::WordOfDouble(word) => (*word).into(),
+                        Param::Double(double) => (*double).into(),
+                    })
+                    .collect();
+                let call = self.builder.build_call(otherwise, &handed, "any").unwrap();
+                call.set_tail_call(true);
+                let result = call.try_as_basic_value().left().unwrap().into_int_value();
+                self.builder.build_return(Some(&result)).unwrap();
+
+                self.builder.position_at_end(go);
+            }
+        }
+        for (i, (name, param)) in params.iter().enumerate() {
+            let in_loop = tail_recursive && i >= captures;
+            let binding = match *param {
+                Param::Word(word) if in_loop => {
+                    let slot = self.entry_builder.build_alloca(self.i64_t, name).unwrap();
+                    self.entry_builder.build_store(slot, word).unwrap();
+                    self.slots.push((slot, false));
+                    Binding::Slot(slot)
+                }
+                Param::Word(word) => Binding::Reg(word),
+                Param::WordOfDouble(word) if !in_loop => Binding::Both(word, self.number(word)),
+                Param::Double(double) if !in_loop => Binding::Float(double),
+                Param::WordOfDouble(_) | Param::Double(_) => {
+                    let double = match *param {
+                        Param::WordOfDouble(word) => self.number(word),
+                        Param::Double(double) => double,
+                        Param::Word(_) => unreachable!(),
+                    };
+                    let slot = self.entry_builder.build_alloca(self.f64_t, name).unwrap();
+                    self.builder.build_store(slot, double).unwrap();
+                    self.slots.push((slot, true));
+                    Binding::FloatSlot(slot)
+                }
+            };
+            self.locals.insert(name.clone(), binding);
         }
         self.builder.build_unconditional_branch(first).unwrap();
 
@@ -1214,6 +1370,27 @@ impl<'ctx> Codegen<'ctx> {
                 let given = self.gen_all(args)?;
                 Some(self.closure_of(named, &given))
             }
+            // A function that takes doubles, given them as doubles.
+            Expr::CallDirect { function, args } if self.workers.contains_key(function) => {
+                let (worker, doubles) = self.workers[function].clone();
+                let mut metas: Vec<BasicMetadataValueEnum> = Vec::with_capacity(args.len());
+                for (arg, double) in args.iter().zip(&doubles) {
+                    metas.push(if *double {
+                        self.float_expr(arg)?.into()
+                    } else {
+                        self.gen(arg)?.into()
+                    });
+                }
+                Some(
+                    self.builder
+                        .build_call(worker, &metas, "d")
+                        .unwrap()
+                        .try_as_basic_value()
+                        .left()
+                        .unwrap()
+                        .into_int_value(),
+                )
+            }
             Expr::CallDirect { function, args } => {
                 let args = self.gen_all(args)?;
                 let metas: Vec<BasicMetadataValueEnum> = args.iter().map(|a| (*a).into()).collect();
@@ -1356,7 +1533,7 @@ impl<'ctx> Codegen<'ctx> {
                         .into_int_value(),
                 )
             }
-            Expr::Prim { op, args, float } => self.prim(*op, args, *float),
+            Expr::Prim { op, args, float, int } => self.prim(*op, args, *float, *int),
             Expr::Ctor { name, index, args } if args.is_empty() => {
                 Some(self.nullary(name.as_str(), *index))
             }
@@ -1529,7 +1706,7 @@ impl<'ctx> Codegen<'ctx> {
             Expr::Let { name, value, body } => {
                 // Arithmetic on Floats whose result is used in more of it
                 // stays a double, and never becomes a value word on the way.
-                let binding = if is_float_arithmetic(value) && used_as_float(body, name) {
+                let binding = if is_float_arithmetic(value) && self.wanted_as_double(body, name) {
                     Binding::Float(self.float_expr(value)?)
                 } else {
                     Binding::Reg(self.gen(value)?)
@@ -1595,16 +1772,50 @@ impl<'ctx> Codegen<'ctx> {
                 branches,
             } => self.gen_case(scrutinee, temp, branches),
             Expr::TailCall { args } => {
+                // Every new value is worked out before any is stored: each
+                // may be made of the old ones. And of a new Float that is
+                // arithmetic, the last operation is left until every other
+                // has been done, so that nothing still reads the old value
+                // where the new one is made, and the new one can be made in
+                // the register the old one is in. Made earlier, it is made
+                // elsewhere and copied in, and the copy is then one more
+                // step in what each turn of the loop waits on the turn
+                // before for: a sixth of the time of a turn, in a loop that
+                // squares and adds. The operations are arithmetic on
+                // doubles, with nothing to tell the order of them by.
                 let slots = self.slots.clone();
-                let mut stores: Vec<(PointerValue<'ctx>, inkwell::values::BasicValueEnum<'ctx>)> =
-                    Vec::with_capacity(args.len());
+                enum New<'ctx> {
+                    Made(inkwell::values::BasicValueEnum<'ctx>),
+                    Last(PrimOp, FloatValue<'ctx>, Option<FloatValue<'ctx>>),
+                }
+                let mut news: Vec<(PointerValue<'ctx>, New<'ctx>)> = Vec::with_capacity(args.len());
                 for (arg, (slot, float)) in args.iter().zip(&slots) {
-                    let value = if *float {
-                        self.float_expr(arg)?.into()
-                    } else {
-                        self.gen(arg)?.into()
+                    let new = match arg {
+                        Expr::Prim { op, args: operands, float: true, .. }
+                            if *float && is_float_arithmetic(arg) =>
+                        {
+                            let a = self.float_expr(&operands[0])?;
+                            let b = match op {
+                                PrimOp::Neg => None,
+                                _ => Some(self.float_expr(&operands[1])?),
+                            };
+                            New::Last(*op, a, b)
+                        }
+                        _ if *float => New::Made(self.float_expr(arg)?.into()),
+                        _ => New::Made(self.gen(arg)?.into()),
                     };
-                    stores.push((*slot, value));
+                    news.push((*slot, new));
+                }
+                let mut stores: Vec<(PointerValue<'ctx>, inkwell::values::BasicValueEnum<'ctx>)> =
+                    Vec::with_capacity(news.len());
+                for (slot, new) in news {
+                    stores.push((
+                        slot,
+                        match new {
+                            New::Made(value) => value,
+                            New::Last(op, a, b) => self.float_op(op, a, b).into(),
+                        },
+                    ));
                 }
                 for (slot, value) in stores {
                     self.builder.build_store(slot, value).unwrap();
@@ -2083,7 +2294,7 @@ impl<'ctx> Codegen<'ctx> {
     /// The condition of an `if`, as an i1. A comparison is worked out as one
     /// and never becomes a Bool value on the way.
     fn gen_cond(&mut self, condition: &Expr) -> Option<IntValue<'ctx>> {
-        if let Expr::Prim { op, args, float } = condition {
+        if let Expr::Prim { op, args, float, int } = condition {
             if matches!(
                 op,
                 PrimOp::Eq | PrimOp::NotEq | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
@@ -2091,9 +2302,13 @@ impl<'ctx> Codegen<'ctx> {
                 if *float {
                     return self.float_compare(*op, args);
                 }
+                let sure = args.iter().all(|arg| int_word(arg, &self.steady));
                 let a = self.gen(&args[0])?;
                 let b = self.gen(&args[1])?;
-                return Some(self.compare(*op, a, b));
+                if sure {
+                    return Some(self.compare_ints(*op, a, b));
+                }
+                return Some(self.compare(*op, a, b, *int));
             }
         }
         let w = self.gen(condition)?;
@@ -2205,6 +2420,30 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// What is `at` bytes into the object the value word `of` points to.
+    /// Go to `then` if `flag` and to `otherwise` if not; with `nearly_always`,
+    /// said to be `then` nearly every time. That is said where the other way
+    /// is the long way round (a call of the runtime for operands the type
+    /// checker has said are not what they would have to be for it): the
+    /// optimizer then lays the short way out in a line, and keeps what it
+    /// holds in registers the long way's call would have to save.
+    fn branch(
+        &self,
+        flag: IntValue<'ctx>,
+        then: inkwell::basic_block::BasicBlock<'ctx>,
+        otherwise: inkwell::basic_block::BasicBlock<'ctx>,
+        nearly_always: bool,
+    ) {
+        let branch = self.builder.build_conditional_branch(flag, then, otherwise).unwrap();
+        if nearly_always {
+            let weights = self.ctx.metadata_node(&[
+                self.ctx.metadata_string("branch_weights").into(),
+                self.i32_t.const_int(1 << 20, false).into(),
+                self.i32_t.const_int(1, false).into(),
+            ]);
+            branch.set_metadata(weights, self.ctx.get_kind_id("prof")).unwrap();
+        }
+    }
+
     /// The chunk a cursor over the list `xs` is in: `xs`, unless it is a
     /// chunk with nothing in it, which is rare enough to ask the runtime
     /// about. (The count read where `xs` is the empty list is whatever is
@@ -2225,7 +2464,8 @@ impl<'ctx> Codegen<'ctx> {
         let from = self.builder.get_insert_block().unwrap();
         let skip = self.block("skip");
         let done = self.block("in");
-        self.builder.build_conditional_branch(empty, skip, done).unwrap();
+        let not_empty = self.builder.build_not(empty, "some").unwrap();
+        self.branch(not_empty, done, skip, true);
         self.builder.position_at_end(skip);
         let norm = self.builtin_fn("rt_cur_norm", 1);
         let skipped = self
@@ -2424,7 +2664,7 @@ impl<'ctx> Codegen<'ctx> {
         let merge = self.block("float");
         let (word, fits) = self.word_of_float(double);
         let from = self.builder.get_insert_block().unwrap();
-        self.builder.build_conditional_branch(fits, merge, boxed).unwrap();
+        self.branch(fits, merge, boxed, true);
 
         self.builder.position_at_end(boxed);
         let allocated = self.call_val("rt_float", &[double.into()]);
@@ -2440,6 +2680,12 @@ impl<'ctx> Codegen<'ctx> {
     /// word, an Int (a `Float` written without a point is held as one), or a
     /// Float the runtime allocated.
     fn number(&mut self, w: IntValue<'ctx>) -> FloatValue<'ctx> {
+        self.number_of(w, false)
+    }
+
+    /// `number`, of a word that is `likely_int` an Int (the argument of
+    /// `toFloat`) or likely a Float that is its own word.
+    fn number_of(&mut self, w: IntValue<'ctx>, likely_int: bool) -> FloatValue<'ctx> {
         let zero = self.i64_t.const_zero();
         let float_bb = self.block("is_float");
         let other = self.block("not_float");
@@ -2453,14 +2699,26 @@ impl<'ctx> Codegen<'ctx> {
         let tagged = self.builder.build_int_compare(IntPredicate::NE, tag, zero, "tagged").unwrap();
         let not_int = self.builder.build_not(is_int, "not_int").unwrap();
         let in_word = self.builder.build_and(tagged, not_int, "in_word").unwrap();
-        self.builder.build_conditional_branch(in_word, float_bb, other).unwrap();
+        if likely_int {
+            let rest = self.block("not_int");
+            self.branch(is_int, int_bb, rest, true);
+            self.builder.position_at_end(rest);
+            self.builder.build_conditional_branch(in_word, float_bb, slow).unwrap();
+            // Nothing comes this way.
+            self.builder.position_at_end(other);
+            self.builder.build_unconditional_branch(slow).unwrap();
+        } else {
+            self.branch(in_word, float_bb, other, true);
+        }
 
         self.builder.position_at_end(float_bb);
         let direct = self.float_of_word(w);
         self.builder.build_unconditional_branch(merge).unwrap();
 
-        self.builder.position_at_end(other);
-        self.builder.build_conditional_branch(is_int, int_bb, slow).unwrap();
+        if !likely_int {
+            self.builder.position_at_end(other);
+            self.builder.build_conditional_branch(is_int, int_bb, slow).unwrap();
+        }
 
         self.builder.position_at_end(int_bb);
         let n = self.builder.build_right_shift(w, self.i64_t.const_int(1, false), true, "n").unwrap();
@@ -2503,13 +2761,19 @@ impl<'ctx> Codegen<'ctx> {
                     Some(self.number(word))
                 }
             },
-            Expr::Prim { op, args, float: true } if is_float_arithmetic(expr) => {
+            Expr::Prim { op, args, float: true, .. } if is_float_arithmetic(expr) => {
                 self.float_arithmetic(*op, args)
             }
             // `toFloat n`: the Int, as a double.
             Expr::CallBuiltin { symbol, args } if symbol == "rtk$Basics$toFloat" && args.len() == 1 => {
+                let sure = int_word(&args[0], &self.steady);
                 let word = self.gen(&args[0])?;
-                Some(self.number(word))
+                if sure {
+                    let one = self.i64_t.const_int(1, false);
+                    let n = self.builder.build_right_shift(word, one, true, "n").unwrap();
+                    return Some(self.builder.build_signed_int_to_float(n, self.f64_t, "of_int").unwrap());
+                }
+                Some(self.number_of(word, true))
             }
             _ => {
                 let word = self.gen(expr)?;
@@ -2521,16 +2785,24 @@ impl<'ctx> Codegen<'ctx> {
     /// `a + b`, `a - b`, `a * b`, `a / b` or `-a` of Floats, as a double.
     fn float_arithmetic(&mut self, op: PrimOp, args: &[Expr]) -> Option<FloatValue<'ctx>> {
         let a = self.float_expr(&args[0])?;
-        if op == PrimOp::Neg {
-            return Some(self.builder.build_float_neg(a, "fneg").unwrap());
-        }
-        let b = self.float_expr(&args[1])?;
-        Some(match op {
+        let b = match op {
+            PrimOp::Neg => None,
+            _ => Some(self.float_expr(&args[1])?),
+        };
+        Some(self.float_op(op, a, b))
+    }
+
+    /// One operation of Float arithmetic, on doubles: `-a` with no `b`.
+    fn float_op(&self, op: PrimOp, a: FloatValue<'ctx>, b: Option<FloatValue<'ctx>>) -> FloatValue<'ctx> {
+        let Some(b) = b else {
+            return self.builder.build_float_neg(a, "fneg").unwrap();
+        };
+        match op {
             PrimOp::Add => self.builder.build_float_add(a, b, "fadd").unwrap(),
             PrimOp::Sub => self.builder.build_float_sub(a, b, "fsub").unwrap(),
             PrimOp::Mul => self.builder.build_float_mul(a, b, "fmul").unwrap(),
             _ => self.builder.build_float_div(a, b, "fdiv").unwrap(),
-        })
+        }
     }
 
     /// A comparison of two Floats, as an i1.
@@ -2551,7 +2823,66 @@ impl<'ctx> Codegen<'ctx> {
     /// `a op b` for a comparison, as an i1: two Ints compare as their words
     /// do (the tag bit is the same in both), two Floats as doubles, anything
     /// else in the runtime.
-    fn compare(&mut self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+    /// A comparison of two value words that are Ints: of the words, which
+    /// are in the order the Ints are.
+    fn compare_ints(&self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+        let predicate = match op {
+            PrimOp::Eq => IntPredicate::EQ,
+            PrimOp::NotEq => IntPredicate::NE,
+            PrimOp::Lt => IntPredicate::SLT,
+            PrimOp::Le => IntPredicate::SLE,
+            PrimOp::Gt => IntPredicate::SGT,
+            _ => IntPredicate::SGE,
+        };
+        self.builder.build_int_compare(predicate, a, b, "of_ints").unwrap()
+    }
+
+    /// `a + b`, `a - b` or `a * b` of two value words that are Ints: an Int
+    /// `n` is the word `2n + 1`, and overflow wraps as the runtime's does.
+    fn int_arith(&self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+        let one = self.i64_t.const_int(1, false);
+        match op {
+            // (2x + 1) + (2y + 1) - 1
+            PrimOp::Add => {
+                let sum = self.builder.build_int_add(a, b, "sum").unwrap();
+                self.builder.build_int_sub(sum, one, "add").unwrap()
+            }
+            // (2x + 1) - (2y + 1) + 1
+            PrimOp::Sub => {
+                let difference = self.builder.build_int_sub(a, b, "difference").unwrap();
+                self.builder.build_int_add(difference, one, "sub").unwrap()
+            }
+            // x * 2y + 1
+            _ => {
+                let x = self.builder.build_right_shift(a, one, true, "x").unwrap();
+                let twice_y = self.builder.build_int_sub(b, one, "twice_y").unwrap();
+                let product = self.builder.build_int_mul(x, twice_y, "product").unwrap();
+                self.builder.build_int_add(product, one, "mul").unwrap()
+            }
+        }
+    }
+
+    /// Whether `name` is wanted as a double somewhere in `expr`: it is an
+    /// operand of Float arithmetic or of a comparison of Floats, it is
+    /// handed to a function that takes that argument as a double, or it is
+    /// what a parameter of this loop held as a double is next time round.
+    fn wanted_as_double(&self, expr: &Expr, name: &str) -> bool {
+        let is = |arg: &Expr| matches!(arg, Expr::Local(local) if local == name);
+        let wanted = match expr {
+            Expr::Prim { args, float: true, .. } => args.iter().any(is),
+            Expr::CallDirect { function, args } => match self.workers.get(function) {
+                Some((_, doubles)) => args.iter().zip(doubles).any(|(arg, double)| *double && is(arg)),
+                None => false,
+            },
+            Expr::TailCall { args } => {
+                args.iter().zip(&self.slots).any(|(arg, (_, double))| *double && is(arg))
+            }
+            _ => false,
+        };
+        wanted || expr.children().into_iter().any(|child| self.wanted_as_double(child, name))
+    }
+
+    fn compare(&mut self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>, int: bool) -> IntValue<'ctx> {
         let (predicate, float_predicate, name) = match op {
             PrimOp::Eq => (IntPredicate::EQ, FloatPredicate::OEQ, "rt_eq"),
             PrimOp::NotEq => (IntPredicate::NE, FloatPredicate::UNE, "rt_neq"),
@@ -2566,7 +2897,7 @@ impl<'ctx> Codegen<'ctx> {
         let floats_bb = self.block("cmp_floats");
         let slow = self.block("cmp_any");
         let merge = self.block("cmp");
-        self.builder.build_conditional_branch(ints, fast, other).unwrap();
+        self.branch(ints, fast, other, int);
 
         self.builder.position_at_end(fast);
         let quick = self.builder.build_int_compare(predicate, a, b, "quick").unwrap();
@@ -2599,7 +2930,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Int `n` is the word `2n + 1`, and overflow wraps as the runtime's
     /// does); two Floats here, as doubles; anything else in the runtime. `/`
     /// has no case for Ints: its answer is a Float.
-    fn arith(&mut self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+    fn arith(&mut self, op: PrimOp, a: IntValue<'ctx>, b: IntValue<'ctx>, int: bool) -> IntValue<'ctx> {
         let name = match op {
             PrimOp::Add => "rt_add",
             PrimOp::Sub => "rt_sub",
@@ -2618,28 +2949,9 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             let ints = self.both_ints(a, b);
             let fast = self.block("ints");
-            self.builder.build_conditional_branch(ints, fast, other).unwrap();
+            self.branch(ints, fast, other, int);
             self.builder.position_at_end(fast);
-            let one = self.i64_t.const_int(1, false);
-            let quick = match op {
-                // (2x + 1) + (2y + 1) - 1
-                PrimOp::Add => {
-                    let sum = self.builder.build_int_add(a, b, "sum").unwrap();
-                    self.builder.build_int_sub(sum, one, "add").unwrap()
-                }
-                // (2x + 1) - (2y + 1) + 1
-                PrimOp::Sub => {
-                    let difference = self.builder.build_int_sub(a, b, "difference").unwrap();
-                    self.builder.build_int_add(difference, one, "sub").unwrap()
-                }
-                // x * 2y + 1
-                _ => {
-                    let x = self.builder.build_right_shift(a, one, true, "x").unwrap();
-                    let twice_y = self.builder.build_int_sub(b, one, "twice_y").unwrap();
-                    let product = self.builder.build_int_mul(x, twice_y, "product").unwrap();
-                    self.builder.build_int_add(product, one, "mul").unwrap()
-                }
-            };
+            let quick = self.int_arith(op, a, b);
             self.builder.build_unconditional_branch(merge).unwrap();
             incoming.push((quick, fast));
         }
@@ -2680,7 +2992,7 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value().into_int_value()
     }
 
-    fn prim(&mut self, op: PrimOp, args: &[Expr], float: bool) -> Option<IntValue<'ctx>> {
+    fn prim(&mut self, op: PrimOp, args: &[Expr], float: bool, int: bool) -> Option<IntValue<'ctx>> {
         // Floats, known to be: as doubles (`float_expr`).
         if float {
             if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::FDiv | PrimOp::Neg) {
@@ -2738,9 +3050,13 @@ impl<'ctx> Codegen<'ctx> {
         // those are done here, in a few instructions, and only other
         // operands call the runtime.
         if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::FDiv) {
+            let sure = !float && op != PrimOp::FDiv && args.iter().all(|arg| int_word(arg, &self.steady));
             let a = self.gen(&args[0])?;
             let b = self.gen(&args[1])?;
-            return Some(self.arith(op, a, b));
+            if sure {
+                return Some(self.int_arith(op, a, b));
+            }
+            return Some(self.arith(op, a, b, int));
         }
         if op == PrimOp::IDiv {
             let a = self.gen(&args[0])?;
@@ -2751,9 +3067,10 @@ impl<'ctx> Codegen<'ctx> {
             op,
             PrimOp::Eq | PrimOp::NotEq | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
         ) {
+            let sure = args.iter().all(|arg| int_word(arg, &self.steady));
             let a = self.gen(&args[0])?;
             let b = self.gen(&args[1])?;
-            let flag = self.compare(op, a, b);
+            let flag = if sure { self.compare_ints(op, a, b) } else { self.compare(op, a, b, int) };
             let yes = self.foreign("rt_true_v");
             let no = self.foreign("rt_false_v");
             return Some(
@@ -2847,14 +3164,114 @@ enum Division {
 }
 
 /// Pair a function's parameter names with their incoming SSA values.
-fn params_named<'ctx>(
-    function: &Function,
-    values: &[IntValue<'ctx>],
-) -> Vec<(String, IntValue<'ctx>)> {
-    function
-        .params
+/// Whether `expr` is an Int's value word whatever happens, given that the
+/// locals named in `ints` are: a whole number written out, one of those
+/// locals, or a sum, a difference or a product of two such (which is worked
+/// out on the words, and is the word of an Int: see `Codegen::int_arith`).
+fn int_word(expr: &Expr, ints: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Int(_) => true,
+        Expr::Local(name) => ints.contains(name),
+        Expr::Prim { op: PrimOp::Add | PrimOp::Sub | PrimOp::Mul, args, float: false, .. } => {
+            args.iter().all(|arg| int_word(arg, ints))
+        }
+        _ => false,
+    }
+}
+
+/// The parameters of a loop that are Ints' value words every time round if
+/// they are the first time: each is handed on as itself, as a whole number
+/// written out, or as arithmetic on those and on others of the same kind.
+/// `count (n + 1) (acc + n)` has two; `count (n + 1) (acc + f n)` has one,
+/// since what `f` answers is not known here. The type checker's word that a
+/// parameter is an Int is what makes it a candidate and nothing more: what
+/// is claimed is only what follows from the first words being Ints, and the
+/// loop asks them that.
+///
+/// None for a loop that does no arithmetic on such a parameter, and compares
+/// none: there is nothing to save in it.
+fn steady_ints(function: &Function) -> Vec<String> {
+    if !function.tail_recursive || function.ints.is_empty() {
+        return Vec::new();
+    }
+    let own = &function.params[function.captures..];
+    let mut calls: Vec<&Vec<Expr>> = Vec::new();
+    let mut bound: HashSet<&str> = HashSet::new();
+    survey(&function.body, &mut calls, &mut bound);
+    if calls.iter().any(|args| args.len() != own.len()) {
+        return Vec::new();
+    }
+    // A name bound again inside is not the parameter everywhere.
+    let mut ints: HashSet<String> = own
         .iter()
+        .filter(|name| {
+            function.ints.contains(name)
+                && !function.floats.contains(name)
+                && !bound.contains(name.as_str())
+                && function.params.iter().filter(|param| param == name).count() == 1
+        })
         .cloned()
-        .zip(values.iter().copied())
-        .collect()
+        .collect();
+    loop {
+        let mut dropped = Vec::new();
+        for args in &calls {
+            for (name, arg) in own.iter().zip(args.iter()) {
+                if ints.contains(name) && !int_word(arg, &ints) {
+                    dropped.push(name.clone());
+                }
+            }
+        }
+        if dropped.is_empty() {
+            break;
+        }
+        for name in dropped {
+            ints.remove(&name);
+        }
+    }
+    if !operand_of_ints(&function.body, &ints) {
+        return Vec::new();
+    }
+    own.iter().filter(|name| ints.contains(*name)).cloned().collect()
+}
+
+/// The tail calls in `expr`, and the names it binds.
+fn survey<'e>(expr: &'e Expr, calls: &mut Vec<&'e Vec<Expr>>, bound: &mut HashSet<&'e str>) {
+    match expr {
+        Expr::TailCall { args } => calls.push(args),
+        Expr::Let { name, .. } => {
+            bound.insert(name);
+        }
+        Expr::LetRec { bindings, .. } => bound.extend(bindings.iter().map(|(name, _)| name.as_str())),
+        Expr::Case { temp, branches, .. } => {
+            bound.insert(temp);
+            for branch in branches {
+                bound.extend(branch.bindings.iter().map(|(name, _)| name.as_str()));
+            }
+        }
+        _ => {}
+    }
+    for child in expr.children() {
+        survey(child, calls, bound);
+    }
+}
+
+/// Whether one of `ints` is an operand of arithmetic or of a comparison
+/// somewhere in `expr`, or what `toFloat` is given.
+fn operand_of_ints(expr: &Expr, ints: &HashSet<String>) -> bool {
+    let is = |arg: &Expr| matches!(arg, Expr::Local(local) if ints.contains(local));
+    let here = match expr {
+        Expr::Prim { args, float: false, .. } => args.iter().any(is),
+        Expr::CallBuiltin { symbol, args } => symbol == "rtk$Basics$toFloat" && args.iter().any(is),
+        _ => false,
+    };
+    here || expr.children().into_iter().any(|child| operand_of_ints(child, ints))
+}
+
+/// A parameter as a function is given it: a value word, a value word that
+/// is a Float the body wants as a double, or the double.
+#[derive(Clone, Copy)]
+enum Param<'ctx> {
+    Word(IntValue<'ctx>),
+    WordOfDouble(IntValue<'ctx>),
+    Double(FloatValue<'ctx>),
 }

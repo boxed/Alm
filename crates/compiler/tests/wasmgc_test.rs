@@ -4630,6 +4630,271 @@ main =
 }
 
 #[test]
+fn loops_of_numbers_keep_them_as_numbers() {
+    // Native code holds a loop's numbers as what they are: a top-level
+    // number written out is that number where it is used; a parameter that
+    // is an Int every time round if it is the first time is asked what it is
+    // once, where the loop is entered; a function of Floats is entered on
+    // doubles by a call that names it, and on value words by one that has it
+    // as a value; and a loop's new Floats are finished together, each made
+    // of the old ones. So: every one of those, with Floats that are not
+    // their own value word (an infinity, a NaN, a zero with a sign, a
+    // number written without a point) among what goes in and comes out.
+    assert_str_prog(
+        "number_loops",
+        r##"module Test exposing (main)
+
+
+limit : Int
+limit =
+    100
+
+
+low : Int
+low =
+    -3
+
+
+scale : Float
+scale =
+    2.5
+
+
+dip : Float
+dip =
+    -0.5
+
+
+whole : Float
+whole =
+    4
+
+
+mark : Char
+mark =
+    '#'
+
+
+twice : Int
+twice =
+    limit * 2
+
+
+count : Int -> Int -> Int
+count n acc =
+    if n >= limit then
+        acc
+
+    else
+        count (n + 1) (acc + n)
+
+
+between : Int -> Int -> Int -> Int
+between from to acc =
+    if from > to then
+        acc
+
+    else
+        between (from + 1) to (acc + from * from - low)
+
+
+collatz : Int -> Int -> Int
+collatz n steps =
+    if n == 1 then
+        steps
+
+    else if modBy 2 n == 0 then
+        collatz (n // 2) (steps + 1)
+
+    else
+        collatz (3 * n + 1) (steps + 1)
+
+
+fib : Int -> Int -> Int -> Int
+fib a b n =
+    if n <= 0 then
+        a
+
+    else
+        fib b (a + b) (n - 1)
+
+
+digits : Int -> Int -> String -> String
+digits n base acc =
+    if n < base then
+        String.fromInt n ++ acc
+
+    else
+        digits (n // base) base (String.fromInt (modBy base n) ++ acc)
+
+
+halves : Int -> Int -> Float -> Float
+halves n size acc =
+    if n >= size then
+        acc
+
+    else
+        halves (n + 1) size (acc + toFloat n / toFloat size)
+
+
+triangle : Int -> Int -> Int -> List Int -> List Int
+triangle n step size acc =
+    if n > size then
+        List.reverse acc
+
+    else
+        triangle (n + step) (step + 1) size (n * 2 - step :: acc)
+
+
+iter : Float -> Float -> Float -> Float -> Int -> Int
+iter zr zi cr ci n =
+    if n >= limit then
+        1
+
+    else if zr * zr + zi * zi > whole then
+        0
+
+    else
+        iter (zr * zr - zi * zi + cr) (2.0 * zr * zi + ci) cr ci (n + 1)
+
+
+row : Int -> Int -> Int -> Int -> Int
+row size y x acc =
+    if x >= size then
+        acc
+
+    else
+        let
+            cr =
+                (toFloat x / toFloat size) * 3.0 - 2.0
+
+            ci =
+                (toFloat y / toFloat size) * 3.0 - 1.5
+        in
+        row size y (x + 1) (acc + iter 0.0 0.0 cr ci 0)
+
+
+grid : Int -> Int -> Int -> Int
+grid size y acc =
+    if y >= size then
+        acc
+
+    else
+        grid size (y + 1) (row size y 0 acc)
+
+
+hyp : Float -> Float -> Float
+hyp a b =
+    sqrt (a * a + b * b)
+
+
+label : Float -> String -> Int -> Float -> String
+label a name n b =
+    name ++ String.fromInt n ++ "=" ++ String.fromFloat (a * scale + b / 2 + dip)
+
+
+power : Float -> Int -> Float
+power x n =
+    if n == 0 then
+        1
+
+    else
+        x * power x (n - 1)
+
+
+fibf : Float -> Float -> Int -> Float
+fibf a b n =
+    if n == 0 then
+        a
+
+    else
+        fibf b (a + b) (n - 1)
+
+
+turn : Float -> Float -> Int -> ( Float, Float )
+turn x y n =
+    if n == 0 then
+        ( x, y )
+
+    else
+        turn (x * 0.6 - y * 0.8) (x * 0.8 + y * 0.6) (n - 1)
+
+
+flip : Float -> Float -> Int -> Float
+flip x y n =
+    if n == 0 then
+        x / y
+
+    else
+        flip -y (x / 2) (n - 1)
+
+
+newton : Float -> Float -> Int -> Float
+newton square x n =
+    if n == 0 then
+        x
+
+    else
+        newton square (x - (x * x - square) / (2 * x)) (n - 1)
+
+
+grow : Float -> Int -> Float
+grow x n =
+    if n == 0 then
+        x
+
+    else
+        grow (x * x) (n - 1)
+
+
+kept : Float -> Float -> Int -> List Float -> List Float
+kept x step n acc =
+    if n == 0 then
+        acc
+
+    else
+        kept (x + step) step (n - 1) (x :: acc)
+
+
+ints : List Int -> String
+ints items =
+    String.join "," (List.map String.fromInt items)
+
+
+floats : List Float -> String
+floats items =
+    String.join "," (List.map String.fromFloat items)
+
+
+terms : List (() -> String)
+terms =
+    [ \_ -> ints [ limit, low, twice, limit + low, limit * low, abs low, negate limit ] ++ " " ++ floats [ scale, dip, whole, scale * dip, whole / scale, toFloat limit * dip ] ++ " " ++ String.fromList [ mark, mark ]
+    , \_ -> ints [ count 0 0, count 90 7, count 100 7, count 1000 7, count low 0 ]
+    , \_ -> ints [ between 1 10 0, between 10 1 5, between low 3 0, between 1 1000 0 ]
+    , \_ -> ints (List.map (\n -> collatz n 0) [ 1, 2, 3, 7, 27, 97 ]) ++ " " ++ ints (List.map (fib 0 1) [ 0, 1, 2, 10, 50, 70 ])
+    , \_ -> String.join " " [ digits 0 10 "", digits 255 2 "", digits 255 16 "!", digits 123456789 7 "" ]
+    , \_ -> floats [ halves 0 4 0, halves 0 1000 0, halves 5 4 1.5, halves 0 3 (0 / 0) ]
+    , \_ -> ints (triangle 0 1 40 []) ++ " " ++ ints (triangle 5 -1 6 [])
+    , \_ -> ints [ grid 1 0 0, grid 2 0 0, grid 16 0 0, grid 40 0 0, iter 0 0 0 0 0, iter 0 0 2 2 0, iter 0 0 0 0 100, iter (1 / 0) 0 0 0 0, iter (0 / 0) 0 0 0 0 ]
+    , \_ -> floats [ hyp 3 4, hyp 0.3 0.4, hyp (1 / 0) 1, hyp (0 / 0) 1, hyp 0 -0.0, hyp 1.0e200 1.0e200, hyp 1.0e-200 0 ]
+    , \_ -> floats (List.map2 hyp [ 3, 5, 1.5 ] [ 4, 12, 2 ]) ++ " " ++ floats (List.map (hyp 6) [ 8, 2.5 ]) ++ " " ++ String.fromFloat (8 |> hyp 15)
+    , \_ -> String.join " " [ label 1 "a" 2 3, label 0.1 "b" low 0.2, label (1 / 0) "c" 0 1, label 1.0e300 "d" 1 1.0e300, List.foldl (\n acc -> label (toFloat n) acc n 1) "z" [ 1, 2 ] ]
+    , \_ -> floats [ power 2 10, power 1.5 3, power 2 1100, power -2 3, power 0.5 1100, power 10 0 ]
+    , \_ -> floats [ fibf 0 1 10, fibf 0 1 80, fibf 0.5 0.25 3, fibf 0 1 1500 ] ++ " " ++ Debug.toString [ turn 1 0 1, turn 1 0 4, turn 3 4 25, turn 0 0 3 ]
+    , \_ -> floats [ flip 1 2 0, flip 1 2 1, flip 1 2 2, flip 1 2 7, flip 0 1 1, flip 1 0 0, flip 0 0 0 ]
+    , \_ -> floats [ newton 2 1 6, newton 9 1 8, newton 2 0 3, newton 0 1 4, grow 2 3, grow 2 11, grow 0.5 11, grow -1 3 ]
+    , \_ -> floats (kept 0 0.25 5 []) ++ " " ++ floats (kept 1 (1 / 0) 3 []) ++ " " ++ floats (kept 1.0e308 1.0e308 3 [ dip ])
+    ]
+
+
+main : String
+main =
+    String.join "\n" (List.map (\term -> term ()) terms)
+"##,
+    );
+}
+
+#[test]
 fn lists_are_walked_where_their_elements_are() {
     // Native code walks a list with a cursor that is the address of the
     // element it is at, reading it and stepping on without the runtime, and
