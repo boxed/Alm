@@ -96,7 +96,36 @@ static mut IMMIX_STACK_BASE: usize = 0;
 static mut IMMIX_DATA_LO: usize = 0;
 static mut IMMIX_DATA_HI: usize = 0;
 static mut IMMIX_SINCE_GC: usize = 0; // bytes allocated since last GC
-static mut IMMIX_THRESHOLD: usize = 256 << 20;
+/// How much is allocated between collections. A collection sets it, from
+/// what it found alive (`immix_pace`), unless `ALM_IMMIX_GC_MB` fixed it.
+static mut IMMIX_THRESHOLD: usize = IMMIX_PACE_MIN;
+static mut IMMIX_THRESHOLD_FIXED: bool = false;
+/// The least and the most allocated between collections, and how many times
+/// what is alive it is in between. Memory a collection has just freed is
+/// memory the processor still has close by: a program whose data is short
+/// lived runs in a few megabytes of it over and over, where at a fixed 256 MB
+/// every allocation was of memory not touched for a long time (a loop
+/// updating a record took a third longer). That only works while those few
+/// megabytes fit in the processor's cache, and a collection costs what is
+/// alive: so the pace goes up steeply with what is alive, and a program with
+/// more than a few megabytes of it collects as rarely as it always did. The
+/// first collection is as late as it always was, too: nothing is known then
+/// about how much is alive, and a program still building up what it will
+/// keep has nothing to give back (collecting at 64 MB cost a program that
+/// parses JSON a fifth of its run, once).
+const IMMIX_PACE_MIN: usize = 16 << 20;
+const IMMIX_PACE_MAX: usize = 256 << 20;
+const IMMIX_PACE_TIMES: usize = 64;
+
+/// Sets how much is allocated before the next collection, after one that
+/// left `alive` bytes: the blocks still in use, and the stack it read (deep
+/// recursion is a cost of each collection like live data is).
+unsafe fn immix_pace(alive: usize) {
+    if !IMMIX_THRESHOLD_FIXED {
+        IMMIX_THRESHOLD =
+            alive.saturating_mul(IMMIX_PACE_TIMES).clamp(IMMIX_PACE_MIN, IMMIX_PACE_MAX);
+    }
+}
 /// The heap is at most this many blocks: all of them, or `ALM_IMMIX_HEAP_MB`.
 static mut IMMIX_LIMIT: usize = IMMIX_N_BLOCKS;
 
@@ -156,6 +185,7 @@ unsafe fn immix_ensure_init() {
     // get: a collection is tried before it is given up on.
     if let Some(bytes) = immix_env_mb(b"ALM_IMMIX_GC_MB\0") {
         IMMIX_THRESHOLD = bytes;
+        IMMIX_THRESHOLD_FIXED = true;
     }
     if let Some(bytes) = immix_env_mb(b"ALM_IMMIX_HEAP_MB\0") {
         IMMIX_LIMIT = (bytes / IMMIX_BLOCK).clamp(1, IMMIX_N_BLOCKS);
@@ -617,6 +647,8 @@ pub unsafe extern "C" fn immix_mark_and_sweep(sp: *mut u8) {
         }
     }
     IMMIX_LARGE_HINT = 0;
+    let in_use = (IMMIX_NEXT_FRESH - IMMIX_FREE_TOP) * IMMIX_BLOCK;
+    immix_pace(in_use + base.saturating_sub(sp as usize));
 }
 
 #[inline]
