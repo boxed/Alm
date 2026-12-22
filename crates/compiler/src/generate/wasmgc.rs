@@ -6941,6 +6941,12 @@ impl<'a> Codegen<'a> {
                     .iter()
                     .map(|(_, t)| self.debug_renderer(t))
                     .collect::<Result<_, _>>()?;
+                if fs.is_empty() {
+                    let mut f = Function::new([]);
+                    push_str_const(&mut f, "{}");
+                    f.instruction(&Instruction::End);
+                    return Ok(f);
+                }
                 let mut f = Function::new([(1, eqref())]); // local 1 = acc
                 push_str_const(&mut f, "{ ");
                 f.instruction(&Instruction::LocalSet(1));
@@ -26475,6 +26481,12 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
+        // What a kernel answers may be in chunks (`x :: xs` where there was
+        // no room in front of `xs` is a chunk of one that goes on in `xs`),
+        // and what is read below is one chunk: without this, `(::) 1.5 xs`
+        // and `List.foldl (::) []` of a list of Floats were their first
+        // element and nothing else.
+        self.flatten_local(&mut f, 0, false);
         list_len(&mut f, 0);
         f.instruction(&Instruction::LocalTee(l_len));
         f.instruction(&Instruction::ArrayNewDefault(s.arr()));
