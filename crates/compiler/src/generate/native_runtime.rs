@@ -1507,7 +1507,17 @@ unsafe fn as_int(p: u64) -> i64 {
     }
 }
 
+#[inline]
 unsafe fn sbytes<'a>(p: u64) -> &'a [u8] {
+    if let Value::Str(b) = deref(p) {
+        return b.as_slice();
+    }
+    sbytes_of_view(p)
+}
+
+/// `sbytes` of a string that is a rope or a view of another.
+#[inline(never)]
+unsafe fn sbytes_of_view<'a>(p: u64) -> &'a [u8] {
     match deref(p) {
         Value::Str(b) => b.as_slice(),
         Value::StrCat { len, .. } => {
@@ -1561,7 +1571,7 @@ unsafe fn mkslice(s: u64, from: usize, to: usize) -> u64 {
         return mkstr(Vec::new());
     }
     if to - from <= 16 {
-        return mkstr(sbytes(s)[from..to].to_vec());
+        return mkstr_copy(&sbytes(s)[from..to]);
     }
     // Compose with an existing view so bases never nest.
     if let Value::StrSlice { base, off, .. } = deref(s) {
@@ -1594,6 +1604,103 @@ unsafe fn sstr<'a>(p: u64) -> &'a str {
 
 fn mkstr(bytes: Vec<u8>) -> u64 {
     alloc(Value::Str(bytes))
+}
+
+/// A string of these bytes, its text kept with it: one allocation, where
+/// `mkstr` of a `Vec` made for it is two.
+#[inline]
+unsafe fn mkstr_copy(bytes: &[u8]) -> u64 {
+    rt_str(bytes.as_ptr(), bytes.len() as i64)
+}
+
+/// A string of `n` bytes, every one of which `fill` writes, its text kept
+/// with it. Nothing points out of it, so that `fill` may allocate.
+#[inline]
+unsafe fn mkstr_with(n: usize, fill: impl FnOnce(&mut [u8])) -> u64 {
+    const HEAD: usize = std::mem::size_of::<Value>();
+    let value =
+        immix_alloc_as(HEAD + n, std::mem::align_of::<Value>(), IMMIX_NO_POINTERS) as *mut Value;
+    let behind = (value as *mut u8).add(HEAD);
+    // A string with no text yet, for a collection that `fill` sets off.
+    std::ptr::write(value, Value::Str(Vec::from_raw_parts(behind, 0, 0)));
+    fill(std::slice::from_raw_parts_mut(behind, n));
+    std::ptr::write(value, Value::Str(Vec::from_raw_parts(behind, n, n)));
+    value as u64
+}
+
+/// The strings `parts` one after the other, as one string.
+unsafe fn mkstr_of(parts: &[&[u8]]) -> u64 {
+    let total = parts.iter().map(|part| part.len()).sum();
+    mkstr_with(total, |out| {
+        let mut at = 0;
+        for part in parts {
+            out[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+    })
+}
+
+/// Where `needle` first is in `hay` at or after `from`. Both are UTF-8, in
+/// which a run of bytes equal to a string's is that string. A short needle or
+/// a short text is looked through a byte at a time: preparing a search that is
+/// linear at worst costs more than such a search does.
+#[inline]
+fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(from);
+    }
+    if hay.len() < from + n {
+        return None;
+    }
+    if n > 8 && hay.len() - from > 256 {
+        let (text, sub) = unsafe {
+            (std::str::from_utf8_unchecked(&hay[from..]), std::str::from_utf8_unchecked(needle))
+        };
+        return text.find(sub).map(|at| at + from);
+    }
+    let (first, rest) = (needle[0], &needle[1..]);
+    let last = hay.len() - n;
+    let mut at = from;
+    while at <= last {
+        if hay[at] == first && &hay[at + 1..at + n] == rest {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Words gathered a few at a time: on the stack while they are few.
+struct Words {
+    few: [u64; 16],
+    n: usize,
+    many: Vec<u64>,
+}
+
+impl Words {
+    fn new() -> Words {
+        Words { few: [0; 16], n: 0, many: Vec::new() }
+    }
+    #[inline]
+    fn push(&mut self, word: u64) {
+        if self.many.is_empty() && self.n < self.few.len() {
+            self.few[self.n] = word;
+            self.n += 1;
+        } else {
+            if self.many.is_empty() {
+                self.many.extend_from_slice(&self.few[..self.n]);
+            }
+            self.many.push(word);
+        }
+    }
+    fn all(&self) -> &[u64] {
+        if self.many.is_empty() {
+            &self.few[..self.n]
+        } else {
+            &self.many
+        }
+    }
 }
 
 /// Max size of a chunk grown by `cons`; bulk builders make single chunks of any
@@ -3071,6 +3178,31 @@ cmp_op!(rt_ge, >=);
 // APPEND — strings and lists.
 
 #[no_mangle]
+pub unsafe extern "C" fn rt_append_n(n: i32, items: *const u64) -> u64 {
+    // `a ++ b ++ c`, all its operands at once: short strings make one string
+    // in one allocation, where appending them two at a time made n - 1.
+    let items = std::slice::from_raw_parts(items, n as usize);
+    if is_str_value(items[0]) {
+        let total: usize = items.iter().map(|&item| str_len_bytes(item)).sum();
+        if total <= 64 {
+            return mkstr_with(total, |out| {
+                let mut at = 0;
+                for &item in items {
+                    let part = sbytes(item);
+                    out[at..at + part.len()].copy_from_slice(part);
+                    at += part.len();
+                }
+            });
+        }
+    }
+    let mut all = items[items.len() - 1];
+    for &item in items[..items.len() - 1].iter().rev() {
+        all = rt_append(item, all);
+    }
+    all
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rt_append(a: u64, b: u64) -> u64 {
     match deref(a) {
         Value::Str(_) | Value::StrCat { .. } | Value::StrSlice { .. } => {
@@ -3084,10 +3216,7 @@ pub unsafe extern "C" fn rt_append(a: u64, b: u64) -> u64 {
             // Short result: concatenate eagerly (a rope node costs more than
             // the copy). Long result: O(1) rope node, flattened on first read.
             if la + lb <= 64 {
-                let mut bytes = Vec::with_capacity(la + lb);
-                bytes.extend_from_slice(sbytes(a));
-                bytes.extend_from_slice(sbytes(b));
-                mkstr(bytes)
+                mkstr_of(&[sbytes(a), sbytes(b)])
             } else {
                 alloc(Value::StrCat { left: a, right: b, len: la + lb })
             }
@@ -3785,7 +3914,7 @@ unsafe fn parser_cp_byte(sword: u64, s: &[u8], cp: usize) -> usize {
     // that matter (a loop slicing 4-char groups off a megabyte source must
     // not push the source's entry out and force a full rescan per group).
     let is_ascii = if s.len() <= 64 {
-        s.iter().all(|b| b & 0x80 == 0)
+        s.is_ascii()
     } else {
         let key = match deref(sword) {
             Value::StrSlice { base, .. } => *base,
@@ -3866,7 +3995,22 @@ unsafe fn slice_cp(p: u64, mut start: i64, mut end: i64) -> u64 {
 
 #[export_name = "rtb$String$fromInt"]
 unsafe extern "C" fn string_from_int(n: u64) -> u64 {
-    mkstr(as_int(n).to_string().into_bytes())
+    let n = as_int(n);
+    let mut digits = [0u8; 20];
+    let (mut at, mut left) = (digits.len(), n.unsigned_abs());
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        at -= 1;
+        digits[at] = b'-';
+    }
+    mkstr_copy(&digits[at..])
 }
 #[export_name = "rtb$String$fromFloat"]
 unsafe extern "C" fn string_from_float(n: u64) -> u64 {
@@ -3876,7 +4020,13 @@ unsafe extern "C" fn string_from_float(n: u64) -> u64 {
 unsafe extern "C" fn string_length(s: u64) -> u64 {
     // Elm/JS strings are UTF-16: length counts code UNITS, so an astral char
     // (surrogate pair) counts as 2. Native stores UTF-8, so derive it.
-    rt_int(sstr(s).chars().map(|c| c.len_utf16() as i64).sum())
+    // A character is a unit, or two where it takes four bytes: so, the bytes
+    // that begin a character, and again those that begin one of four.
+    let mut units = 0usize;
+    for &byte in sbytes(s) {
+        units += (byte & 0xC0 != 0x80) as usize + (byte >= 0xF0) as usize;
+    }
+    rt_int(units as i64)
 }
 unsafe extern "C" fn string_is_empty(s: u64) -> u64 {
     rt_bool(str_len_bytes(s) == 0)
@@ -3889,43 +4039,92 @@ unsafe extern "C" fn string_repeat(n: u64, s: u64) -> u64 {
     if count < 1 {
         return mkstr(Vec::new());
     }
-    mkstr(sbytes(s).repeat(count as usize))
+    let text = sbytes(s);
+    let Some(total) = text.len().checked_mul(count as usize) else {
+        crash!("String.repeat: a string too long to make")
+    };
+    mkstr_with(total, |out| {
+        for piece in out.chunks_exact_mut(text.len().max(1)) {
+            piece.copy_from_slice(text);
+        }
+    })
 }
 unsafe extern "C" fn string_concat(xs: u64) -> u64 {
-    let mut out = Vec::new();
-    for x in to_vec(xs) {
-        out.extend_from_slice(sbytes(x));
+    string_join_bytes(&[], xs)
+}
+/// The strings of the list `xs` with `sep` between them: measured, then
+/// written where they are to be.
+unsafe fn string_join_bytes(sep: &[u8], xs: u64) -> u64 {
+    let items = to_vec(xs);
+    let mut total = sep.len() * items.len().saturating_sub(1);
+    for &item in &items {
+        total += sbytes(item).len();
     }
-    mkstr(out)
+    mkstr_with(total, |out| {
+        let mut at = 0;
+        for (i, &item) in items.iter().enumerate() {
+            if i > 0 {
+                out[at..at + sep.len()].copy_from_slice(sep);
+                at += sep.len();
+            }
+            let text = sbytes(item);
+            out[at..at + text.len()].copy_from_slice(text);
+            at += text.len();
+        }
+    })
 }
 #[export_name = "rtb$String$join"]
 unsafe extern "C" fn string_join(sep: u64, xs: u64) -> u64 {
-    let sep = sbytes(sep);
-    let mut out = Vec::new();
-    for (i, x) in to_vec(xs).into_iter().enumerate() {
-        if i > 0 {
-            out.extend_from_slice(sep);
-        }
-        out.extend_from_slice(sbytes(x));
-    }
-    mkstr(out)
+    string_join_bytes(sbytes(sep), xs)
 }
 unsafe extern "C" fn string_split(sep: u64, s: u64) -> u64 {
-    let (sep, s) = (sstr(sep), sstr(s));
-    let parts: Vec<u64> = if sep.is_empty() {
-        s.chars().map(|c| mkstr(c.to_string().into_bytes())).collect()
-    } else {
-        s.split(sep).map(|p| mkstr(p.as_bytes().to_vec())).collect()
-    };
-    list_from_slice(&parts)
+    let (sep_text, text) = (sbytes(sep), sbytes(s));
+    if sep_text.is_empty() {
+        let parts: Vec<u64> =
+            sstr(s).chars().map(|c| mkstr(c.to_string().into_bytes())).collect();
+        return list_from_slice(&parts);
+    }
+    let mut parts = Words::new();
+    let mut at = 0;
+    while let Some(found) = find_bytes(text, sep_text, at) {
+        parts.push(mkstr_copy(&text[at..found]));
+        at = found + sep_text.len();
+    }
+    // A string its separator is not in is all there is of it.
+    parts.push(if at == 0 { s } else { mkstr_copy(&text[at..]) });
+    list_from_slice(parts.all())
 }
 unsafe extern "C" fn string_replace(before: u64, after: u64, s: u64) -> u64 {
-    string_join(after, string_split(before, s))
+    let (old, new, text) = (sbytes(before), sbytes(after), sbytes(s));
+    if old.is_empty() {
+        return string_join(after, string_split(before, s));
+    }
+    // Counted, then written: no list of the pieces between.
+    let Some(first) = find_bytes(text, old, 0) else {
+        return s;
+    };
+    let (mut count, mut at) = (1, first + old.len());
+    while let Some(found) = find_bytes(text, old, at) {
+        count += 1;
+        at = found + old.len();
+    }
+    mkstr_with(text.len() - count * old.len() + count * new.len(), |out| {
+        let (mut from, mut to, mut next) = (0, 0, Some(first));
+        while let Some(found) = next {
+            out[to..to + found - from].copy_from_slice(&text[from..found]);
+            to += found - from;
+            out[to..to + new.len()].copy_from_slice(new);
+            to += new.len();
+            from = found + old.len();
+            next = find_bytes(text, old, from);
+        }
+        out[to..].copy_from_slice(&text[from..]);
+    })
 }
 unsafe extern "C" fn string_words(s: u64) -> u64 {
     let parts: Vec<u64> = sstr(s)
         .split_whitespace()
-        .map(|w| mkstr(w.as_bytes().to_vec()))
+        .map(|w| mkstr_copy(w.as_bytes()))
         .collect();
     list_from_slice(&parts)
 }
@@ -3935,7 +4134,7 @@ unsafe extern "C" fn string_lines(s: u64) -> u64 {
     let normalized = sstr(s).replace("\r\n", "\n").replace('\r', "\n");
     let parts: Vec<u64> = normalized
         .split('\n')
-        .map(|l| mkstr(l.as_bytes().to_vec()))
+        .map(|l| mkstr_copy(l.as_bytes()))
         .collect();
     list_from_slice(&parts)
 }
@@ -3972,7 +4171,7 @@ unsafe extern "C" fn string_drop_right(n: u64, s: u64) -> u64 {
     }
 }
 unsafe extern "C" fn string_contains(sub: u64, s: u64) -> u64 {
-    rt_bool(sstr(s).contains(sstr(sub)))
+    rt_bool(find_bytes(sbytes(s), sbytes(sub), 0).is_some())
 }
 unsafe extern "C" fn string_starts_with(sub: u64, s: u64) -> u64 {
     rt_bool(sstr(s).starts_with(sstr(sub)))
@@ -3981,20 +4180,21 @@ unsafe extern "C" fn string_ends_with(sub: u64, s: u64) -> u64 {
     rt_bool(sstr(s).ends_with(sstr(sub)))
 }
 unsafe extern "C" fn string_indexes(sub: u64, s: u64) -> u64 {
-    let (sub, s) = (sstr(sub), sstr(s));
+    let (sub, text) = (sbytes(sub), sbytes(s));
     if sub.is_empty() {
         return nil();
     }
-    // Codepoint indices of each byte match, mapped through char positions.
-    let mut byte_to_cp = std::collections::HashMap::new();
-    for (cp, (byte, _)) in s.char_indices().enumerate() {
-        byte_to_cp.insert(byte, cp);
+    // Where each is, in characters: those before it, counted on from the
+    // one found last.
+    let mut out = Words::new();
+    let (mut at, mut counted, mut chars) = (0, 0, 0i64);
+    while let Some(found) = find_bytes(text, sub, at) {
+        chars += text[counted..found].iter().filter(|&&byte| byte & 0xC0 != 0x80).count() as i64;
+        counted = found;
+        out.push(rt_int(chars));
+        at = found + sub.len();
     }
-    let out: Vec<u64> = s
-        .match_indices(sub)
-        .filter_map(|(byte, _)| byte_to_cp.get(&byte).map(|&cp| rt_int(cp as i64)))
-        .collect();
-    list_from_slice(&out)
+    list_from_slice(out.all())
 }
 #[no_mangle]
 pub unsafe extern "C" fn string_to_int(s: u64) -> u64 {
@@ -4066,19 +4266,50 @@ unsafe extern "C" fn string_from_list(chars: u64) -> u64 {
 }
 unsafe extern "C" fn string_to_upper(s: u64) -> u64 {
     // Full Unicode, like JS String.prototype.toUpperCase.
+    let text = sbytes(s);
+    if text.is_ascii() {
+        return mkstr_with(text.len(), |out| {
+            for (to, from) in out.iter_mut().zip(text) {
+                *to = from.to_ascii_uppercase();
+            }
+        });
+    }
     mkstr(sstr(s).to_uppercase().into_bytes())
 }
 unsafe extern "C" fn string_to_lower(s: u64) -> u64 {
+    let text = sbytes(s);
+    if text.is_ascii() {
+        return mkstr_with(text.len(), |out| {
+            for (to, from) in out.iter_mut().zip(text) {
+                *to = from.to_ascii_lowercase();
+            }
+        });
+    }
     mkstr(sstr(s).to_lowercase().into_bytes())
 }
 unsafe extern "C" fn string_trim(s: u64) -> u64 {
-    mkstr(sstr(s).trim_matches(trim_space).as_bytes().to_vec())
+    let (text, kept) = (sstr(s), sstr(s).trim_matches(trim_space));
+    // Nothing to take off: the string it was.
+    if kept.len() == text.len() {
+        return s;
+    }
+    mkstr_copy(kept.as_bytes())
 }
 unsafe extern "C" fn string_trim_left(s: u64) -> u64 {
-    mkstr(sstr(s).trim_start_matches(trim_space).as_bytes().to_vec())
+    let (text, kept) = (sstr(s), sstr(s).trim_start_matches(trim_space));
+    // Nothing to take off: the string it was.
+    if kept.len() == text.len() {
+        return s;
+    }
+    mkstr_copy(kept.as_bytes())
 }
 unsafe extern "C" fn string_trim_right(s: u64) -> u64 {
-    mkstr(sstr(s).trim_end_matches(trim_space).as_bytes().to_vec())
+    let (text, kept) = (sstr(s), sstr(s).trim_end_matches(trim_space));
+    // Nothing to take off: the string it was.
+    if kept.len() == text.len() {
+        return s;
+    }
+    mkstr_copy(kept.as_bytes())
 }
 unsafe extern "C" fn string_pad_left(n: u64, c: u64, s: u64) -> u64 {
     let ch = char::from_u32(as_int(c) as u32).unwrap_or(' ');
@@ -4725,7 +4956,7 @@ pub unsafe extern "C" fn browser_application(impl_: u64) -> u64 {
 // Browser.Events subscriptions. Document-level listeners become `SubDom`
 // (name + decoder); animation frames become `SubAnimation` (delta? + toMsg).
 unsafe fn sub_dom(name: &[u8], decoder: u64) -> u64 {
-    ctor(b"SubDom\0".as_ptr(), ST_DOM, vec![mkstr(name.to_vec()), decoder])
+    ctor(b"SubDom\0".as_ptr(), ST_DOM, vec![mkstr_copy(name), decoder])
 }
 #[no_mangle]
 pub unsafe extern "C" fn bevents_on_keydown(d: u64) -> u64 {
@@ -6622,7 +6853,7 @@ pub unsafe extern "C" fn bytes_read_string(len: u64, b: u64, off: u64) -> u64 {
     // yields the same string when every sequence decodes cleanly).
     if end <= buf.len() {
         if let Ok(v) = std::str::from_utf8(&buf[o..end]) {
-            return read_result(off0, len, mkstr(v.as_bytes().to_vec()));
+            return read_result(off0, len, mkstr_copy(v.as_bytes()));
         }
     }
     let mut out = String::new();
@@ -8413,7 +8644,7 @@ unsafe fn regex_ptr(re: u64) -> *const core::ffi::c_void {
 unsafe fn str_char_slice(s: &str, cstart: i64, cend: i64) -> u64 {
     let bs = char_byte(s, cstart.max(0) as usize);
     let be = char_byte(s, cend.max(0) as usize);
-    mkstr(s.as_bytes()[bs..be].to_vec())
+    mkstr_copy(&s.as_bytes()[bs..be])
 }
 
 unsafe extern "C" fn regex_from_string_with(options: u64, string: u64) -> u64 {
@@ -8663,7 +8894,7 @@ unsafe extern "C" fn vdom_node3(tag: u64, attrs: u64, kids: u64) -> u64 {
 }
 // Svg.node — same, in the SVG namespace.
 unsafe extern "C" fn vdom_node_ns3(tag: u64, attrs: u64, kids: u64) -> u64 {
-    vnode(tag, attrs, kids, just(mkstr(NS_SVG.to_vec())))
+    vnode(tag, attrs, kids, just(mkstr_copy(NS_SVG)))
 }
 // VirtualDom.nodeNS : String -> String -> ... (namespace supplied by caller)
 unsafe extern "C" fn vdom_node_ns4(ns: u64, tag: u64, attrs: u64, kids: u64) -> u64 {
@@ -8699,7 +8930,7 @@ unsafe extern "C" fn attr_int_str2(key: u64, n: u64) -> u64 {
 // `autocomplete : Bool -> Attribute` is a string property "on"/"off" in elm.
 unsafe extern "C" fn attr_autocomplete1(b: u64) -> u64 {
     let v = if rt_is_true(b) { b"on".to_vec() } else { b"off".to_vec() };
-    ctor(b"AProp\0".as_ptr(), AI_PROP, vec![mkstr(b"autocomplete".to_vec()), mkstr(v)])
+    ctor(b"AProp\0".as_ptr(), AI_PROP, vec![mkstr_copy(b"autocomplete"), mkstr(v)])
 }
 // classList : List ( String, Bool ) -> Attribute — the `True` names, space-joined.
 unsafe extern "C" fn attr_class_list1(pairs: u64) -> u64 {
@@ -8712,7 +8943,7 @@ unsafe extern "C" fn attr_class_list1(pairs: u64) -> u64 {
             names.extend_from_slice(str_slice(tuple_first(pair)));
         }
     }
-    ctor(b"AProp\0".as_ptr(), AI_PROP, vec![mkstr(b"className".to_vec()), mkstr(names)])
+    ctor(b"AProp\0".as_ptr(), AI_PROP, vec![mkstr_copy(b"className"), mkstr(names)])
 }
 // Attributes.map : (a -> msg) -> Attribute a -> Attribute msg. Only events
 // carry the msg; everything else is msg-agnostic and passes through.
@@ -8730,7 +8961,7 @@ unsafe extern "C" fn attr_map2(f: u64, attr: u64) -> u64 {
 // 3 custom (mirrors runtime.js's option object; native never dispatches, so
 // only the built value's shape matters).
 unsafe fn event(name: &[u8], decoder: u64, opts: i64) -> u64 {
-    ctor(b"AEvent\0".as_ptr(), AI_EVENT, vec![mkstr(name.to_vec()), decoder, mk_int(opts)])
+    ctor(b"AEvent\0".as_ptr(), AI_EVENT, vec![mkstr_copy(name), decoder, mk_int(opts)])
 }
 unsafe fn on_msg(name: &[u8], msg: u64) -> u64 {
     event(name, mk_decoder(Decoder::Succeed(msg)), 0)
@@ -8845,7 +9076,7 @@ unsafe extern "C" fn http_string_body2(content_type: u64, content: u64) -> u64 {
 }
 unsafe extern "C" fn http_json_body1(value: u64) -> u64 {
     http_body(
-        mkstr(b"application/json".to_vec()),
+        mkstr_copy(b"application/json"),
         encode_encode(mk_int(0), value),
     )
 }
@@ -8897,10 +9128,10 @@ unsafe extern "C" fn http_bytes_body2(mime: u64, bytes: u64) -> u64 {
     http_body(mime, bytes)
 }
 unsafe extern "C" fn http_file_body1(file: u64) -> u64 {
-    http_body(mkstr(b"application/octet-stream".to_vec()), file)
+    http_body(mkstr_copy(b"application/octet-stream"), file)
 }
 unsafe extern "C" fn http_multipart_body1(parts: u64) -> u64 {
-    http_body(mkstr(b"multipart".to_vec()), parts)
+    http_body(mkstr_copy(b"multipart"), parts)
 }
 unsafe extern "C" fn http_string_part2(name: u64, value: u64) -> u64 {
     http_header2(name, value)
@@ -10162,8 +10393,8 @@ unsafe fn mk_url(proto: u32, host: &[u8], port_: u64, path: &[u8], query: u64, f
     };
     let rec = rt_record_new(6);
     rt_record_set(rec, 0, b"fragment\0".as_ptr(), frag);
-    rt_record_set(rec, 1, b"host\0".as_ptr(), mkstr(host.to_vec()));
-    rt_record_set(rec, 2, b"path\0".as_ptr(), mkstr(path.to_vec()));
+    rt_record_set(rec, 1, b"host\0".as_ptr(), mkstr_copy(host));
+    rt_record_set(rec, 2, b"path\0".as_ptr(), mkstr_copy(path));
     rt_record_set(rec, 3, b"port_\0".as_ptr(), port_);
     rt_record_set(rec, 4, b"protocol\0".as_ptr(), protocol);
     rt_record_set(rec, 5, b"query\0".as_ptr(), query);
@@ -10180,7 +10411,7 @@ unsafe fn url_chomp_port(proto: u32, query: u64, frag: u64, authority: &[u8], pa
     match find(authority, b':') {
         None => just(mk_url(proto, authority, nothing(), path, query, frag)),
         Some(i) => {
-            let port = string_to_int(mkstr(authority[i + 1..].to_vec()));
+            let port = string_to_int(mkstr_copy(&authority[i + 1..]));
             if is_nothing(port) {
                 nothing()
             } else {
@@ -10215,7 +10446,7 @@ unsafe fn url_chomp_before_fragment(proto: u32, frag: u64, s: &[u8]) -> u64 {
     }
     match find(s, b'?') {
         None => url_chomp_before_query(proto, nothing(), frag, s),
-        Some(i) => url_chomp_before_query(proto, just(mkstr(s[i + 1..].to_vec())), frag, &s[..i]),
+        Some(i) => url_chomp_before_query(proto, just(mkstr_copy(&s[i + 1..])), frag, &s[..i]),
     }
 }
 unsafe fn url_chomp_after_protocol(proto: u32, s: &[u8]) -> u64 {
@@ -10224,7 +10455,7 @@ unsafe fn url_chomp_after_protocol(proto: u32, s: &[u8]) -> u64 {
     }
     match find(s, b'#') {
         None => url_chomp_before_fragment(proto, nothing(), s),
-        Some(i) => url_chomp_before_fragment(proto, just(mkstr(s[i + 1..].to_vec())), &s[..i]),
+        Some(i) => url_chomp_before_fragment(proto, just(mkstr_copy(&s[i + 1..])), &s[..i]),
     }
 }
 unsafe extern "C" fn url_from_string(s: u64) -> u64 {
@@ -10284,507 +10515,507 @@ baked_globals! {
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 0.0, 1.0,
     ]);
-    G_HTMLKEYED_UL "$Html$Keyed$ul" = closure(vdom_keyed3 as *const (), 3, &[mkstr(b"ul".to_vec())]);
-    G_HTMLKEYED_OL "$Html$Keyed$ol" = closure(vdom_keyed3 as *const (), 3, &[mkstr(b"ol".to_vec())]);
+    G_HTMLKEYED_UL "$Html$Keyed$ul" = closure(vdom_keyed3 as *const (), 3, &[mkstr_copy(b"ul")]);
+    G_HTMLKEYED_OL "$Html$Keyed$ol" = closure(vdom_keyed3 as *const (), 3, &[mkstr_copy(b"ol")]);
     // elm/svg element + attribute helpers (SVG namespace); mirrors
     // generate::mod's SVG_TAGS / SVG_ATTRS.
-    G_SVGTAG_SVG "$Svg$svg" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"svg".to_vec())]);
-    G_SVGTAG_FOREIGNOBJECT "$Svg$foreignObject" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"foreignObject".to_vec())]);
-    G_SVGTAG_ANIMATE "$Svg$animate" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"animate".to_vec())]);
-    G_SVGTAG_ANIMATECOLOR "$Svg$animateColor" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"animateColor".to_vec())]);
-    G_SVGTAG_ANIMATEMOTION "$Svg$animateMotion" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"animateMotion".to_vec())]);
-    G_SVGTAG_ANIMATETRANSFORM "$Svg$animateTransform" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"animateTransform".to_vec())]);
-    G_SVGTAG_MPATH "$Svg$mpath" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"mpath".to_vec())]);
-    G_SVGTAG_SET "$Svg$set" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"set".to_vec())]);
-    G_SVGTAG_A "$Svg$a" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"a".to_vec())]);
-    G_SVGTAG_DEFS "$Svg$defs" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"defs".to_vec())]);
-    G_SVGTAG_G "$Svg$g" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"g".to_vec())]);
-    G_SVGTAG_MARKER "$Svg$marker" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"marker".to_vec())]);
-    G_SVGTAG_MASK "$Svg$mask" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"mask".to_vec())]);
-    G_SVGTAG_PATTERN "$Svg$pattern" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"pattern".to_vec())]);
-    G_SVGTAG_SWITCH "$Svg$switch" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"switch".to_vec())]);
-    G_SVGTAG_SYMBOL "$Svg$symbol" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"symbol".to_vec())]);
-    G_SVGTAG_DESC "$Svg$desc" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"desc".to_vec())]);
-    G_SVGTAG_METADATA "$Svg$metadata" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"metadata".to_vec())]);
-    G_SVGTAG_TITLE "$Svg$title" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"title".to_vec())]);
-    G_SVGTAG_FEBLEND "$Svg$feBlend" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feBlend".to_vec())]);
-    G_SVGTAG_FECOLORMATRIX "$Svg$feColorMatrix" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feColorMatrix".to_vec())]);
-    G_SVGTAG_FECOMPONENTTRANSFER "$Svg$feComponentTransfer" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feComponentTransfer".to_vec())]);
-    G_SVGTAG_FECOMPOSITE "$Svg$feComposite" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feComposite".to_vec())]);
-    G_SVGTAG_FECONVOLVEMATRIX "$Svg$feConvolveMatrix" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feConvolveMatrix".to_vec())]);
-    G_SVGTAG_FEDIFFUSELIGHTING "$Svg$feDiffuseLighting" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feDiffuseLighting".to_vec())]);
-    G_SVGTAG_FEDISPLACEMENTMAP "$Svg$feDisplacementMap" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feDisplacementMap".to_vec())]);
-    G_SVGTAG_FEFLOOD "$Svg$feFlood" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feFlood".to_vec())]);
-    G_SVGTAG_FEFUNCA "$Svg$feFuncA" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feFuncA".to_vec())]);
-    G_SVGTAG_FEFUNCB "$Svg$feFuncB" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feFuncB".to_vec())]);
-    G_SVGTAG_FEFUNCG "$Svg$feFuncG" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feFuncG".to_vec())]);
-    G_SVGTAG_FEFUNCR "$Svg$feFuncR" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feFuncR".to_vec())]);
-    G_SVGTAG_FEGAUSSIANBLUR "$Svg$feGaussianBlur" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feGaussianBlur".to_vec())]);
-    G_SVGTAG_FEIMAGE "$Svg$feImage" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feImage".to_vec())]);
-    G_SVGTAG_FEMERGE "$Svg$feMerge" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feMerge".to_vec())]);
-    G_SVGTAG_FEMERGENODE "$Svg$feMergeNode" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feMergeNode".to_vec())]);
-    G_SVGTAG_FEMORPHOLOGY "$Svg$feMorphology" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feMorphology".to_vec())]);
-    G_SVGTAG_FEOFFSET "$Svg$feOffset" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feOffset".to_vec())]);
-    G_SVGTAG_FESPECULARLIGHTING "$Svg$feSpecularLighting" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feSpecularLighting".to_vec())]);
-    G_SVGTAG_FETILE "$Svg$feTile" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feTile".to_vec())]);
-    G_SVGTAG_FETURBULENCE "$Svg$feTurbulence" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feTurbulence".to_vec())]);
-    G_SVGTAG_FONT "$Svg$font" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"font".to_vec())]);
-    G_SVGTAG_LINEARGRADIENT "$Svg$linearGradient" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"linearGradient".to_vec())]);
-    G_SVGTAG_RADIALGRADIENT "$Svg$radialGradient" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"radialGradient".to_vec())]);
-    G_SVGTAG_STOP "$Svg$stop" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"stop".to_vec())]);
-    G_SVGTAG_CIRCLE "$Svg$circle" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"circle".to_vec())]);
-    G_SVGTAG_ELLIPSE "$Svg$ellipse" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"ellipse".to_vec())]);
-    G_SVGTAG_IMAGE "$Svg$image" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"image".to_vec())]);
-    G_SVGTAG_LINE "$Svg$line" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"line".to_vec())]);
-    G_SVGTAG_PATH "$Svg$path" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"path".to_vec())]);
-    G_SVGTAG_POLYGON "$Svg$polygon" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"polygon".to_vec())]);
-    G_SVGTAG_POLYLINE "$Svg$polyline" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"polyline".to_vec())]);
-    G_SVGTAG_RECT "$Svg$rect" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"rect".to_vec())]);
-    G_SVGTAG_USE "$Svg$use" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"use".to_vec())]);
-    G_SVGTAG_FEDISTANTLIGHT "$Svg$feDistantLight" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feDistantLight".to_vec())]);
-    G_SVGTAG_FEPOINTLIGHT "$Svg$fePointLight" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"fePointLight".to_vec())]);
-    G_SVGTAG_FESPOTLIGHT "$Svg$feSpotLight" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"feSpotLight".to_vec())]);
-    G_SVGTAG_ALTGLYPH "$Svg$altGlyph" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"altGlyph".to_vec())]);
-    G_SVGTAG_ALTGLYPHDEF "$Svg$altGlyphDef" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"altGlyphDef".to_vec())]);
-    G_SVGTAG_ALTGLYPHITEM "$Svg$altGlyphItem" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"altGlyphItem".to_vec())]);
-    G_SVGTAG_GLYPH "$Svg$glyph" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"glyph".to_vec())]);
-    G_SVGTAG_GLYPHREF "$Svg$glyphRef" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"glyphRef".to_vec())]);
-    G_SVGTAG_TEXTPATH "$Svg$textPath" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"textPath".to_vec())]);
-    G_SVGTAG_TEXT_ "$Svg$text_" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"text".to_vec())]);
-    G_SVGTAG_TREF "$Svg$tref" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"tref".to_vec())]);
-    G_SVGTAG_TSPAN "$Svg$tspan" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"tspan".to_vec())]);
-    G_SVGTAG_CLIPPATH "$Svg$clipPath" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"clipPath".to_vec())]);
-    G_SVGTAG_COLORPROFILE "$Svg$colorProfile" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"colorProfile".to_vec())]);
-    G_SVGTAG_CURSOR "$Svg$cursor" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"cursor".to_vec())]);
-    G_SVGTAG_FILTER "$Svg$filter" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"filter".to_vec())]);
-    G_SVGTAG_STYLE "$Svg$style" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"style".to_vec())]);
-    G_SVGTAG_VIEW "$Svg$view" = closure(vdom_node_ns3 as *const (), 3, &[mkstr(b"view".to_vec())]);
-    G_SVGATTR_ACCELERATE "$Svg$Attributes$accelerate" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"accelerate".to_vec())]);
-    G_SVGATTR_ACCENTHEIGHT "$Svg$Attributes$accentHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"accent-height".to_vec())]);
-    G_SVGATTR_ACCUMULATE "$Svg$Attributes$accumulate" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"accumulate".to_vec())]);
-    G_SVGATTR_ADDITIVE "$Svg$Attributes$additive" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"additive".to_vec())]);
-    G_SVGATTR_ALIGNMENTBASELINE "$Svg$Attributes$alignmentBaseline" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"alignment-baseline".to_vec())]);
-    G_SVGATTR_ALLOWREORDER "$Svg$Attributes$allowReorder" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"allowReorder".to_vec())]);
-    G_SVGATTR_ALPHABETIC "$Svg$Attributes$alphabetic" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"alphabetic".to_vec())]);
-    G_SVGATTR_AMPLITUDE "$Svg$Attributes$amplitude" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"amplitude".to_vec())]);
-    G_SVGATTR_ARABICFORM "$Svg$Attributes$arabicForm" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"arabic-form".to_vec())]);
-    G_SVGATTR_ASCENT "$Svg$Attributes$ascent" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"ascent".to_vec())]);
-    G_SVGATTR_ATTRIBUTENAME "$Svg$Attributes$attributeName" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"attributeName".to_vec())]);
-    G_SVGATTR_ATTRIBUTETYPE "$Svg$Attributes$attributeType" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"attributeType".to_vec())]);
-    G_SVGATTR_AUTOREVERSE "$Svg$Attributes$autoReverse" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"autoReverse".to_vec())]);
-    G_SVGATTR_AZIMUTH "$Svg$Attributes$azimuth" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"azimuth".to_vec())]);
-    G_SVGATTR_BASEFREQUENCY "$Svg$Attributes$baseFrequency" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"baseFrequency".to_vec())]);
-    G_SVGATTR_BASEPROFILE "$Svg$Attributes$baseProfile" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"baseProfile".to_vec())]);
-    G_SVGATTR_BASELINESHIFT "$Svg$Attributes$baselineShift" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"baseline-shift".to_vec())]);
-    G_SVGATTR_BBOX "$Svg$Attributes$bbox" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"bbox".to_vec())]);
-    G_SVGATTR_BEGIN "$Svg$Attributes$begin" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"begin".to_vec())]);
-    G_SVGATTR_BIAS "$Svg$Attributes$bias" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"bias".to_vec())]);
-    G_SVGATTR_BY "$Svg$Attributes$by" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"by".to_vec())]);
-    G_SVGATTR_CALCMODE "$Svg$Attributes$calcMode" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"calcMode".to_vec())]);
-    G_SVGATTR_CAPHEIGHT "$Svg$Attributes$capHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"cap-height".to_vec())]);
-    G_SVGATTR_CLASS "$Svg$Attributes$class" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"class".to_vec())]);
-    G_SVGATTR_CLIP "$Svg$Attributes$clip" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"clip".to_vec())]);
-    G_SVGATTR_CLIPPATH "$Svg$Attributes$clipPath" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"clip-path".to_vec())]);
-    G_SVGATTR_CLIPPATHUNITS "$Svg$Attributes$clipPathUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"clipPathUnits".to_vec())]);
-    G_SVGATTR_CLIPRULE "$Svg$Attributes$clipRule" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"clip-rule".to_vec())]);
-    G_SVGATTR_COLOR "$Svg$Attributes$color" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"color".to_vec())]);
-    G_SVGATTR_COLORINTERPOLATION "$Svg$Attributes$colorInterpolation" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"color-interpolation".to_vec())]);
-    G_SVGATTR_COLORINTERPOLATIONFILTERS "$Svg$Attributes$colorInterpolationFilters" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"color-interpolation-filters".to_vec())]);
-    G_SVGATTR_COLORPROFILE "$Svg$Attributes$colorProfile" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"color-profile".to_vec())]);
-    G_SVGATTR_COLORRENDERING "$Svg$Attributes$colorRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"color-rendering".to_vec())]);
-    G_SVGATTR_CONTENTSCRIPTTYPE "$Svg$Attributes$contentScriptType" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"contentScriptType".to_vec())]);
-    G_SVGATTR_CONTENTSTYLETYPE "$Svg$Attributes$contentStyleType" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"contentStyleType".to_vec())]);
-    G_SVGATTR_CURSOR "$Svg$Attributes$cursor" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"cursor".to_vec())]);
-    G_SVGATTR_CX "$Svg$Attributes$cx" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"cx".to_vec())]);
-    G_SVGATTR_CY "$Svg$Attributes$cy" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"cy".to_vec())]);
-    G_SVGATTR_D "$Svg$Attributes$d" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"d".to_vec())]);
-    G_SVGATTR_DECELERATE "$Svg$Attributes$decelerate" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"decelerate".to_vec())]);
-    G_SVGATTR_DESCENT "$Svg$Attributes$descent" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"descent".to_vec())]);
-    G_SVGATTR_DIFFUSECONSTANT "$Svg$Attributes$diffuseConstant" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"diffuseConstant".to_vec())]);
-    G_SVGATTR_DIRECTION "$Svg$Attributes$direction" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"direction".to_vec())]);
-    G_SVGATTR_DISPLAY "$Svg$Attributes$display" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"display".to_vec())]);
-    G_SVGATTR_DIVISOR "$Svg$Attributes$divisor" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"divisor".to_vec())]);
-    G_SVGATTR_DOMINANTBASELINE "$Svg$Attributes$dominantBaseline" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"dominant-baseline".to_vec())]);
-    G_SVGATTR_DUR "$Svg$Attributes$dur" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"dur".to_vec())]);
-    G_SVGATTR_DX "$Svg$Attributes$dx" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"dx".to_vec())]);
-    G_SVGATTR_DY "$Svg$Attributes$dy" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"dy".to_vec())]);
-    G_SVGATTR_EDGEMODE "$Svg$Attributes$edgeMode" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"edgeMode".to_vec())]);
-    G_SVGATTR_ELEVATION "$Svg$Attributes$elevation" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"elevation".to_vec())]);
-    G_SVGATTR_ENABLEBACKGROUND "$Svg$Attributes$enableBackground" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"enable-background".to_vec())]);
-    G_SVGATTR_END "$Svg$Attributes$end" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"end".to_vec())]);
-    G_SVGATTR_EXPONENT "$Svg$Attributes$exponent" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"exponent".to_vec())]);
-    G_SVGATTR_EXTERNALRESOURCESREQUIRED "$Svg$Attributes$externalResourcesRequired" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"externalResourcesRequired".to_vec())]);
-    G_SVGATTR_FILL "$Svg$Attributes$fill" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"fill".to_vec())]);
-    G_SVGATTR_FILLOPACITY "$Svg$Attributes$fillOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"fill-opacity".to_vec())]);
-    G_SVGATTR_FILLRULE "$Svg$Attributes$fillRule" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"fill-rule".to_vec())]);
-    G_SVGATTR_FILTER "$Svg$Attributes$filter" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"filter".to_vec())]);
-    G_SVGATTR_FILTERRES "$Svg$Attributes$filterRes" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"filterRes".to_vec())]);
-    G_SVGATTR_FILTERUNITS "$Svg$Attributes$filterUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"filterUnits".to_vec())]);
-    G_SVGATTR_FLOODCOLOR "$Svg$Attributes$floodColor" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"flood-color".to_vec())]);
-    G_SVGATTR_FLOODOPACITY "$Svg$Attributes$floodOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"flood-opacity".to_vec())]);
-    G_SVGATTR_FONTFAMILY "$Svg$Attributes$fontFamily" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"font-family".to_vec())]);
-    G_SVGATTR_FONTSIZE "$Svg$Attributes$fontSize" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"font-size".to_vec())]);
-    G_SVGATTR_FONTSIZEADJUST "$Svg$Attributes$fontSizeAdjust" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"font-size-adjust".to_vec())]);
-    G_SVGATTR_FONTSTRETCH "$Svg$Attributes$fontStretch" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"font-stretch".to_vec())]);
-    G_SVGATTR_FONTSTYLE "$Svg$Attributes$fontStyle" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"font-style".to_vec())]);
-    G_SVGATTR_FONTVARIANT "$Svg$Attributes$fontVariant" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"font-variant".to_vec())]);
-    G_SVGATTR_FONTWEIGHT "$Svg$Attributes$fontWeight" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"font-weight".to_vec())]);
-    G_SVGATTR_FORMAT "$Svg$Attributes$format" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"format".to_vec())]);
-    G_SVGATTR_FROM "$Svg$Attributes$from" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"from".to_vec())]);
-    G_SVGATTR_FX "$Svg$Attributes$fx" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"fx".to_vec())]);
-    G_SVGATTR_FY "$Svg$Attributes$fy" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"fy".to_vec())]);
-    G_SVGATTR_G1 "$Svg$Attributes$g1" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"g1".to_vec())]);
-    G_SVGATTR_G2 "$Svg$Attributes$g2" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"g2".to_vec())]);
-    G_SVGATTR_GLYPHNAME "$Svg$Attributes$glyphName" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"glyph-name".to_vec())]);
-    G_SVGATTR_GLYPHORIENTATIONHORIZONTAL "$Svg$Attributes$glyphOrientationHorizontal" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"glyph-orientation-horizontal".to_vec())]);
-    G_SVGATTR_GLYPHORIENTATIONVERTICAL "$Svg$Attributes$glyphOrientationVertical" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"glyph-orientation-vertical".to_vec())]);
-    G_SVGATTR_GLYPHREF "$Svg$Attributes$glyphRef" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"glyphRef".to_vec())]);
-    G_SVGATTR_GRADIENTTRANSFORM "$Svg$Attributes$gradientTransform" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"gradientTransform".to_vec())]);
-    G_SVGATTR_GRADIENTUNITS "$Svg$Attributes$gradientUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"gradientUnits".to_vec())]);
-    G_SVGATTR_HANGING "$Svg$Attributes$hanging" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"hanging".to_vec())]);
-    G_SVGATTR_HEIGHT "$Svg$Attributes$height" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"height".to_vec())]);
-    G_SVGATTR_HORIZADVX "$Svg$Attributes$horizAdvX" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"horiz-adv-x".to_vec())]);
-    G_SVGATTR_HORIZORIGINX "$Svg$Attributes$horizOriginX" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"horiz-origin-x".to_vec())]);
-    G_SVGATTR_HORIZORIGINY "$Svg$Attributes$horizOriginY" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"horiz-origin-y".to_vec())]);
-    G_SVGATTR_ID "$Svg$Attributes$id" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"id".to_vec())]);
-    G_SVGATTR_IDEOGRAPHIC "$Svg$Attributes$ideographic" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"ideographic".to_vec())]);
-    G_SVGATTR_IMAGERENDERING "$Svg$Attributes$imageRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"image-rendering".to_vec())]);
-    G_SVGATTR_IN2 "$Svg$Attributes$in2" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"in2".to_vec())]);
-    G_SVGATTR_IN_ "$Svg$Attributes$in_" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"in".to_vec())]);
-    G_SVGATTR_INTERCEPT "$Svg$Attributes$intercept" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"intercept".to_vec())]);
-    G_SVGATTR_K "$Svg$Attributes$k" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"k".to_vec())]);
-    G_SVGATTR_K1 "$Svg$Attributes$k1" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"k1".to_vec())]);
-    G_SVGATTR_K2 "$Svg$Attributes$k2" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"k2".to_vec())]);
-    G_SVGATTR_K3 "$Svg$Attributes$k3" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"k3".to_vec())]);
-    G_SVGATTR_K4 "$Svg$Attributes$k4" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"k4".to_vec())]);
-    G_SVGATTR_KERNELMATRIX "$Svg$Attributes$kernelMatrix" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"kernelMatrix".to_vec())]);
-    G_SVGATTR_KERNELUNITLENGTH "$Svg$Attributes$kernelUnitLength" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"kernelUnitLength".to_vec())]);
-    G_SVGATTR_KERNING "$Svg$Attributes$kerning" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"kerning".to_vec())]);
-    G_SVGATTR_KEYPOINTS "$Svg$Attributes$keyPoints" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"keyPoints".to_vec())]);
-    G_SVGATTR_KEYSPLINES "$Svg$Attributes$keySplines" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"keySplines".to_vec())]);
-    G_SVGATTR_KEYTIMES "$Svg$Attributes$keyTimes" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"keyTimes".to_vec())]);
-    G_SVGATTR_LANG "$Svg$Attributes$lang" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"lang".to_vec())]);
-    G_SVGATTR_LENGTHADJUST "$Svg$Attributes$lengthAdjust" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"lengthAdjust".to_vec())]);
-    G_SVGATTR_LETTERSPACING "$Svg$Attributes$letterSpacing" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"letter-spacing".to_vec())]);
-    G_SVGATTR_LIGHTINGCOLOR "$Svg$Attributes$lightingColor" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"lighting-color".to_vec())]);
-    G_SVGATTR_LIMITINGCONEANGLE "$Svg$Attributes$limitingConeAngle" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"limitingConeAngle".to_vec())]);
-    G_SVGATTR_LOCAL "$Svg$Attributes$local" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"local".to_vec())]);
-    G_SVGATTR_MARKEREND "$Svg$Attributes$markerEnd" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"marker-end".to_vec())]);
-    G_SVGATTR_MARKERHEIGHT "$Svg$Attributes$markerHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"markerHeight".to_vec())]);
-    G_SVGATTR_MARKERMID "$Svg$Attributes$markerMid" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"marker-mid".to_vec())]);
-    G_SVGATTR_MARKERSTART "$Svg$Attributes$markerStart" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"marker-start".to_vec())]);
-    G_SVGATTR_MARKERUNITS "$Svg$Attributes$markerUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"markerUnits".to_vec())]);
-    G_SVGATTR_MARKERWIDTH "$Svg$Attributes$markerWidth" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"markerWidth".to_vec())]);
-    G_SVGATTR_MASK "$Svg$Attributes$mask" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"mask".to_vec())]);
-    G_SVGATTR_MASKCONTENTUNITS "$Svg$Attributes$maskContentUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"maskContentUnits".to_vec())]);
-    G_SVGATTR_MASKUNITS "$Svg$Attributes$maskUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"maskUnits".to_vec())]);
-    G_SVGATTR_MATHEMATICAL "$Svg$Attributes$mathematical" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"mathematical".to_vec())]);
-    G_SVGATTR_MAX "$Svg$Attributes$max" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"max".to_vec())]);
-    G_SVGATTR_MEDIA "$Svg$Attributes$media" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"media".to_vec())]);
-    G_SVGATTR_METHOD "$Svg$Attributes$method" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"method".to_vec())]);
-    G_SVGATTR_MIN "$Svg$Attributes$min" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"min".to_vec())]);
-    G_SVGATTR_MODE "$Svg$Attributes$mode" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"mode".to_vec())]);
-    G_SVGATTR_NAME "$Svg$Attributes$name" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"name".to_vec())]);
-    G_SVGATTR_NUMOCTAVES "$Svg$Attributes$numOctaves" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"numOctaves".to_vec())]);
-    G_SVGATTR_OFFSET "$Svg$Attributes$offset" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"offset".to_vec())]);
-    G_SVGATTR_OPACITY "$Svg$Attributes$opacity" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"opacity".to_vec())]);
-    G_SVGATTR_OPERATOR "$Svg$Attributes$operator" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"operator".to_vec())]);
-    G_SVGATTR_ORDER "$Svg$Attributes$order" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"order".to_vec())]);
-    G_SVGATTR_ORIENT "$Svg$Attributes$orient" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"orient".to_vec())]);
-    G_SVGATTR_ORIENTATION "$Svg$Attributes$orientation" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"orientation".to_vec())]);
-    G_SVGATTR_ORIGIN "$Svg$Attributes$origin" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"origin".to_vec())]);
-    G_SVGATTR_OVERFLOW "$Svg$Attributes$overflow" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"overflow".to_vec())]);
-    G_SVGATTR_OVERLINEPOSITION "$Svg$Attributes$overlinePosition" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"overline-position".to_vec())]);
-    G_SVGATTR_OVERLINETHICKNESS "$Svg$Attributes$overlineThickness" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"overline-thickness".to_vec())]);
-    G_SVGATTR_PANOSE1 "$Svg$Attributes$panose1" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"panose-1".to_vec())]);
-    G_SVGATTR_PATH "$Svg$Attributes$path" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"path".to_vec())]);
-    G_SVGATTR_PATHLENGTH "$Svg$Attributes$pathLength" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"pathLength".to_vec())]);
-    G_SVGATTR_PATTERNCONTENTUNITS "$Svg$Attributes$patternContentUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"patternContentUnits".to_vec())]);
-    G_SVGATTR_PATTERNTRANSFORM "$Svg$Attributes$patternTransform" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"patternTransform".to_vec())]);
-    G_SVGATTR_PATTERNUNITS "$Svg$Attributes$patternUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"patternUnits".to_vec())]);
-    G_SVGATTR_POINTORDER "$Svg$Attributes$pointOrder" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"point-order".to_vec())]);
-    G_SVGATTR_POINTEREVENTS "$Svg$Attributes$pointerEvents" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"pointer-events".to_vec())]);
-    G_SVGATTR_POINTS "$Svg$Attributes$points" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"points".to_vec())]);
-    G_SVGATTR_POINTSATX "$Svg$Attributes$pointsAtX" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"pointsAtX".to_vec())]);
-    G_SVGATTR_POINTSATY "$Svg$Attributes$pointsAtY" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"pointsAtY".to_vec())]);
-    G_SVGATTR_POINTSATZ "$Svg$Attributes$pointsAtZ" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"pointsAtZ".to_vec())]);
-    G_SVGATTR_PRESERVEALPHA "$Svg$Attributes$preserveAlpha" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"preserveAlpha".to_vec())]);
-    G_SVGATTR_PRESERVEASPECTRATIO "$Svg$Attributes$preserveAspectRatio" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"preserveAspectRatio".to_vec())]);
-    G_SVGATTR_PRIMITIVEUNITS "$Svg$Attributes$primitiveUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"primitiveUnits".to_vec())]);
-    G_SVGATTR_R "$Svg$Attributes$r" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"r".to_vec())]);
-    G_SVGATTR_RADIUS "$Svg$Attributes$radius" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"radius".to_vec())]);
-    G_SVGATTR_REFX "$Svg$Attributes$refX" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"refX".to_vec())]);
-    G_SVGATTR_REFY "$Svg$Attributes$refY" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"refY".to_vec())]);
-    G_SVGATTR_RENDERINGINTENT "$Svg$Attributes$renderingIntent" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"rendering-intent".to_vec())]);
-    G_SVGATTR_REPEATCOUNT "$Svg$Attributes$repeatCount" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"repeatCount".to_vec())]);
-    G_SVGATTR_REPEATDUR "$Svg$Attributes$repeatDur" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"repeatDur".to_vec())]);
-    G_SVGATTR_REQUIREDEXTENSIONS "$Svg$Attributes$requiredExtensions" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"requiredExtensions".to_vec())]);
-    G_SVGATTR_REQUIREDFEATURES "$Svg$Attributes$requiredFeatures" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"requiredFeatures".to_vec())]);
-    G_SVGATTR_RESTART "$Svg$Attributes$restart" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"restart".to_vec())]);
-    G_SVGATTR_RESULT "$Svg$Attributes$result" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"result".to_vec())]);
-    G_SVGATTR_ROTATE "$Svg$Attributes$rotate" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"rotate".to_vec())]);
-    G_SVGATTR_RX "$Svg$Attributes$rx" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"rx".to_vec())]);
-    G_SVGATTR_RY "$Svg$Attributes$ry" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"ry".to_vec())]);
-    G_SVGATTR_SCALE "$Svg$Attributes$scale" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"scale".to_vec())]);
-    G_SVGATTR_SEED "$Svg$Attributes$seed" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"seed".to_vec())]);
-    G_SVGATTR_SHAPERENDERING "$Svg$Attributes$shapeRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"shape-rendering".to_vec())]);
-    G_SVGATTR_SLOPE "$Svg$Attributes$slope" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"slope".to_vec())]);
-    G_SVGATTR_SPACING "$Svg$Attributes$spacing" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"spacing".to_vec())]);
-    G_SVGATTR_SPECULARCONSTANT "$Svg$Attributes$specularConstant" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"specularConstant".to_vec())]);
-    G_SVGATTR_SPECULAREXPONENT "$Svg$Attributes$specularExponent" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"specularExponent".to_vec())]);
-    G_SVGATTR_SPEED "$Svg$Attributes$speed" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"speed".to_vec())]);
-    G_SVGATTR_SPREADMETHOD "$Svg$Attributes$spreadMethod" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"spreadMethod".to_vec())]);
-    G_SVGATTR_STARTOFFSET "$Svg$Attributes$startOffset" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"startOffset".to_vec())]);
-    G_SVGATTR_STDDEVIATION "$Svg$Attributes$stdDeviation" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stdDeviation".to_vec())]);
-    G_SVGATTR_STEMH "$Svg$Attributes$stemh" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stemh".to_vec())]);
-    G_SVGATTR_STEMV "$Svg$Attributes$stemv" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stemv".to_vec())]);
-    G_SVGATTR_STITCHTILES "$Svg$Attributes$stitchTiles" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stitchTiles".to_vec())]);
-    G_SVGATTR_STOPCOLOR "$Svg$Attributes$stopColor" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stop-color".to_vec())]);
-    G_SVGATTR_STOPOPACITY "$Svg$Attributes$stopOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stop-opacity".to_vec())]);
-    G_SVGATTR_STRIKETHROUGHPOSITION "$Svg$Attributes$strikethroughPosition" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"strikethrough-position".to_vec())]);
-    G_SVGATTR_STRIKETHROUGHTHICKNESS "$Svg$Attributes$strikethroughThickness" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"strikethrough-thickness".to_vec())]);
-    G_SVGATTR_STRING "$Svg$Attributes$string" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"string".to_vec())]);
-    G_SVGATTR_STROKE "$Svg$Attributes$stroke" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke".to_vec())]);
-    G_SVGATTR_STROKEDASHARRAY "$Svg$Attributes$strokeDasharray" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke-dasharray".to_vec())]);
-    G_SVGATTR_STROKEDASHOFFSET "$Svg$Attributes$strokeDashoffset" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke-dashoffset".to_vec())]);
-    G_SVGATTR_STROKELINECAP "$Svg$Attributes$strokeLinecap" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke-linecap".to_vec())]);
-    G_SVGATTR_STROKELINEJOIN "$Svg$Attributes$strokeLinejoin" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke-linejoin".to_vec())]);
-    G_SVGATTR_STROKEMITERLIMIT "$Svg$Attributes$strokeMiterlimit" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke-miterlimit".to_vec())]);
-    G_SVGATTR_STROKEOPACITY "$Svg$Attributes$strokeOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke-opacity".to_vec())]);
-    G_SVGATTR_STROKEWIDTH "$Svg$Attributes$strokeWidth" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"stroke-width".to_vec())]);
-    G_SVGATTR_STYLE "$Svg$Attributes$style" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"style".to_vec())]);
-    G_SVGATTR_SURFACESCALE "$Svg$Attributes$surfaceScale" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"surfaceScale".to_vec())]);
-    G_SVGATTR_SYSTEMLANGUAGE "$Svg$Attributes$systemLanguage" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"systemLanguage".to_vec())]);
-    G_SVGATTR_TABLEVALUES "$Svg$Attributes$tableValues" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"tableValues".to_vec())]);
-    G_SVGATTR_TARGET "$Svg$Attributes$target" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"target".to_vec())]);
-    G_SVGATTR_TARGETX "$Svg$Attributes$targetX" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"targetX".to_vec())]);
-    G_SVGATTR_TARGETY "$Svg$Attributes$targetY" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"targetY".to_vec())]);
-    G_SVGATTR_TEXTANCHOR "$Svg$Attributes$textAnchor" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"text-anchor".to_vec())]);
-    G_SVGATTR_TEXTDECORATION "$Svg$Attributes$textDecoration" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"text-decoration".to_vec())]);
-    G_SVGATTR_TEXTLENGTH "$Svg$Attributes$textLength" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"textLength".to_vec())]);
-    G_SVGATTR_TEXTRENDERING "$Svg$Attributes$textRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"text-rendering".to_vec())]);
-    G_SVGATTR_TITLE "$Svg$Attributes$title" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"title".to_vec())]);
-    G_SVGATTR_TO "$Svg$Attributes$to" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"to".to_vec())]);
-    G_SVGATTR_TRANSFORM "$Svg$Attributes$transform" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"transform".to_vec())]);
-    G_SVGATTR_TYPE_ "$Svg$Attributes$type_" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"type".to_vec())]);
-    G_SVGATTR_U1 "$Svg$Attributes$u1" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"u1".to_vec())]);
-    G_SVGATTR_U2 "$Svg$Attributes$u2" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"u2".to_vec())]);
-    G_SVGATTR_UNDERLINEPOSITION "$Svg$Attributes$underlinePosition" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"underline-position".to_vec())]);
-    G_SVGATTR_UNDERLINETHICKNESS "$Svg$Attributes$underlineThickness" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"underline-thickness".to_vec())]);
-    G_SVGATTR_UNICODE "$Svg$Attributes$unicode" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"unicode".to_vec())]);
-    G_SVGATTR_UNICODEBIDI "$Svg$Attributes$unicodeBidi" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"unicode-bidi".to_vec())]);
-    G_SVGATTR_UNICODERANGE "$Svg$Attributes$unicodeRange" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"unicode-range".to_vec())]);
-    G_SVGATTR_UNITSPEREM "$Svg$Attributes$unitsPerEm" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"units-per-em".to_vec())]);
-    G_SVGATTR_VALPHABETIC "$Svg$Attributes$vAlphabetic" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"v-alphabetic".to_vec())]);
-    G_SVGATTR_VHANGING "$Svg$Attributes$vHanging" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"v-hanging".to_vec())]);
-    G_SVGATTR_VIDEOGRAPHIC "$Svg$Attributes$vIdeographic" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"v-ideographic".to_vec())]);
-    G_SVGATTR_VMATHEMATICAL "$Svg$Attributes$vMathematical" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"v-mathematical".to_vec())]);
-    G_SVGATTR_VALUES "$Svg$Attributes$values" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"values".to_vec())]);
-    G_SVGATTR_VERSION "$Svg$Attributes$version" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"version".to_vec())]);
-    G_SVGATTR_VERTADVY "$Svg$Attributes$vertAdvY" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"vert-adv-y".to_vec())]);
-    G_SVGATTR_VERTORIGINX "$Svg$Attributes$vertOriginX" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"vert-origin-x".to_vec())]);
-    G_SVGATTR_VERTORIGINY "$Svg$Attributes$vertOriginY" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"vert-origin-y".to_vec())]);
-    G_SVGATTR_VIEWBOX "$Svg$Attributes$viewBox" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"viewBox".to_vec())]);
-    G_SVGATTR_VIEWTARGET "$Svg$Attributes$viewTarget" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"viewTarget".to_vec())]);
-    G_SVGATTR_VISIBILITY "$Svg$Attributes$visibility" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"visibility".to_vec())]);
-    G_SVGATTR_WIDTH "$Svg$Attributes$width" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"width".to_vec())]);
-    G_SVGATTR_WIDTHS "$Svg$Attributes$widths" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"widths".to_vec())]);
-    G_SVGATTR_WORDSPACING "$Svg$Attributes$wordSpacing" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"word-spacing".to_vec())]);
-    G_SVGATTR_WRITINGMODE "$Svg$Attributes$writingMode" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"writing-mode".to_vec())]);
-    G_SVGATTR_X "$Svg$Attributes$x" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"x".to_vec())]);
-    G_SVGATTR_X1 "$Svg$Attributes$x1" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"x1".to_vec())]);
-    G_SVGATTR_X2 "$Svg$Attributes$x2" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"x2".to_vec())]);
-    G_SVGATTR_XCHANNELSELECTOR "$Svg$Attributes$xChannelSelector" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xChannelSelector".to_vec())]);
-    G_SVGATTR_XHEIGHT "$Svg$Attributes$xHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"x-height".to_vec())]);
-    G_SVGATTR_XLINKACTUATE "$Svg$Attributes$xlinkActuate" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xlink:actuate".to_vec())]);
-    G_SVGATTR_XLINKARCROLE "$Svg$Attributes$xlinkArcrole" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xlink:arcrole".to_vec())]);
-    G_SVGATTR_XLINKHREF "$Svg$Attributes$xlinkHref" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xlink:href".to_vec())]);
-    G_SVGATTR_XLINKROLE "$Svg$Attributes$xlinkRole" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xlink:role".to_vec())]);
-    G_SVGATTR_XLINKSHOW "$Svg$Attributes$xlinkShow" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xlink:show".to_vec())]);
-    G_SVGATTR_XLINKTITLE "$Svg$Attributes$xlinkTitle" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xlink:title".to_vec())]);
-    G_SVGATTR_XLINKTYPE "$Svg$Attributes$xlinkType" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xlink:type".to_vec())]);
-    G_SVGATTR_XMLBASE "$Svg$Attributes$xmlBase" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xml:base".to_vec())]);
-    G_SVGATTR_XMLLANG "$Svg$Attributes$xmlLang" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xml:lang".to_vec())]);
-    G_SVGATTR_XMLSPACE "$Svg$Attributes$xmlSpace" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"xml:space".to_vec())]);
-    G_SVGATTR_Y "$Svg$Attributes$y" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"y".to_vec())]);
-    G_SVGATTR_Y1 "$Svg$Attributes$y1" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"y1".to_vec())]);
-    G_SVGATTR_Y2 "$Svg$Attributes$y2" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"y2".to_vec())]);
-    G_SVGATTR_YCHANNELSELECTOR "$Svg$Attributes$yChannelSelector" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"yChannelSelector".to_vec())]);
-    G_SVGATTR_Z "$Svg$Attributes$z" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"z".to_vec())]);
-    G_SVGATTR_ZOOMANDPAN "$Svg$Attributes$zoomAndPan" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"zoomAndPan".to_vec())]);
-    G_HTMLTAG_DIV "$Html$div" = closure(vdom_node3 as *const (), 3, &[mkstr(b"div".to_vec())]);
-    G_HTMLTAG_SPAN "$Html$span" = closure(vdom_node3 as *const (), 3, &[mkstr(b"span".to_vec())]);
-    G_HTMLTAG_P "$Html$p" = closure(vdom_node3 as *const (), 3, &[mkstr(b"p".to_vec())]);
-    G_HTMLTAG_A "$Html$a" = closure(vdom_node3 as *const (), 3, &[mkstr(b"a".to_vec())]);
-    G_HTMLTAG_IMG "$Html$img" = closure(vdom_node3 as *const (), 3, &[mkstr(b"img".to_vec())]);
-    G_HTMLTAG_BR "$Html$br" = closure(vdom_node3 as *const (), 3, &[mkstr(b"br".to_vec())]);
-    G_HTMLTAG_HR "$Html$hr" = closure(vdom_node3 as *const (), 3, &[mkstr(b"hr".to_vec())]);
-    G_HTMLTAG_PRE "$Html$pre" = closure(vdom_node3 as *const (), 3, &[mkstr(b"pre".to_vec())]);
-    G_HTMLTAG_CODE "$Html$code" = closure(vdom_node3 as *const (), 3, &[mkstr(b"code".to_vec())]);
-    G_HTMLTAG_EM "$Html$em" = closure(vdom_node3 as *const (), 3, &[mkstr(b"em".to_vec())]);
-    G_HTMLTAG_STRONG "$Html$strong" = closure(vdom_node3 as *const (), 3, &[mkstr(b"strong".to_vec())]);
-    G_HTMLTAG_I "$Html$i" = closure(vdom_node3 as *const (), 3, &[mkstr(b"i".to_vec())]);
-    G_HTMLTAG_B "$Html$b" = closure(vdom_node3 as *const (), 3, &[mkstr(b"b".to_vec())]);
-    G_HTMLTAG_U "$Html$u" = closure(vdom_node3 as *const (), 3, &[mkstr(b"u".to_vec())]);
-    G_HTMLTAG_SUB "$Html$sub" = closure(vdom_node3 as *const (), 3, &[mkstr(b"sub".to_vec())]);
-    G_HTMLTAG_SUP "$Html$sup" = closure(vdom_node3 as *const (), 3, &[mkstr(b"sup".to_vec())]);
-    G_HTMLTAG_H1 "$Html$h1" = closure(vdom_node3 as *const (), 3, &[mkstr(b"h1".to_vec())]);
-    G_HTMLTAG_H2 "$Html$h2" = closure(vdom_node3 as *const (), 3, &[mkstr(b"h2".to_vec())]);
-    G_HTMLTAG_H3 "$Html$h3" = closure(vdom_node3 as *const (), 3, &[mkstr(b"h3".to_vec())]);
-    G_HTMLTAG_H4 "$Html$h4" = closure(vdom_node3 as *const (), 3, &[mkstr(b"h4".to_vec())]);
-    G_HTMLTAG_H5 "$Html$h5" = closure(vdom_node3 as *const (), 3, &[mkstr(b"h5".to_vec())]);
-    G_HTMLTAG_H6 "$Html$h6" = closure(vdom_node3 as *const (), 3, &[mkstr(b"h6".to_vec())]);
-    G_HTMLTAG_UL "$Html$ul" = closure(vdom_node3 as *const (), 3, &[mkstr(b"ul".to_vec())]);
-    G_HTMLTAG_OL "$Html$ol" = closure(vdom_node3 as *const (), 3, &[mkstr(b"ol".to_vec())]);
-    G_HTMLTAG_LI "$Html$li" = closure(vdom_node3 as *const (), 3, &[mkstr(b"li".to_vec())]);
-    G_HTMLTAG_DL "$Html$dl" = closure(vdom_node3 as *const (), 3, &[mkstr(b"dl".to_vec())]);
-    G_HTMLTAG_DT "$Html$dt" = closure(vdom_node3 as *const (), 3, &[mkstr(b"dt".to_vec())]);
-    G_HTMLTAG_DD "$Html$dd" = closure(vdom_node3 as *const (), 3, &[mkstr(b"dd".to_vec())]);
-    G_HTMLTAG_TABLE "$Html$table" = closure(vdom_node3 as *const (), 3, &[mkstr(b"table".to_vec())]);
-    G_HTMLTAG_CAPTION "$Html$caption" = closure(vdom_node3 as *const (), 3, &[mkstr(b"caption".to_vec())]);
-    G_HTMLTAG_THEAD "$Html$thead" = closure(vdom_node3 as *const (), 3, &[mkstr(b"thead".to_vec())]);
-    G_HTMLTAG_TBODY "$Html$tbody" = closure(vdom_node3 as *const (), 3, &[mkstr(b"tbody".to_vec())]);
-    G_HTMLTAG_TFOOT "$Html$tfoot" = closure(vdom_node3 as *const (), 3, &[mkstr(b"tfoot".to_vec())]);
-    G_HTMLTAG_TR "$Html$tr" = closure(vdom_node3 as *const (), 3, &[mkstr(b"tr".to_vec())]);
-    G_HTMLTAG_TD "$Html$td" = closure(vdom_node3 as *const (), 3, &[mkstr(b"td".to_vec())]);
-    G_HTMLTAG_TH "$Html$th" = closure(vdom_node3 as *const (), 3, &[mkstr(b"th".to_vec())]);
-    G_HTMLTAG_FORM "$Html$form" = closure(vdom_node3 as *const (), 3, &[mkstr(b"form".to_vec())]);
-    G_HTMLTAG_FIELDSET "$Html$fieldset" = closure(vdom_node3 as *const (), 3, &[mkstr(b"fieldset".to_vec())]);
-    G_HTMLTAG_LEGEND "$Html$legend" = closure(vdom_node3 as *const (), 3, &[mkstr(b"legend".to_vec())]);
-    G_HTMLTAG_LABEL "$Html$label" = closure(vdom_node3 as *const (), 3, &[mkstr(b"label".to_vec())]);
-    G_HTMLTAG_INPUT "$Html$input" = closure(vdom_node3 as *const (), 3, &[mkstr(b"input".to_vec())]);
-    G_HTMLTAG_TEXTAREA "$Html$textarea" = closure(vdom_node3 as *const (), 3, &[mkstr(b"textarea".to_vec())]);
-    G_HTMLTAG_BUTTON "$Html$button" = closure(vdom_node3 as *const (), 3, &[mkstr(b"button".to_vec())]);
-    G_HTMLTAG_SELECT "$Html$select" = closure(vdom_node3 as *const (), 3, &[mkstr(b"select".to_vec())]);
-    G_HTMLTAG_OPTION "$Html$option" = closure(vdom_node3 as *const (), 3, &[mkstr(b"option".to_vec())]);
-    G_HTMLTAG_SECTION "$Html$section" = closure(vdom_node3 as *const (), 3, &[mkstr(b"section".to_vec())]);
-    G_HTMLTAG_HEADER "$Html$header" = closure(vdom_node3 as *const (), 3, &[mkstr(b"header".to_vec())]);
-    G_HTMLTAG_FOOTER "$Html$footer" = closure(vdom_node3 as *const (), 3, &[mkstr(b"footer".to_vec())]);
-    G_HTMLTAG_NAV "$Html$nav" = closure(vdom_node3 as *const (), 3, &[mkstr(b"nav".to_vec())]);
-    G_HTMLTAG_ARTICLE "$Html$article" = closure(vdom_node3 as *const (), 3, &[mkstr(b"article".to_vec())]);
-    G_HTMLTAG_ASIDE "$Html$aside" = closure(vdom_node3 as *const (), 3, &[mkstr(b"aside".to_vec())]);
-    G_HTMLTAG_MAIN_ "$Html$main_" = closure(vdom_node3 as *const (), 3, &[mkstr(b"main".to_vec())]);
-    G_HTMLTAG_FIGURE "$Html$figure" = closure(vdom_node3 as *const (), 3, &[mkstr(b"figure".to_vec())]);
-    G_HTMLTAG_FIGCAPTION "$Html$figcaption" = closure(vdom_node3 as *const (), 3, &[mkstr(b"figcaption".to_vec())]);
-    G_HTMLTAG_BLOCKQUOTE "$Html$blockquote" = closure(vdom_node3 as *const (), 3, &[mkstr(b"blockquote".to_vec())]);
-    G_HTMLTAG_IFRAME "$Html$iframe" = closure(vdom_node3 as *const (), 3, &[mkstr(b"iframe".to_vec())]);
-    G_HTMLTAG_CANVAS "$Html$canvas" = closure(vdom_node3 as *const (), 3, &[mkstr(b"canvas".to_vec())]);
-    G_HTMLTAG_AUDIO "$Html$audio" = closure(vdom_node3 as *const (), 3, &[mkstr(b"audio".to_vec())]);
-    G_HTMLTAG_VIDEO "$Html$video" = closure(vdom_node3 as *const (), 3, &[mkstr(b"video".to_vec())]);
-    G_HTMLTAG_SOURCE "$Html$source" = closure(vdom_node3 as *const (), 3, &[mkstr(b"source".to_vec())]);
-    G_HTMLTAG_SMALL "$Html$small" = closure(vdom_node3 as *const (), 3, &[mkstr(b"small".to_vec())]);
-    G_HTMLTAG_CITE "$Html$cite" = closure(vdom_node3 as *const (), 3, &[mkstr(b"cite".to_vec())]);
-    G_HTMLTAG_DETAILS "$Html$details" = closure(vdom_node3 as *const (), 3, &[mkstr(b"details".to_vec())]);
-    G_HTMLTAG_SUMMARY "$Html$summary" = closure(vdom_node3 as *const (), 3, &[mkstr(b"summary".to_vec())]);
-    G_HTMLTAG_ABBR "$Html$abbr" = closure(vdom_node3 as *const (), 3, &[mkstr(b"abbr".to_vec())]);
-    G_HTMLTAG_ADDRESS "$Html$address" = closure(vdom_node3 as *const (), 3, &[mkstr(b"address".to_vec())]);
-    G_HTMLTAG_MARK "$Html$mark" = closure(vdom_node3 as *const (), 3, &[mkstr(b"mark".to_vec())]);
-    G_HTMLTAG_METER "$Html$meter" = closure(vdom_node3 as *const (), 3, &[mkstr(b"meter".to_vec())]);
-    G_HTMLTAG_PROGRESS "$Html$progress" = closure(vdom_node3 as *const (), 3, &[mkstr(b"progress".to_vec())]);
-    G_HTMLTAG_OUTPUT "$Html$output" = closure(vdom_node3 as *const (), 3, &[mkstr(b"output".to_vec())]);
-    G_HTMLTAG_DATALIST "$Html$datalist" = closure(vdom_node3 as *const (), 3, &[mkstr(b"datalist".to_vec())]);
-    G_HTMLTAG_OPTGROUP "$Html$optgroup" = closure(vdom_node3 as *const (), 3, &[mkstr(b"optgroup".to_vec())]);
-    G_HTMLTAG_S "$Html$s" = closure(vdom_node3 as *const (), 3, &[mkstr(b"s".to_vec())]);
-    G_HTMLTAG_Q "$Html$q" = closure(vdom_node3 as *const (), 3, &[mkstr(b"q".to_vec())]);
-    G_HTMLTAG_DEL "$Html$del" = closure(vdom_node3 as *const (), 3, &[mkstr(b"del".to_vec())]);
-    G_HTMLTAG_INS "$Html$ins" = closure(vdom_node3 as *const (), 3, &[mkstr(b"ins".to_vec())]);
-    G_HTMLTAG_COL "$Html$col" = closure(vdom_node3 as *const (), 3, &[mkstr(b"col".to_vec())]);
-    G_HTMLTAG_COLGROUP "$Html$colgroup" = closure(vdom_node3 as *const (), 3, &[mkstr(b"colgroup".to_vec())]);
-    G_HTMLTAG_TRACK "$Html$track" = closure(vdom_node3 as *const (), 3, &[mkstr(b"track".to_vec())]);
-    G_HTMLTAG_EMBED "$Html$embed" = closure(vdom_node3 as *const (), 3, &[mkstr(b"embed".to_vec())]);
-    G_HTMLTAG_OBJECT "$Html$object" = closure(vdom_node3 as *const (), 3, &[mkstr(b"object".to_vec())]);
-    G_HTMLTAG_PARAM "$Html$param" = closure(vdom_node3 as *const (), 3, &[mkstr(b"param".to_vec())]);
-    G_HTMLTAG_MATH "$Html$math" = closure(vdom_node3 as *const (), 3, &[mkstr(b"math".to_vec())]);
-    G_HTMLTAG_DFN "$Html$dfn" = closure(vdom_node3 as *const (), 3, &[mkstr(b"dfn".to_vec())]);
-    G_HTMLTAG_TIME "$Html$time" = closure(vdom_node3 as *const (), 3, &[mkstr(b"time".to_vec())]);
-    G_HTMLTAG_VAR "$Html$var" = closure(vdom_node3 as *const (), 3, &[mkstr(b"var".to_vec())]);
-    G_HTMLTAG_SAMP "$Html$samp" = closure(vdom_node3 as *const (), 3, &[mkstr(b"samp".to_vec())]);
-    G_HTMLTAG_KBD "$Html$kbd" = closure(vdom_node3 as *const (), 3, &[mkstr(b"kbd".to_vec())]);
-    G_HTMLTAG_RUBY "$Html$ruby" = closure(vdom_node3 as *const (), 3, &[mkstr(b"ruby".to_vec())]);
-    G_HTMLTAG_RT "$Html$rt" = closure(vdom_node3 as *const (), 3, &[mkstr(b"rt".to_vec())]);
-    G_HTMLTAG_RP "$Html$rp" = closure(vdom_node3 as *const (), 3, &[mkstr(b"rp".to_vec())]);
-    G_HTMLTAG_BDI "$Html$bdi" = closure(vdom_node3 as *const (), 3, &[mkstr(b"bdi".to_vec())]);
-    G_HTMLTAG_BDO "$Html$bdo" = closure(vdom_node3 as *const (), 3, &[mkstr(b"bdo".to_vec())]);
-    G_HTMLTAG_WBR "$Html$wbr" = closure(vdom_node3 as *const (), 3, &[mkstr(b"wbr".to_vec())]);
-    G_HTMLTAG_MENU "$Html$menu" = closure(vdom_node3 as *const (), 3, &[mkstr(b"menu".to_vec())]);
-    G_HTMLTAG_MENUITEM "$Html$menuitem" = closure(vdom_node3 as *const (), 3, &[mkstr(b"menuitem".to_vec())]);
-    G_HTMLATTR_CLASS "$Html$Attributes$class" = closure(attr_property2 as *const (), 2, &[mkstr(b"className".to_vec())]);
-    G_HTMLATTR_ID "$Html$Attributes$id" = closure(attr_property2 as *const (), 2, &[mkstr(b"id".to_vec())]);
-    G_HTMLATTR_TITLE "$Html$Attributes$title" = closure(attr_property2 as *const (), 2, &[mkstr(b"title".to_vec())]);
-    G_HTMLATTR_HREF "$Html$Attributes$href" = closure(attr_property2 as *const (), 2, &[mkstr(b"href".to_vec())]);
-    G_HTMLATTR_SRC "$Html$Attributes$src" = closure(attr_property2 as *const (), 2, &[mkstr(b"src".to_vec())]);
-    G_HTMLATTR_ALT "$Html$Attributes$alt" = closure(attr_property2 as *const (), 2, &[mkstr(b"alt".to_vec())]);
-    G_HTMLATTR_NAME "$Html$Attributes$name" = closure(attr_property2 as *const (), 2, &[mkstr(b"name".to_vec())]);
-    G_HTMLATTR_PLACEHOLDER "$Html$Attributes$placeholder" = closure(attr_property2 as *const (), 2, &[mkstr(b"placeholder".to_vec())]);
-    G_HTMLATTR_VALUE "$Html$Attributes$value" = closure(attr_property2 as *const (), 2, &[mkstr(b"value".to_vec())]);
-    G_HTMLATTR_TYPE_ "$Html$Attributes$type_" = closure(attr_property2 as *const (), 2, &[mkstr(b"type".to_vec())]);
-    G_HTMLATTR_DRAGGABLE "$Html$Attributes$draggable" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"draggable".to_vec())]);
-    G_HTMLATTR_FOR "$Html$Attributes$for" = closure(attr_property2 as *const (), 2, &[mkstr(b"htmlFor".to_vec())]);
-    G_HTMLATTR_ACTION "$Html$Attributes$action" = closure(attr_property2 as *const (), 2, &[mkstr(b"action".to_vec())]);
-    G_HTMLATTR_METHOD "$Html$Attributes$method" = closure(attr_property2 as *const (), 2, &[mkstr(b"method".to_vec())]);
-    G_HTMLATTR_TARGET "$Html$Attributes$target" = closure(attr_property2 as *const (), 2, &[mkstr(b"target".to_vec())]);
-    G_HTMLATTR_REL "$Html$Attributes$rel" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"rel".to_vec())]);
-    G_HTMLATTR_WRAP "$Html$Attributes$wrap" = closure(attr_property2 as *const (), 2, &[mkstr(b"wrap".to_vec())]);
-    G_HTMLATTR_ACCEPT "$Html$Attributes$accept" = closure(attr_property2 as *const (), 2, &[mkstr(b"accept".to_vec())]);
-    G_HTMLATTR_LIST "$Html$Attributes$list" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"list".to_vec())]);
-    G_HTMLATTR_MAX "$Html$Attributes$max" = closure(attr_property2 as *const (), 2, &[mkstr(b"max".to_vec())]);
-    G_HTMLATTR_MIN "$Html$Attributes$min" = closure(attr_property2 as *const (), 2, &[mkstr(b"min".to_vec())]);
-    G_HTMLATTR_STEP "$Html$Attributes$step" = closure(attr_property2 as *const (), 2, &[mkstr(b"step".to_vec())]);
-    G_HTMLATTR_PATTERN "$Html$Attributes$pattern" = closure(attr_property2 as *const (), 2, &[mkstr(b"pattern".to_vec())]);
-    G_HTMLATTR_LANG "$Html$Attributes$lang" = closure(attr_property2 as *const (), 2, &[mkstr(b"lang".to_vec())]);
-    G_HTMLATTR_DIR "$Html$Attributes$dir" = closure(attr_property2 as *const (), 2, &[mkstr(b"dir".to_vec())]);
-    G_HTMLATTR_DOWNLOAD "$Html$Attributes$download" = closure(attr_property2 as *const (), 2, &[mkstr(b"download".to_vec())]);
-    G_HTMLATTR_HREFLANG "$Html$Attributes$hreflang" = closure(attr_property2 as *const (), 2, &[mkstr(b"hreflang".to_vec())]);
-    G_HTMLATTR_MEDIA "$Html$Attributes$media" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"media".to_vec())]);
-    G_HTMLATTR_PING "$Html$Attributes$ping" = closure(attr_property2 as *const (), 2, &[mkstr(b"ping".to_vec())]);
-    G_HTMLATTR_USEMAP "$Html$Attributes$usemap" = closure(attr_property2 as *const (), 2, &[mkstr(b"useMap".to_vec())]);
-    G_HTMLATTR_SHAPE "$Html$Attributes$shape" = closure(attr_property2 as *const (), 2, &[mkstr(b"shape".to_vec())]);
-    G_HTMLATTR_COORDS "$Html$Attributes$coords" = closure(attr_property2 as *const (), 2, &[mkstr(b"coords".to_vec())]);
-    G_HTMLATTR_ENCTYPE "$Html$Attributes$enctype" = closure(attr_property2 as *const (), 2, &[mkstr(b"enctype".to_vec())]);
-    G_HTMLATTR_DATETIME "$Html$Attributes$datetime" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"datetime".to_vec())]);
-    G_HTMLATTR_CHARSET "$Html$Attributes$charset" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"charset".to_vec())]);
-    G_HTMLATTR_CONTENT "$Html$Attributes$content" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"content".to_vec())]);
-    G_HTMLATTR_HTTPEQUIV "$Html$Attributes$httpEquiv" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"http-equiv".to_vec())]);
-    G_HTMLATTR_POSTER "$Html$Attributes$poster" = closure(attr_property2 as *const (), 2, &[mkstr(b"poster".to_vec())]);
-    G_HTMLATTR_KIND "$Html$Attributes$kind" = closure(attr_property2 as *const (), 2, &[mkstr(b"kind".to_vec())]);
-    G_HTMLATTR_SRCLANG "$Html$Attributes$srclang" = closure(attr_property2 as *const (), 2, &[mkstr(b"srclang".to_vec())]);
-    G_HTMLATTR_SANDBOX "$Html$Attributes$sandbox" = closure(attr_property2 as *const (), 2, &[mkstr(b"sandbox".to_vec())]);
-    G_HTMLATTR_SRCDOC "$Html$Attributes$srcdoc" = closure(attr_property2 as *const (), 2, &[mkstr(b"srcdoc".to_vec())]);
-    G_HTMLATTR_MANIFEST "$Html$Attributes$manifest" = closure(attr_attribute2 as *const (), 2, &[mkstr(b"manifest".to_vec())]);
-    G_HTMLATTR_HEADERS "$Html$Attributes$headers" = closure(attr_property2 as *const (), 2, &[mkstr(b"headers".to_vec())]);
-    G_HTMLATTR_SCOPE "$Html$Attributes$scope" = closure(attr_property2 as *const (), 2, &[mkstr(b"scope".to_vec())]);
-    G_HTMLATTR_ACCESSKEY "$Html$Attributes$accesskey" = closure(attr_property2 as *const (), 2, &[mkstr(b"accessKey".to_vec())]);
-    G_HTMLATTR_CITE "$Html$Attributes$cite" = closure(attr_property2 as *const (), 2, &[mkstr(b"cite".to_vec())]);
-    G_HTMLATTR_ALIGN "$Html$Attributes$align" = closure(attr_property2 as *const (), 2, &[mkstr(b"align".to_vec())]);
-    G_HTMLATTR_ACCEPTCHARSET "$Html$Attributes$acceptCharset" = closure(attr_property2 as *const (), 2, &[mkstr(b"acceptCharset".to_vec())]);
-    G_HTMLATTR_CHECKED "$Html$Attributes$checked" = closure(attr_property2 as *const (), 2, &[mkstr(b"checked".to_vec())]);
-    G_HTMLATTR_SELECTED "$Html$Attributes$selected" = closure(attr_property2 as *const (), 2, &[mkstr(b"selected".to_vec())]);
-    G_HTMLATTR_DISABLED "$Html$Attributes$disabled" = closure(attr_property2 as *const (), 2, &[mkstr(b"disabled".to_vec())]);
-    G_HTMLATTR_HIDDEN "$Html$Attributes$hidden" = closure(attr_property2 as *const (), 2, &[mkstr(b"hidden".to_vec())]);
-    G_HTMLATTR_READONLY "$Html$Attributes$readonly" = closure(attr_property2 as *const (), 2, &[mkstr(b"readOnly".to_vec())]);
-    G_HTMLATTR_REQUIRED "$Html$Attributes$required" = closure(attr_property2 as *const (), 2, &[mkstr(b"required".to_vec())]);
-    G_HTMLATTR_AUTOFOCUS "$Html$Attributes$autofocus" = closure(attr_property2 as *const (), 2, &[mkstr(b"autofocus".to_vec())]);
-    G_HTMLATTR_CONTENTEDITABLE "$Html$Attributes$contenteditable" = closure(attr_property2 as *const (), 2, &[mkstr(b"contentEditable".to_vec())]);
-    G_HTMLATTR_AUTOPLAY "$Html$Attributes$autoplay" = closure(attr_property2 as *const (), 2, &[mkstr(b"autoplay".to_vec())]);
-    G_HTMLATTR_CONTROLS "$Html$Attributes$controls" = closure(attr_property2 as *const (), 2, &[mkstr(b"controls".to_vec())]);
-    G_HTMLATTR_LOOP "$Html$Attributes$loop" = closure(attr_property2 as *const (), 2, &[mkstr(b"loop".to_vec())]);
-    G_HTMLATTR_MULTIPLE "$Html$Attributes$multiple" = closure(attr_property2 as *const (), 2, &[mkstr(b"multiple".to_vec())]);
-    G_HTMLATTR_NOVALIDATE "$Html$Attributes$novalidate" = closure(attr_property2 as *const (), 2, &[mkstr(b"noValidate".to_vec())]);
-    G_HTMLATTR_SPELLCHECK "$Html$Attributes$spellcheck" = closure(attr_property2 as *const (), 2, &[mkstr(b"spellcheck".to_vec())]);
+    G_SVGTAG_SVG "$Svg$svg" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"svg")]);
+    G_SVGTAG_FOREIGNOBJECT "$Svg$foreignObject" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"foreignObject")]);
+    G_SVGTAG_ANIMATE "$Svg$animate" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"animate")]);
+    G_SVGTAG_ANIMATECOLOR "$Svg$animateColor" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"animateColor")]);
+    G_SVGTAG_ANIMATEMOTION "$Svg$animateMotion" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"animateMotion")]);
+    G_SVGTAG_ANIMATETRANSFORM "$Svg$animateTransform" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"animateTransform")]);
+    G_SVGTAG_MPATH "$Svg$mpath" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"mpath")]);
+    G_SVGTAG_SET "$Svg$set" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"set")]);
+    G_SVGTAG_A "$Svg$a" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"a")]);
+    G_SVGTAG_DEFS "$Svg$defs" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"defs")]);
+    G_SVGTAG_G "$Svg$g" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"g")]);
+    G_SVGTAG_MARKER "$Svg$marker" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"marker")]);
+    G_SVGTAG_MASK "$Svg$mask" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"mask")]);
+    G_SVGTAG_PATTERN "$Svg$pattern" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"pattern")]);
+    G_SVGTAG_SWITCH "$Svg$switch" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"switch")]);
+    G_SVGTAG_SYMBOL "$Svg$symbol" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"symbol")]);
+    G_SVGTAG_DESC "$Svg$desc" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"desc")]);
+    G_SVGTAG_METADATA "$Svg$metadata" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"metadata")]);
+    G_SVGTAG_TITLE "$Svg$title" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"title")]);
+    G_SVGTAG_FEBLEND "$Svg$feBlend" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feBlend")]);
+    G_SVGTAG_FECOLORMATRIX "$Svg$feColorMatrix" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feColorMatrix")]);
+    G_SVGTAG_FECOMPONENTTRANSFER "$Svg$feComponentTransfer" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feComponentTransfer")]);
+    G_SVGTAG_FECOMPOSITE "$Svg$feComposite" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feComposite")]);
+    G_SVGTAG_FECONVOLVEMATRIX "$Svg$feConvolveMatrix" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feConvolveMatrix")]);
+    G_SVGTAG_FEDIFFUSELIGHTING "$Svg$feDiffuseLighting" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feDiffuseLighting")]);
+    G_SVGTAG_FEDISPLACEMENTMAP "$Svg$feDisplacementMap" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feDisplacementMap")]);
+    G_SVGTAG_FEFLOOD "$Svg$feFlood" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feFlood")]);
+    G_SVGTAG_FEFUNCA "$Svg$feFuncA" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feFuncA")]);
+    G_SVGTAG_FEFUNCB "$Svg$feFuncB" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feFuncB")]);
+    G_SVGTAG_FEFUNCG "$Svg$feFuncG" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feFuncG")]);
+    G_SVGTAG_FEFUNCR "$Svg$feFuncR" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feFuncR")]);
+    G_SVGTAG_FEGAUSSIANBLUR "$Svg$feGaussianBlur" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feGaussianBlur")]);
+    G_SVGTAG_FEIMAGE "$Svg$feImage" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feImage")]);
+    G_SVGTAG_FEMERGE "$Svg$feMerge" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feMerge")]);
+    G_SVGTAG_FEMERGENODE "$Svg$feMergeNode" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feMergeNode")]);
+    G_SVGTAG_FEMORPHOLOGY "$Svg$feMorphology" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feMorphology")]);
+    G_SVGTAG_FEOFFSET "$Svg$feOffset" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feOffset")]);
+    G_SVGTAG_FESPECULARLIGHTING "$Svg$feSpecularLighting" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feSpecularLighting")]);
+    G_SVGTAG_FETILE "$Svg$feTile" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feTile")]);
+    G_SVGTAG_FETURBULENCE "$Svg$feTurbulence" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feTurbulence")]);
+    G_SVGTAG_FONT "$Svg$font" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"font")]);
+    G_SVGTAG_LINEARGRADIENT "$Svg$linearGradient" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"linearGradient")]);
+    G_SVGTAG_RADIALGRADIENT "$Svg$radialGradient" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"radialGradient")]);
+    G_SVGTAG_STOP "$Svg$stop" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"stop")]);
+    G_SVGTAG_CIRCLE "$Svg$circle" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"circle")]);
+    G_SVGTAG_ELLIPSE "$Svg$ellipse" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"ellipse")]);
+    G_SVGTAG_IMAGE "$Svg$image" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"image")]);
+    G_SVGTAG_LINE "$Svg$line" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"line")]);
+    G_SVGTAG_PATH "$Svg$path" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"path")]);
+    G_SVGTAG_POLYGON "$Svg$polygon" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"polygon")]);
+    G_SVGTAG_POLYLINE "$Svg$polyline" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"polyline")]);
+    G_SVGTAG_RECT "$Svg$rect" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"rect")]);
+    G_SVGTAG_USE "$Svg$use" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"use")]);
+    G_SVGTAG_FEDISTANTLIGHT "$Svg$feDistantLight" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feDistantLight")]);
+    G_SVGTAG_FEPOINTLIGHT "$Svg$fePointLight" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"fePointLight")]);
+    G_SVGTAG_FESPOTLIGHT "$Svg$feSpotLight" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"feSpotLight")]);
+    G_SVGTAG_ALTGLYPH "$Svg$altGlyph" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"altGlyph")]);
+    G_SVGTAG_ALTGLYPHDEF "$Svg$altGlyphDef" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"altGlyphDef")]);
+    G_SVGTAG_ALTGLYPHITEM "$Svg$altGlyphItem" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"altGlyphItem")]);
+    G_SVGTAG_GLYPH "$Svg$glyph" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"glyph")]);
+    G_SVGTAG_GLYPHREF "$Svg$glyphRef" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"glyphRef")]);
+    G_SVGTAG_TEXTPATH "$Svg$textPath" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"textPath")]);
+    G_SVGTAG_TEXT_ "$Svg$text_" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"text")]);
+    G_SVGTAG_TREF "$Svg$tref" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"tref")]);
+    G_SVGTAG_TSPAN "$Svg$tspan" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"tspan")]);
+    G_SVGTAG_CLIPPATH "$Svg$clipPath" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"clipPath")]);
+    G_SVGTAG_COLORPROFILE "$Svg$colorProfile" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"colorProfile")]);
+    G_SVGTAG_CURSOR "$Svg$cursor" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"cursor")]);
+    G_SVGTAG_FILTER "$Svg$filter" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"filter")]);
+    G_SVGTAG_STYLE "$Svg$style" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"style")]);
+    G_SVGTAG_VIEW "$Svg$view" = closure(vdom_node_ns3 as *const (), 3, &[mkstr_copy(b"view")]);
+    G_SVGATTR_ACCELERATE "$Svg$Attributes$accelerate" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"accelerate")]);
+    G_SVGATTR_ACCENTHEIGHT "$Svg$Attributes$accentHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"accent-height")]);
+    G_SVGATTR_ACCUMULATE "$Svg$Attributes$accumulate" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"accumulate")]);
+    G_SVGATTR_ADDITIVE "$Svg$Attributes$additive" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"additive")]);
+    G_SVGATTR_ALIGNMENTBASELINE "$Svg$Attributes$alignmentBaseline" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"alignment-baseline")]);
+    G_SVGATTR_ALLOWREORDER "$Svg$Attributes$allowReorder" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"allowReorder")]);
+    G_SVGATTR_ALPHABETIC "$Svg$Attributes$alphabetic" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"alphabetic")]);
+    G_SVGATTR_AMPLITUDE "$Svg$Attributes$amplitude" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"amplitude")]);
+    G_SVGATTR_ARABICFORM "$Svg$Attributes$arabicForm" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"arabic-form")]);
+    G_SVGATTR_ASCENT "$Svg$Attributes$ascent" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"ascent")]);
+    G_SVGATTR_ATTRIBUTENAME "$Svg$Attributes$attributeName" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"attributeName")]);
+    G_SVGATTR_ATTRIBUTETYPE "$Svg$Attributes$attributeType" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"attributeType")]);
+    G_SVGATTR_AUTOREVERSE "$Svg$Attributes$autoReverse" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"autoReverse")]);
+    G_SVGATTR_AZIMUTH "$Svg$Attributes$azimuth" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"azimuth")]);
+    G_SVGATTR_BASEFREQUENCY "$Svg$Attributes$baseFrequency" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"baseFrequency")]);
+    G_SVGATTR_BASEPROFILE "$Svg$Attributes$baseProfile" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"baseProfile")]);
+    G_SVGATTR_BASELINESHIFT "$Svg$Attributes$baselineShift" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"baseline-shift")]);
+    G_SVGATTR_BBOX "$Svg$Attributes$bbox" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"bbox")]);
+    G_SVGATTR_BEGIN "$Svg$Attributes$begin" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"begin")]);
+    G_SVGATTR_BIAS "$Svg$Attributes$bias" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"bias")]);
+    G_SVGATTR_BY "$Svg$Attributes$by" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"by")]);
+    G_SVGATTR_CALCMODE "$Svg$Attributes$calcMode" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"calcMode")]);
+    G_SVGATTR_CAPHEIGHT "$Svg$Attributes$capHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"cap-height")]);
+    G_SVGATTR_CLASS "$Svg$Attributes$class" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"class")]);
+    G_SVGATTR_CLIP "$Svg$Attributes$clip" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"clip")]);
+    G_SVGATTR_CLIPPATH "$Svg$Attributes$clipPath" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"clip-path")]);
+    G_SVGATTR_CLIPPATHUNITS "$Svg$Attributes$clipPathUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"clipPathUnits")]);
+    G_SVGATTR_CLIPRULE "$Svg$Attributes$clipRule" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"clip-rule")]);
+    G_SVGATTR_COLOR "$Svg$Attributes$color" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"color")]);
+    G_SVGATTR_COLORINTERPOLATION "$Svg$Attributes$colorInterpolation" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"color-interpolation")]);
+    G_SVGATTR_COLORINTERPOLATIONFILTERS "$Svg$Attributes$colorInterpolationFilters" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"color-interpolation-filters")]);
+    G_SVGATTR_COLORPROFILE "$Svg$Attributes$colorProfile" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"color-profile")]);
+    G_SVGATTR_COLORRENDERING "$Svg$Attributes$colorRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"color-rendering")]);
+    G_SVGATTR_CONTENTSCRIPTTYPE "$Svg$Attributes$contentScriptType" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"contentScriptType")]);
+    G_SVGATTR_CONTENTSTYLETYPE "$Svg$Attributes$contentStyleType" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"contentStyleType")]);
+    G_SVGATTR_CURSOR "$Svg$Attributes$cursor" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"cursor")]);
+    G_SVGATTR_CX "$Svg$Attributes$cx" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"cx")]);
+    G_SVGATTR_CY "$Svg$Attributes$cy" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"cy")]);
+    G_SVGATTR_D "$Svg$Attributes$d" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"d")]);
+    G_SVGATTR_DECELERATE "$Svg$Attributes$decelerate" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"decelerate")]);
+    G_SVGATTR_DESCENT "$Svg$Attributes$descent" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"descent")]);
+    G_SVGATTR_DIFFUSECONSTANT "$Svg$Attributes$diffuseConstant" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"diffuseConstant")]);
+    G_SVGATTR_DIRECTION "$Svg$Attributes$direction" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"direction")]);
+    G_SVGATTR_DISPLAY "$Svg$Attributes$display" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"display")]);
+    G_SVGATTR_DIVISOR "$Svg$Attributes$divisor" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"divisor")]);
+    G_SVGATTR_DOMINANTBASELINE "$Svg$Attributes$dominantBaseline" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"dominant-baseline")]);
+    G_SVGATTR_DUR "$Svg$Attributes$dur" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"dur")]);
+    G_SVGATTR_DX "$Svg$Attributes$dx" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"dx")]);
+    G_SVGATTR_DY "$Svg$Attributes$dy" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"dy")]);
+    G_SVGATTR_EDGEMODE "$Svg$Attributes$edgeMode" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"edgeMode")]);
+    G_SVGATTR_ELEVATION "$Svg$Attributes$elevation" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"elevation")]);
+    G_SVGATTR_ENABLEBACKGROUND "$Svg$Attributes$enableBackground" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"enable-background")]);
+    G_SVGATTR_END "$Svg$Attributes$end" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"end")]);
+    G_SVGATTR_EXPONENT "$Svg$Attributes$exponent" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"exponent")]);
+    G_SVGATTR_EXTERNALRESOURCESREQUIRED "$Svg$Attributes$externalResourcesRequired" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"externalResourcesRequired")]);
+    G_SVGATTR_FILL "$Svg$Attributes$fill" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"fill")]);
+    G_SVGATTR_FILLOPACITY "$Svg$Attributes$fillOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"fill-opacity")]);
+    G_SVGATTR_FILLRULE "$Svg$Attributes$fillRule" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"fill-rule")]);
+    G_SVGATTR_FILTER "$Svg$Attributes$filter" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"filter")]);
+    G_SVGATTR_FILTERRES "$Svg$Attributes$filterRes" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"filterRes")]);
+    G_SVGATTR_FILTERUNITS "$Svg$Attributes$filterUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"filterUnits")]);
+    G_SVGATTR_FLOODCOLOR "$Svg$Attributes$floodColor" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"flood-color")]);
+    G_SVGATTR_FLOODOPACITY "$Svg$Attributes$floodOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"flood-opacity")]);
+    G_SVGATTR_FONTFAMILY "$Svg$Attributes$fontFamily" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"font-family")]);
+    G_SVGATTR_FONTSIZE "$Svg$Attributes$fontSize" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"font-size")]);
+    G_SVGATTR_FONTSIZEADJUST "$Svg$Attributes$fontSizeAdjust" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"font-size-adjust")]);
+    G_SVGATTR_FONTSTRETCH "$Svg$Attributes$fontStretch" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"font-stretch")]);
+    G_SVGATTR_FONTSTYLE "$Svg$Attributes$fontStyle" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"font-style")]);
+    G_SVGATTR_FONTVARIANT "$Svg$Attributes$fontVariant" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"font-variant")]);
+    G_SVGATTR_FONTWEIGHT "$Svg$Attributes$fontWeight" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"font-weight")]);
+    G_SVGATTR_FORMAT "$Svg$Attributes$format" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"format")]);
+    G_SVGATTR_FROM "$Svg$Attributes$from" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"from")]);
+    G_SVGATTR_FX "$Svg$Attributes$fx" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"fx")]);
+    G_SVGATTR_FY "$Svg$Attributes$fy" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"fy")]);
+    G_SVGATTR_G1 "$Svg$Attributes$g1" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"g1")]);
+    G_SVGATTR_G2 "$Svg$Attributes$g2" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"g2")]);
+    G_SVGATTR_GLYPHNAME "$Svg$Attributes$glyphName" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"glyph-name")]);
+    G_SVGATTR_GLYPHORIENTATIONHORIZONTAL "$Svg$Attributes$glyphOrientationHorizontal" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"glyph-orientation-horizontal")]);
+    G_SVGATTR_GLYPHORIENTATIONVERTICAL "$Svg$Attributes$glyphOrientationVertical" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"glyph-orientation-vertical")]);
+    G_SVGATTR_GLYPHREF "$Svg$Attributes$glyphRef" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"glyphRef")]);
+    G_SVGATTR_GRADIENTTRANSFORM "$Svg$Attributes$gradientTransform" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"gradientTransform")]);
+    G_SVGATTR_GRADIENTUNITS "$Svg$Attributes$gradientUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"gradientUnits")]);
+    G_SVGATTR_HANGING "$Svg$Attributes$hanging" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"hanging")]);
+    G_SVGATTR_HEIGHT "$Svg$Attributes$height" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"height")]);
+    G_SVGATTR_HORIZADVX "$Svg$Attributes$horizAdvX" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"horiz-adv-x")]);
+    G_SVGATTR_HORIZORIGINX "$Svg$Attributes$horizOriginX" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"horiz-origin-x")]);
+    G_SVGATTR_HORIZORIGINY "$Svg$Attributes$horizOriginY" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"horiz-origin-y")]);
+    G_SVGATTR_ID "$Svg$Attributes$id" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"id")]);
+    G_SVGATTR_IDEOGRAPHIC "$Svg$Attributes$ideographic" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"ideographic")]);
+    G_SVGATTR_IMAGERENDERING "$Svg$Attributes$imageRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"image-rendering")]);
+    G_SVGATTR_IN2 "$Svg$Attributes$in2" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"in2")]);
+    G_SVGATTR_IN_ "$Svg$Attributes$in_" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"in")]);
+    G_SVGATTR_INTERCEPT "$Svg$Attributes$intercept" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"intercept")]);
+    G_SVGATTR_K "$Svg$Attributes$k" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"k")]);
+    G_SVGATTR_K1 "$Svg$Attributes$k1" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"k1")]);
+    G_SVGATTR_K2 "$Svg$Attributes$k2" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"k2")]);
+    G_SVGATTR_K3 "$Svg$Attributes$k3" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"k3")]);
+    G_SVGATTR_K4 "$Svg$Attributes$k4" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"k4")]);
+    G_SVGATTR_KERNELMATRIX "$Svg$Attributes$kernelMatrix" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"kernelMatrix")]);
+    G_SVGATTR_KERNELUNITLENGTH "$Svg$Attributes$kernelUnitLength" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"kernelUnitLength")]);
+    G_SVGATTR_KERNING "$Svg$Attributes$kerning" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"kerning")]);
+    G_SVGATTR_KEYPOINTS "$Svg$Attributes$keyPoints" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"keyPoints")]);
+    G_SVGATTR_KEYSPLINES "$Svg$Attributes$keySplines" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"keySplines")]);
+    G_SVGATTR_KEYTIMES "$Svg$Attributes$keyTimes" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"keyTimes")]);
+    G_SVGATTR_LANG "$Svg$Attributes$lang" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"lang")]);
+    G_SVGATTR_LENGTHADJUST "$Svg$Attributes$lengthAdjust" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"lengthAdjust")]);
+    G_SVGATTR_LETTERSPACING "$Svg$Attributes$letterSpacing" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"letter-spacing")]);
+    G_SVGATTR_LIGHTINGCOLOR "$Svg$Attributes$lightingColor" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"lighting-color")]);
+    G_SVGATTR_LIMITINGCONEANGLE "$Svg$Attributes$limitingConeAngle" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"limitingConeAngle")]);
+    G_SVGATTR_LOCAL "$Svg$Attributes$local" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"local")]);
+    G_SVGATTR_MARKEREND "$Svg$Attributes$markerEnd" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"marker-end")]);
+    G_SVGATTR_MARKERHEIGHT "$Svg$Attributes$markerHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"markerHeight")]);
+    G_SVGATTR_MARKERMID "$Svg$Attributes$markerMid" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"marker-mid")]);
+    G_SVGATTR_MARKERSTART "$Svg$Attributes$markerStart" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"marker-start")]);
+    G_SVGATTR_MARKERUNITS "$Svg$Attributes$markerUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"markerUnits")]);
+    G_SVGATTR_MARKERWIDTH "$Svg$Attributes$markerWidth" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"markerWidth")]);
+    G_SVGATTR_MASK "$Svg$Attributes$mask" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"mask")]);
+    G_SVGATTR_MASKCONTENTUNITS "$Svg$Attributes$maskContentUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"maskContentUnits")]);
+    G_SVGATTR_MASKUNITS "$Svg$Attributes$maskUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"maskUnits")]);
+    G_SVGATTR_MATHEMATICAL "$Svg$Attributes$mathematical" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"mathematical")]);
+    G_SVGATTR_MAX "$Svg$Attributes$max" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"max")]);
+    G_SVGATTR_MEDIA "$Svg$Attributes$media" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"media")]);
+    G_SVGATTR_METHOD "$Svg$Attributes$method" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"method")]);
+    G_SVGATTR_MIN "$Svg$Attributes$min" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"min")]);
+    G_SVGATTR_MODE "$Svg$Attributes$mode" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"mode")]);
+    G_SVGATTR_NAME "$Svg$Attributes$name" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"name")]);
+    G_SVGATTR_NUMOCTAVES "$Svg$Attributes$numOctaves" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"numOctaves")]);
+    G_SVGATTR_OFFSET "$Svg$Attributes$offset" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"offset")]);
+    G_SVGATTR_OPACITY "$Svg$Attributes$opacity" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"opacity")]);
+    G_SVGATTR_OPERATOR "$Svg$Attributes$operator" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"operator")]);
+    G_SVGATTR_ORDER "$Svg$Attributes$order" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"order")]);
+    G_SVGATTR_ORIENT "$Svg$Attributes$orient" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"orient")]);
+    G_SVGATTR_ORIENTATION "$Svg$Attributes$orientation" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"orientation")]);
+    G_SVGATTR_ORIGIN "$Svg$Attributes$origin" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"origin")]);
+    G_SVGATTR_OVERFLOW "$Svg$Attributes$overflow" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"overflow")]);
+    G_SVGATTR_OVERLINEPOSITION "$Svg$Attributes$overlinePosition" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"overline-position")]);
+    G_SVGATTR_OVERLINETHICKNESS "$Svg$Attributes$overlineThickness" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"overline-thickness")]);
+    G_SVGATTR_PANOSE1 "$Svg$Attributes$panose1" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"panose-1")]);
+    G_SVGATTR_PATH "$Svg$Attributes$path" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"path")]);
+    G_SVGATTR_PATHLENGTH "$Svg$Attributes$pathLength" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"pathLength")]);
+    G_SVGATTR_PATTERNCONTENTUNITS "$Svg$Attributes$patternContentUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"patternContentUnits")]);
+    G_SVGATTR_PATTERNTRANSFORM "$Svg$Attributes$patternTransform" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"patternTransform")]);
+    G_SVGATTR_PATTERNUNITS "$Svg$Attributes$patternUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"patternUnits")]);
+    G_SVGATTR_POINTORDER "$Svg$Attributes$pointOrder" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"point-order")]);
+    G_SVGATTR_POINTEREVENTS "$Svg$Attributes$pointerEvents" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"pointer-events")]);
+    G_SVGATTR_POINTS "$Svg$Attributes$points" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"points")]);
+    G_SVGATTR_POINTSATX "$Svg$Attributes$pointsAtX" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"pointsAtX")]);
+    G_SVGATTR_POINTSATY "$Svg$Attributes$pointsAtY" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"pointsAtY")]);
+    G_SVGATTR_POINTSATZ "$Svg$Attributes$pointsAtZ" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"pointsAtZ")]);
+    G_SVGATTR_PRESERVEALPHA "$Svg$Attributes$preserveAlpha" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"preserveAlpha")]);
+    G_SVGATTR_PRESERVEASPECTRATIO "$Svg$Attributes$preserveAspectRatio" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"preserveAspectRatio")]);
+    G_SVGATTR_PRIMITIVEUNITS "$Svg$Attributes$primitiveUnits" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"primitiveUnits")]);
+    G_SVGATTR_R "$Svg$Attributes$r" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"r")]);
+    G_SVGATTR_RADIUS "$Svg$Attributes$radius" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"radius")]);
+    G_SVGATTR_REFX "$Svg$Attributes$refX" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"refX")]);
+    G_SVGATTR_REFY "$Svg$Attributes$refY" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"refY")]);
+    G_SVGATTR_RENDERINGINTENT "$Svg$Attributes$renderingIntent" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"rendering-intent")]);
+    G_SVGATTR_REPEATCOUNT "$Svg$Attributes$repeatCount" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"repeatCount")]);
+    G_SVGATTR_REPEATDUR "$Svg$Attributes$repeatDur" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"repeatDur")]);
+    G_SVGATTR_REQUIREDEXTENSIONS "$Svg$Attributes$requiredExtensions" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"requiredExtensions")]);
+    G_SVGATTR_REQUIREDFEATURES "$Svg$Attributes$requiredFeatures" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"requiredFeatures")]);
+    G_SVGATTR_RESTART "$Svg$Attributes$restart" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"restart")]);
+    G_SVGATTR_RESULT "$Svg$Attributes$result" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"result")]);
+    G_SVGATTR_ROTATE "$Svg$Attributes$rotate" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"rotate")]);
+    G_SVGATTR_RX "$Svg$Attributes$rx" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"rx")]);
+    G_SVGATTR_RY "$Svg$Attributes$ry" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"ry")]);
+    G_SVGATTR_SCALE "$Svg$Attributes$scale" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"scale")]);
+    G_SVGATTR_SEED "$Svg$Attributes$seed" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"seed")]);
+    G_SVGATTR_SHAPERENDERING "$Svg$Attributes$shapeRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"shape-rendering")]);
+    G_SVGATTR_SLOPE "$Svg$Attributes$slope" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"slope")]);
+    G_SVGATTR_SPACING "$Svg$Attributes$spacing" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"spacing")]);
+    G_SVGATTR_SPECULARCONSTANT "$Svg$Attributes$specularConstant" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"specularConstant")]);
+    G_SVGATTR_SPECULAREXPONENT "$Svg$Attributes$specularExponent" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"specularExponent")]);
+    G_SVGATTR_SPEED "$Svg$Attributes$speed" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"speed")]);
+    G_SVGATTR_SPREADMETHOD "$Svg$Attributes$spreadMethod" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"spreadMethod")]);
+    G_SVGATTR_STARTOFFSET "$Svg$Attributes$startOffset" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"startOffset")]);
+    G_SVGATTR_STDDEVIATION "$Svg$Attributes$stdDeviation" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stdDeviation")]);
+    G_SVGATTR_STEMH "$Svg$Attributes$stemh" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stemh")]);
+    G_SVGATTR_STEMV "$Svg$Attributes$stemv" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stemv")]);
+    G_SVGATTR_STITCHTILES "$Svg$Attributes$stitchTiles" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stitchTiles")]);
+    G_SVGATTR_STOPCOLOR "$Svg$Attributes$stopColor" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stop-color")]);
+    G_SVGATTR_STOPOPACITY "$Svg$Attributes$stopOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stop-opacity")]);
+    G_SVGATTR_STRIKETHROUGHPOSITION "$Svg$Attributes$strikethroughPosition" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"strikethrough-position")]);
+    G_SVGATTR_STRIKETHROUGHTHICKNESS "$Svg$Attributes$strikethroughThickness" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"strikethrough-thickness")]);
+    G_SVGATTR_STRING "$Svg$Attributes$string" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"string")]);
+    G_SVGATTR_STROKE "$Svg$Attributes$stroke" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke")]);
+    G_SVGATTR_STROKEDASHARRAY "$Svg$Attributes$strokeDasharray" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke-dasharray")]);
+    G_SVGATTR_STROKEDASHOFFSET "$Svg$Attributes$strokeDashoffset" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke-dashoffset")]);
+    G_SVGATTR_STROKELINECAP "$Svg$Attributes$strokeLinecap" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke-linecap")]);
+    G_SVGATTR_STROKELINEJOIN "$Svg$Attributes$strokeLinejoin" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke-linejoin")]);
+    G_SVGATTR_STROKEMITERLIMIT "$Svg$Attributes$strokeMiterlimit" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke-miterlimit")]);
+    G_SVGATTR_STROKEOPACITY "$Svg$Attributes$strokeOpacity" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke-opacity")]);
+    G_SVGATTR_STROKEWIDTH "$Svg$Attributes$strokeWidth" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"stroke-width")]);
+    G_SVGATTR_STYLE "$Svg$Attributes$style" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"style")]);
+    G_SVGATTR_SURFACESCALE "$Svg$Attributes$surfaceScale" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"surfaceScale")]);
+    G_SVGATTR_SYSTEMLANGUAGE "$Svg$Attributes$systemLanguage" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"systemLanguage")]);
+    G_SVGATTR_TABLEVALUES "$Svg$Attributes$tableValues" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"tableValues")]);
+    G_SVGATTR_TARGET "$Svg$Attributes$target" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"target")]);
+    G_SVGATTR_TARGETX "$Svg$Attributes$targetX" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"targetX")]);
+    G_SVGATTR_TARGETY "$Svg$Attributes$targetY" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"targetY")]);
+    G_SVGATTR_TEXTANCHOR "$Svg$Attributes$textAnchor" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"text-anchor")]);
+    G_SVGATTR_TEXTDECORATION "$Svg$Attributes$textDecoration" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"text-decoration")]);
+    G_SVGATTR_TEXTLENGTH "$Svg$Attributes$textLength" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"textLength")]);
+    G_SVGATTR_TEXTRENDERING "$Svg$Attributes$textRendering" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"text-rendering")]);
+    G_SVGATTR_TITLE "$Svg$Attributes$title" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"title")]);
+    G_SVGATTR_TO "$Svg$Attributes$to" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"to")]);
+    G_SVGATTR_TRANSFORM "$Svg$Attributes$transform" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"transform")]);
+    G_SVGATTR_TYPE_ "$Svg$Attributes$type_" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"type")]);
+    G_SVGATTR_U1 "$Svg$Attributes$u1" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"u1")]);
+    G_SVGATTR_U2 "$Svg$Attributes$u2" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"u2")]);
+    G_SVGATTR_UNDERLINEPOSITION "$Svg$Attributes$underlinePosition" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"underline-position")]);
+    G_SVGATTR_UNDERLINETHICKNESS "$Svg$Attributes$underlineThickness" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"underline-thickness")]);
+    G_SVGATTR_UNICODE "$Svg$Attributes$unicode" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"unicode")]);
+    G_SVGATTR_UNICODEBIDI "$Svg$Attributes$unicodeBidi" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"unicode-bidi")]);
+    G_SVGATTR_UNICODERANGE "$Svg$Attributes$unicodeRange" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"unicode-range")]);
+    G_SVGATTR_UNITSPEREM "$Svg$Attributes$unitsPerEm" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"units-per-em")]);
+    G_SVGATTR_VALPHABETIC "$Svg$Attributes$vAlphabetic" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"v-alphabetic")]);
+    G_SVGATTR_VHANGING "$Svg$Attributes$vHanging" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"v-hanging")]);
+    G_SVGATTR_VIDEOGRAPHIC "$Svg$Attributes$vIdeographic" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"v-ideographic")]);
+    G_SVGATTR_VMATHEMATICAL "$Svg$Attributes$vMathematical" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"v-mathematical")]);
+    G_SVGATTR_VALUES "$Svg$Attributes$values" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"values")]);
+    G_SVGATTR_VERSION "$Svg$Attributes$version" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"version")]);
+    G_SVGATTR_VERTADVY "$Svg$Attributes$vertAdvY" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"vert-adv-y")]);
+    G_SVGATTR_VERTORIGINX "$Svg$Attributes$vertOriginX" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"vert-origin-x")]);
+    G_SVGATTR_VERTORIGINY "$Svg$Attributes$vertOriginY" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"vert-origin-y")]);
+    G_SVGATTR_VIEWBOX "$Svg$Attributes$viewBox" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"viewBox")]);
+    G_SVGATTR_VIEWTARGET "$Svg$Attributes$viewTarget" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"viewTarget")]);
+    G_SVGATTR_VISIBILITY "$Svg$Attributes$visibility" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"visibility")]);
+    G_SVGATTR_WIDTH "$Svg$Attributes$width" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"width")]);
+    G_SVGATTR_WIDTHS "$Svg$Attributes$widths" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"widths")]);
+    G_SVGATTR_WORDSPACING "$Svg$Attributes$wordSpacing" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"word-spacing")]);
+    G_SVGATTR_WRITINGMODE "$Svg$Attributes$writingMode" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"writing-mode")]);
+    G_SVGATTR_X "$Svg$Attributes$x" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"x")]);
+    G_SVGATTR_X1 "$Svg$Attributes$x1" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"x1")]);
+    G_SVGATTR_X2 "$Svg$Attributes$x2" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"x2")]);
+    G_SVGATTR_XCHANNELSELECTOR "$Svg$Attributes$xChannelSelector" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xChannelSelector")]);
+    G_SVGATTR_XHEIGHT "$Svg$Attributes$xHeight" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"x-height")]);
+    G_SVGATTR_XLINKACTUATE "$Svg$Attributes$xlinkActuate" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xlink:actuate")]);
+    G_SVGATTR_XLINKARCROLE "$Svg$Attributes$xlinkArcrole" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xlink:arcrole")]);
+    G_SVGATTR_XLINKHREF "$Svg$Attributes$xlinkHref" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xlink:href")]);
+    G_SVGATTR_XLINKROLE "$Svg$Attributes$xlinkRole" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xlink:role")]);
+    G_SVGATTR_XLINKSHOW "$Svg$Attributes$xlinkShow" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xlink:show")]);
+    G_SVGATTR_XLINKTITLE "$Svg$Attributes$xlinkTitle" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xlink:title")]);
+    G_SVGATTR_XLINKTYPE "$Svg$Attributes$xlinkType" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xlink:type")]);
+    G_SVGATTR_XMLBASE "$Svg$Attributes$xmlBase" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xml:base")]);
+    G_SVGATTR_XMLLANG "$Svg$Attributes$xmlLang" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xml:lang")]);
+    G_SVGATTR_XMLSPACE "$Svg$Attributes$xmlSpace" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"xml:space")]);
+    G_SVGATTR_Y "$Svg$Attributes$y" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"y")]);
+    G_SVGATTR_Y1 "$Svg$Attributes$y1" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"y1")]);
+    G_SVGATTR_Y2 "$Svg$Attributes$y2" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"y2")]);
+    G_SVGATTR_YCHANNELSELECTOR "$Svg$Attributes$yChannelSelector" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"yChannelSelector")]);
+    G_SVGATTR_Z "$Svg$Attributes$z" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"z")]);
+    G_SVGATTR_ZOOMANDPAN "$Svg$Attributes$zoomAndPan" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"zoomAndPan")]);
+    G_HTMLTAG_DIV "$Html$div" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"div")]);
+    G_HTMLTAG_SPAN "$Html$span" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"span")]);
+    G_HTMLTAG_P "$Html$p" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"p")]);
+    G_HTMLTAG_A "$Html$a" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"a")]);
+    G_HTMLTAG_IMG "$Html$img" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"img")]);
+    G_HTMLTAG_BR "$Html$br" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"br")]);
+    G_HTMLTAG_HR "$Html$hr" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"hr")]);
+    G_HTMLTAG_PRE "$Html$pre" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"pre")]);
+    G_HTMLTAG_CODE "$Html$code" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"code")]);
+    G_HTMLTAG_EM "$Html$em" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"em")]);
+    G_HTMLTAG_STRONG "$Html$strong" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"strong")]);
+    G_HTMLTAG_I "$Html$i" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"i")]);
+    G_HTMLTAG_B "$Html$b" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"b")]);
+    G_HTMLTAG_U "$Html$u" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"u")]);
+    G_HTMLTAG_SUB "$Html$sub" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"sub")]);
+    G_HTMLTAG_SUP "$Html$sup" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"sup")]);
+    G_HTMLTAG_H1 "$Html$h1" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"h1")]);
+    G_HTMLTAG_H2 "$Html$h2" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"h2")]);
+    G_HTMLTAG_H3 "$Html$h3" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"h3")]);
+    G_HTMLTAG_H4 "$Html$h4" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"h4")]);
+    G_HTMLTAG_H5 "$Html$h5" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"h5")]);
+    G_HTMLTAG_H6 "$Html$h6" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"h6")]);
+    G_HTMLTAG_UL "$Html$ul" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"ul")]);
+    G_HTMLTAG_OL "$Html$ol" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"ol")]);
+    G_HTMLTAG_LI "$Html$li" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"li")]);
+    G_HTMLTAG_DL "$Html$dl" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"dl")]);
+    G_HTMLTAG_DT "$Html$dt" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"dt")]);
+    G_HTMLTAG_DD "$Html$dd" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"dd")]);
+    G_HTMLTAG_TABLE "$Html$table" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"table")]);
+    G_HTMLTAG_CAPTION "$Html$caption" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"caption")]);
+    G_HTMLTAG_THEAD "$Html$thead" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"thead")]);
+    G_HTMLTAG_TBODY "$Html$tbody" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"tbody")]);
+    G_HTMLTAG_TFOOT "$Html$tfoot" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"tfoot")]);
+    G_HTMLTAG_TR "$Html$tr" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"tr")]);
+    G_HTMLTAG_TD "$Html$td" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"td")]);
+    G_HTMLTAG_TH "$Html$th" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"th")]);
+    G_HTMLTAG_FORM "$Html$form" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"form")]);
+    G_HTMLTAG_FIELDSET "$Html$fieldset" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"fieldset")]);
+    G_HTMLTAG_LEGEND "$Html$legend" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"legend")]);
+    G_HTMLTAG_LABEL "$Html$label" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"label")]);
+    G_HTMLTAG_INPUT "$Html$input" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"input")]);
+    G_HTMLTAG_TEXTAREA "$Html$textarea" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"textarea")]);
+    G_HTMLTAG_BUTTON "$Html$button" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"button")]);
+    G_HTMLTAG_SELECT "$Html$select" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"select")]);
+    G_HTMLTAG_OPTION "$Html$option" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"option")]);
+    G_HTMLTAG_SECTION "$Html$section" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"section")]);
+    G_HTMLTAG_HEADER "$Html$header" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"header")]);
+    G_HTMLTAG_FOOTER "$Html$footer" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"footer")]);
+    G_HTMLTAG_NAV "$Html$nav" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"nav")]);
+    G_HTMLTAG_ARTICLE "$Html$article" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"article")]);
+    G_HTMLTAG_ASIDE "$Html$aside" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"aside")]);
+    G_HTMLTAG_MAIN_ "$Html$main_" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"main")]);
+    G_HTMLTAG_FIGURE "$Html$figure" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"figure")]);
+    G_HTMLTAG_FIGCAPTION "$Html$figcaption" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"figcaption")]);
+    G_HTMLTAG_BLOCKQUOTE "$Html$blockquote" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"blockquote")]);
+    G_HTMLTAG_IFRAME "$Html$iframe" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"iframe")]);
+    G_HTMLTAG_CANVAS "$Html$canvas" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"canvas")]);
+    G_HTMLTAG_AUDIO "$Html$audio" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"audio")]);
+    G_HTMLTAG_VIDEO "$Html$video" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"video")]);
+    G_HTMLTAG_SOURCE "$Html$source" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"source")]);
+    G_HTMLTAG_SMALL "$Html$small" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"small")]);
+    G_HTMLTAG_CITE "$Html$cite" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"cite")]);
+    G_HTMLTAG_DETAILS "$Html$details" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"details")]);
+    G_HTMLTAG_SUMMARY "$Html$summary" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"summary")]);
+    G_HTMLTAG_ABBR "$Html$abbr" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"abbr")]);
+    G_HTMLTAG_ADDRESS "$Html$address" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"address")]);
+    G_HTMLTAG_MARK "$Html$mark" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"mark")]);
+    G_HTMLTAG_METER "$Html$meter" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"meter")]);
+    G_HTMLTAG_PROGRESS "$Html$progress" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"progress")]);
+    G_HTMLTAG_OUTPUT "$Html$output" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"output")]);
+    G_HTMLTAG_DATALIST "$Html$datalist" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"datalist")]);
+    G_HTMLTAG_OPTGROUP "$Html$optgroup" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"optgroup")]);
+    G_HTMLTAG_S "$Html$s" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"s")]);
+    G_HTMLTAG_Q "$Html$q" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"q")]);
+    G_HTMLTAG_DEL "$Html$del" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"del")]);
+    G_HTMLTAG_INS "$Html$ins" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"ins")]);
+    G_HTMLTAG_COL "$Html$col" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"col")]);
+    G_HTMLTAG_COLGROUP "$Html$colgroup" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"colgroup")]);
+    G_HTMLTAG_TRACK "$Html$track" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"track")]);
+    G_HTMLTAG_EMBED "$Html$embed" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"embed")]);
+    G_HTMLTAG_OBJECT "$Html$object" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"object")]);
+    G_HTMLTAG_PARAM "$Html$param" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"param")]);
+    G_HTMLTAG_MATH "$Html$math" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"math")]);
+    G_HTMLTAG_DFN "$Html$dfn" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"dfn")]);
+    G_HTMLTAG_TIME "$Html$time" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"time")]);
+    G_HTMLTAG_VAR "$Html$var" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"var")]);
+    G_HTMLTAG_SAMP "$Html$samp" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"samp")]);
+    G_HTMLTAG_KBD "$Html$kbd" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"kbd")]);
+    G_HTMLTAG_RUBY "$Html$ruby" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"ruby")]);
+    G_HTMLTAG_RT "$Html$rt" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"rt")]);
+    G_HTMLTAG_RP "$Html$rp" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"rp")]);
+    G_HTMLTAG_BDI "$Html$bdi" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"bdi")]);
+    G_HTMLTAG_BDO "$Html$bdo" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"bdo")]);
+    G_HTMLTAG_WBR "$Html$wbr" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"wbr")]);
+    G_HTMLTAG_MENU "$Html$menu" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"menu")]);
+    G_HTMLTAG_MENUITEM "$Html$menuitem" = closure(vdom_node3 as *const (), 3, &[mkstr_copy(b"menuitem")]);
+    G_HTMLATTR_CLASS "$Html$Attributes$class" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"className")]);
+    G_HTMLATTR_ID "$Html$Attributes$id" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"id")]);
+    G_HTMLATTR_TITLE "$Html$Attributes$title" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"title")]);
+    G_HTMLATTR_HREF "$Html$Attributes$href" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"href")]);
+    G_HTMLATTR_SRC "$Html$Attributes$src" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"src")]);
+    G_HTMLATTR_ALT "$Html$Attributes$alt" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"alt")]);
+    G_HTMLATTR_NAME "$Html$Attributes$name" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"name")]);
+    G_HTMLATTR_PLACEHOLDER "$Html$Attributes$placeholder" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"placeholder")]);
+    G_HTMLATTR_VALUE "$Html$Attributes$value" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"value")]);
+    G_HTMLATTR_TYPE_ "$Html$Attributes$type_" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"type")]);
+    G_HTMLATTR_DRAGGABLE "$Html$Attributes$draggable" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"draggable")]);
+    G_HTMLATTR_FOR "$Html$Attributes$for" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"htmlFor")]);
+    G_HTMLATTR_ACTION "$Html$Attributes$action" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"action")]);
+    G_HTMLATTR_METHOD "$Html$Attributes$method" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"method")]);
+    G_HTMLATTR_TARGET "$Html$Attributes$target" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"target")]);
+    G_HTMLATTR_REL "$Html$Attributes$rel" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"rel")]);
+    G_HTMLATTR_WRAP "$Html$Attributes$wrap" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"wrap")]);
+    G_HTMLATTR_ACCEPT "$Html$Attributes$accept" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"accept")]);
+    G_HTMLATTR_LIST "$Html$Attributes$list" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"list")]);
+    G_HTMLATTR_MAX "$Html$Attributes$max" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"max")]);
+    G_HTMLATTR_MIN "$Html$Attributes$min" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"min")]);
+    G_HTMLATTR_STEP "$Html$Attributes$step" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"step")]);
+    G_HTMLATTR_PATTERN "$Html$Attributes$pattern" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"pattern")]);
+    G_HTMLATTR_LANG "$Html$Attributes$lang" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"lang")]);
+    G_HTMLATTR_DIR "$Html$Attributes$dir" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"dir")]);
+    G_HTMLATTR_DOWNLOAD "$Html$Attributes$download" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"download")]);
+    G_HTMLATTR_HREFLANG "$Html$Attributes$hreflang" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"hreflang")]);
+    G_HTMLATTR_MEDIA "$Html$Attributes$media" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"media")]);
+    G_HTMLATTR_PING "$Html$Attributes$ping" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"ping")]);
+    G_HTMLATTR_USEMAP "$Html$Attributes$usemap" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"useMap")]);
+    G_HTMLATTR_SHAPE "$Html$Attributes$shape" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"shape")]);
+    G_HTMLATTR_COORDS "$Html$Attributes$coords" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"coords")]);
+    G_HTMLATTR_ENCTYPE "$Html$Attributes$enctype" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"enctype")]);
+    G_HTMLATTR_DATETIME "$Html$Attributes$datetime" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"datetime")]);
+    G_HTMLATTR_CHARSET "$Html$Attributes$charset" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"charset")]);
+    G_HTMLATTR_CONTENT "$Html$Attributes$content" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"content")]);
+    G_HTMLATTR_HTTPEQUIV "$Html$Attributes$httpEquiv" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"http-equiv")]);
+    G_HTMLATTR_POSTER "$Html$Attributes$poster" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"poster")]);
+    G_HTMLATTR_KIND "$Html$Attributes$kind" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"kind")]);
+    G_HTMLATTR_SRCLANG "$Html$Attributes$srclang" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"srclang")]);
+    G_HTMLATTR_SANDBOX "$Html$Attributes$sandbox" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"sandbox")]);
+    G_HTMLATTR_SRCDOC "$Html$Attributes$srcdoc" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"srcdoc")]);
+    G_HTMLATTR_MANIFEST "$Html$Attributes$manifest" = closure(attr_attribute2 as *const (), 2, &[mkstr_copy(b"manifest")]);
+    G_HTMLATTR_HEADERS "$Html$Attributes$headers" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"headers")]);
+    G_HTMLATTR_SCOPE "$Html$Attributes$scope" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"scope")]);
+    G_HTMLATTR_ACCESSKEY "$Html$Attributes$accesskey" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"accessKey")]);
+    G_HTMLATTR_CITE "$Html$Attributes$cite" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"cite")]);
+    G_HTMLATTR_ALIGN "$Html$Attributes$align" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"align")]);
+    G_HTMLATTR_ACCEPTCHARSET "$Html$Attributes$acceptCharset" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"acceptCharset")]);
+    G_HTMLATTR_CHECKED "$Html$Attributes$checked" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"checked")]);
+    G_HTMLATTR_SELECTED "$Html$Attributes$selected" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"selected")]);
+    G_HTMLATTR_DISABLED "$Html$Attributes$disabled" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"disabled")]);
+    G_HTMLATTR_HIDDEN "$Html$Attributes$hidden" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"hidden")]);
+    G_HTMLATTR_READONLY "$Html$Attributes$readonly" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"readOnly")]);
+    G_HTMLATTR_REQUIRED "$Html$Attributes$required" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"required")]);
+    G_HTMLATTR_AUTOFOCUS "$Html$Attributes$autofocus" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"autofocus")]);
+    G_HTMLATTR_CONTENTEDITABLE "$Html$Attributes$contenteditable" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"contentEditable")]);
+    G_HTMLATTR_AUTOPLAY "$Html$Attributes$autoplay" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"autoplay")]);
+    G_HTMLATTR_CONTROLS "$Html$Attributes$controls" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"controls")]);
+    G_HTMLATTR_LOOP "$Html$Attributes$loop" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"loop")]);
+    G_HTMLATTR_MULTIPLE "$Html$Attributes$multiple" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"multiple")]);
+    G_HTMLATTR_NOVALIDATE "$Html$Attributes$novalidate" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"noValidate")]);
+    G_HTMLATTR_SPELLCHECK "$Html$Attributes$spellcheck" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"spellcheck")]);
     G_HTMLATTR_AUTOCOMPLETE "$Html$Attributes$autocomplete" = closure(attr_autocomplete1 as *const (), 1, &[]);
-    G_HTMLATTR_ISMAP "$Html$Attributes$ismap" = closure(attr_property2 as *const (), 2, &[mkstr(b"isMap".to_vec())]);
-    G_HTMLATTR_DEFAULT "$Html$Attributes$default" = closure(attr_property2 as *const (), 2, &[mkstr(b"default".to_vec())]);
-    G_HTMLATTR_ROWS "$Html$Attributes$rows" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"rows".to_vec())]);
-    G_HTMLATTR_COLS "$Html$Attributes$cols" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"cols".to_vec())]);
-    G_HTMLATTR_COLSPAN "$Html$Attributes$colspan" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"colspan".to_vec())]);
-    G_HTMLATTR_ROWSPAN "$Html$Attributes$rowspan" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"rowspan".to_vec())]);
-    G_HTMLATTR_TABINDEX "$Html$Attributes$tabindex" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"tabIndex".to_vec())]);
-    G_HTMLATTR_SIZE "$Html$Attributes$size" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"size".to_vec())]);
-    G_HTMLATTR_MAXLENGTH "$Html$Attributes$maxlength" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"maxlength".to_vec())]);
-    G_HTMLATTR_MINLENGTH "$Html$Attributes$minlength" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"minLength".to_vec())]);
-    G_HTMLATTR_HEIGHT "$Html$Attributes$height" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"height".to_vec())]);
-    G_HTMLATTR_WIDTH "$Html$Attributes$width" = closure(attr_int_str2 as *const (), 2, &[mkstr(b"width".to_vec())]);
-    G_HTMLATTR_START "$Html$Attributes$start" = closure(attr_property2 as *const (), 2, &[mkstr(b"start".to_vec())]);
+    G_HTMLATTR_ISMAP "$Html$Attributes$ismap" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"isMap")]);
+    G_HTMLATTR_DEFAULT "$Html$Attributes$default" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"default")]);
+    G_HTMLATTR_ROWS "$Html$Attributes$rows" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"rows")]);
+    G_HTMLATTR_COLS "$Html$Attributes$cols" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"cols")]);
+    G_HTMLATTR_COLSPAN "$Html$Attributes$colspan" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"colspan")]);
+    G_HTMLATTR_ROWSPAN "$Html$Attributes$rowspan" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"rowspan")]);
+    G_HTMLATTR_TABINDEX "$Html$Attributes$tabindex" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"tabIndex")]);
+    G_HTMLATTR_SIZE "$Html$Attributes$size" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"size")]);
+    G_HTMLATTR_MAXLENGTH "$Html$Attributes$maxlength" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"maxlength")]);
+    G_HTMLATTR_MINLENGTH "$Html$Attributes$minlength" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"minLength")]);
+    G_HTMLATTR_HEIGHT "$Html$Attributes$height" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"height")]);
+    G_HTMLATTR_WIDTH "$Html$Attributes$width" = closure(attr_int_str2 as *const (), 2, &[mkstr_copy(b"width")]);
+    G_HTMLATTR_START "$Html$Attributes$start" = closure(attr_property2 as *const (), 2, &[mkstr_copy(b"start")]);
 
 }
 

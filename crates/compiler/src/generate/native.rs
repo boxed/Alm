@@ -790,6 +790,7 @@ impl<'ctx> Codegen<'ctx> {
             ("rt_gt", Value, &[Val, Val]),
             ("rt_ge", Value, &[Val, Val]),
             ("rt_append", Value, &[Val, Val]),
+            ("rt_append_n", Value, &[I32, P]),
             ("rt_cons", Value, &[Val, Val]),
             ("rt_crash", Void, &[P]),
         ];
@@ -2445,6 +2446,23 @@ impl<'ctx> Codegen<'ctx> {
                     .into_int_value(),
             );
         }
+        if op == PrimOp::Append {
+            // `a ++ b ++ c` as one call with all of them: what they come to
+            // is made once, not once an operator.
+            let mut operands = Vec::new();
+            append_operands(args, &mut operands);
+            if operands.len() > 2 {
+                let mut items = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    items.push(self.gen(operand)?);
+                }
+                let array = self.value_array(&items);
+                return Some(self.call_val(
+                    "rt_append_n",
+                    &[self.i32c(items.len() as u32).into(), array.into()],
+                ));
+            }
+        }
 
         let name = match op {
             PrimOp::Add => "rt_add",
@@ -2467,6 +2485,16 @@ impl<'ctx> Codegen<'ctx> {
         let args = self.gen_all(args)?;
         let metas: Vec<BasicMetadataValueEnum> = args.iter().map(|a| (*a).into()).collect();
         Some(self.call_val(name, &metas))
+    }
+}
+
+/// The operands of a run of `++`, in the order they are written.
+fn append_operands<'e>(args: &'e [Expr], out: &mut Vec<&'e Expr>) {
+    for arg in args {
+        match arg {
+            Expr::Prim { op: PrimOp::Append, args: inner, .. } => append_operands(inner, out),
+            _ => out.push(arg),
+        }
     }
 }
 
