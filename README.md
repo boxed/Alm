@@ -221,14 +221,14 @@ each with a `main` that pulls in every module:
 
 | native | full | incremental | no-op |
 |---|---|---|---|
-| terezka/elm-charts | 465 ms | 443 ms | 5 ms |
-| terezka/elm-charts `--dev` | 250 ms | 229 ms | 5 ms |
-| ianmackenzie/elm-geometry | 740 ms | 717 ms | 6 ms |
-| ianmackenzie/elm-geometry `--dev` | 320 ms | 291 ms | 6 ms |
+| terezka/elm-charts | 336 ms | 311 ms | 6 ms |
+| terezka/elm-charts `--dev` | 147 ms | 120 ms | 6 ms |
+| ianmackenzie/elm-geometry | 613 ms | 586 ms | 6 ms |
+| ianmackenzie/elm-geometry `--dev` | 193 ms | 164 ms | 6 ms |
 
 Nearly all of a native build is LLVM and the linker. The program is shared out
-between up to eight objects, one for every few thousand instructions of it, and
-each is optimized and turned into machine code by itself, on a thread of its
+between up to eight objects, about the same amount of it to each, and each is
+generated, optimized and turned into machine code by itself, on a thread of its
 own where there is one (`ALM_NATIVE_UNITS=n` to choose how many, `1` for the
 whole program as a single object; `ALM_JOBS` for the threads). How many objects
 depends on the program and not on the machine, so a program compiles to the
@@ -240,13 +240,28 @@ skips the optimizer.
 These builds took 487 and 778 ms before the work on how fast native programs
 run, and 1291 and 2693 ms after it: arithmetic, a field read or an allocation
 done where it stands is more for LLVM to optimize than a call to the library.
-Besides the threads, two things brought that back. Reading a Float out of a
-value is a small function until the optimizer is done, and is put in place
-after it, where it used to be two in five of the blocks elm-geometry gave the
-optimizer to go over.
-And the values a program has one of (a string literal, a constructor without
-arguments, a function passed around) are made when it starts, not each where
-it is first come to behind a test of whether it had been.
+Besides the threads, this is what brought that back:
+
+- Reading a Float out of a value is a small function until the optimizer is
+  done, and is put in place after it, where it used to be two in five of the
+  blocks elm-geometry gave the optimizer to go over. The optimizer is told the
+  reading depends on the value and nothing else, so it makes one of two
+  readings of the same value: a quarter of them in elm-geometry.
+- The values a program has one of (a string literal, a constructor without
+  arguments, a function passed around) are made when it starts, not each where
+  it is first come to behind a test of whether it had been.
+- A call of a function that is a value goes through a few instructions the
+  object has once, which end by jumping to the function, where it used to be
+  a dozen instructions wherever there was such a call: a thousand places in
+  elm-charts.
+- Each thread generates the LLVM code of its own object. The whole program
+  used to be generated first, written out and read back by every thread, which
+  was half of what a thread did in a `--dev` build.
+
+What is left is mostly LLVM turning instructions into machine code, three
+fifths of an optimized build, and that takes as long as there are instructions.
+Its quicker instruction selector takes a fifth off it and is not used: the
+programs it compiles run up to a fifth more instructions.
 
 Bundle sizes for exosphere, pre-minification: alm 3591 KB, elm dev 3312 KB, elm
 `--optimize` 3093 KB — 8% larger than elm's development build here. On a smaller
