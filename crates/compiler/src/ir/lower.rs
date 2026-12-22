@@ -908,6 +908,10 @@ impl Lowerer<'_> {
         match &expr.value {
             Chr(c) => Expr::Chr(*c),
             Str(s) => Expr::Str(s.clone()),
+            // A number written without a point where a Float is wanted is
+            // that Float: read as one it is then the common case, a Float
+            // that is its own word, and not an Int to be converted each time.
+            Int(n) if self.float_nodes.contains(&expr.region) => Expr::Float(*n as f64),
             Int(n) => Expr::Int(*n),
             Float(f) => Expr::Float(*f),
             Unit => Expr::Unit,

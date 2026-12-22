@@ -105,11 +105,13 @@ pub fn build_keeping(
 pub(crate) struct Stages {
     since: std::time::Instant,
     took: Vec<(&'static str, f64)>,
+    /// What a stage has to say about itself besides how long it took.
+    notes: Vec<String>,
 }
 
 impl Stages {
     pub(crate) fn start() -> Stages {
-        Stages { since: std::time::Instant::now(), took: Vec::new() }
+        Stages { since: std::time::Instant::now(), took: Vec::new(), notes: Vec::new() }
     }
 
     /// The stage that just ended.
@@ -126,6 +128,9 @@ impl Drop for Stages {
             let stages: Vec<String> =
                 self.took.iter().map(|(stage, ms)| format!("{stage} {ms:.1} ms")).collect();
             eprintln!("── alm native ── {}", stages.join(", "));
+            for note in &self.notes {
+                eprintln!("  {note}");
+            }
         }
     }
 }
@@ -242,23 +247,7 @@ pub(crate) fn finish<'ctx>(
         let _ = module.print_to_file(build_dir.join("program.merged.ll"));
     }
 
-    // Run LLVM's optimization pipeline (inlining, mem2reg, GVN, …). With the
-    // runtime merged in, this inlines it into the generated code.
-    module
-        .run_passes(
-            opt.pass_pipeline(),
-            &machine,
-            inkwell::passes::PassBuilderOptions::create(),
-        )
-        .map_err(|e| e.to_string())?;
-    stages.done("optimize");
-
-    if std::env::var("ALM_DUMP_IR").is_ok() {
-        let _ = module.print_to_file(build_dir.join("program.ll"));
-    }
-
-    let objects = emit_objects(module, &machine, opt, &build_dir)?;
-    stages.done("object");
+    let objects = emit_objects(module, context, &machine, opt, &build_dir, stages)?;
 
     // The C compiler driver is used purely as a linker — no C is compiled.
     let inputs = link_inputs(&build_dir, kept)?;
@@ -375,45 +364,98 @@ fn host_machine(opt: OptLevel) -> Result<(inkwell::targets::TargetTriple, Target
     Ok((triple, machine))
 }
 
-/// How many instructions a module needs before it is worth giving part of it
-/// to another thread: below this, reading the module in again costs a thread
-/// more than the instructions it then has to select.
+/// How many instructions, as the generator wrote them, a share of a module
+/// has at least: below this, reading the module in again costs a thread more
+/// than optimizing the instructions and selecting machine code for them.
 const UNIT_FLOOR: usize = 4_000;
 
-/// The most threads that are given a share. A fifth finishes no sooner (see
-/// `emit_objects` on the lock they all wait for) and costs processor time
-/// that something else on the machine could have had: measured on two
-/// libraries, 8 threads took the same wall time as 4 and 20% more CPU.
-const UNIT_THREADS: usize = 4;
+/// The most shares a module is divided in. How many depends on the program
+/// and on nothing else, so that it is built the same on any machine; how many
+/// are worked on at once is up to the machine (`job_threads`).
+const UNIT_MOST: usize = 8;
 
-/// Turn the optimized module into object files, and say where they are.
+/// A function the generator writes for itself (`Codegen::helper`, `alloc`)
+/// is called by this name. Each object has its own copy.
+const HELPER: &[u8] = b"alm.";
+
+/// And one by this name is a sequence written once that is to end up in
+/// place wherever it is called, but only after the optimizer has been over
+/// the program: see `optimize`.
+const LATE: &[u8] = b"alm.late.";
+
+/// What runs after LLVM's own pipeline in an optimized build, once the
+/// `LATE` helpers have been marked to be inlined: the inlining, and enough
+/// to tidy up where each one went in (a constant argument folded, a block
+/// that only led to the next one joined to it).
+const LATE_PASSES: &str = "always-inline,function(instcombine,simplifycfg),globaldce";
+
+/// LLVM's optimization pipeline over `module` (inlining, mem2reg, GVN, ...),
+/// and then the `LATE` helpers put in place.
 ///
-/// Instruction selection is the larger half of a native build and it takes
-/// one function at a time, looking at nothing else — so a module of any size
-/// is shared out between threads. LLVM keeps a module and everything in it
-/// to one thread, so each thread reads its own copy from bitcode and takes
-/// out of it every definition that is not its to emit, leaving a declaration:
-/// a reference to it is then a reference to the object that does emit it.
+/// The helpers are why this is two steps. Reading a Float out of a value
+/// word is twenty instructions in five blocks, and generated code is full of
+/// it: written in place, it was nearly half of all the blocks of a geometry
+/// library, and the optimizer went over each of them a dozen times to find
+/// nothing. Called, it is one instruction that the optimizer knows only
+/// reads; it is put in place afterwards, and what the program runs is the
+/// same instructions as before.
+fn optimize(module: &Module, context: &Context, machine: &TargetMachine, opt: OptLevel) -> Result<(), String> {
+    let options = inkwell::passes::PassBuilderOptions::create;
+    module.run_passes(opt.pass_pipeline(), machine, options()).map_err(|e| e.to_string())?;
+    if opt != OptLevel::Release {
+        return Ok(());
+    }
+    let kind = |name: &str| inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+    let mut late = false;
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 && function.get_name().to_bytes().starts_with(LATE) {
+            function.remove_enum_attribute(AttributeLoc::Function, kind("noinline"));
+            function.add_attribute(AttributeLoc::Function, context.create_enum_attribute(kind("alwaysinline"), 0));
+            late = true;
+        }
+    }
+    if late {
+        module.run_passes(LATE_PASSES, machine, options()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Optimize the module and turn it into object files, and say where they
+/// are.
 ///
-/// What each function compiles to is the same as from one module: this is
-/// after the optimizer, and the instructions selected for a function depend on
-/// that function alone. The one thing that has to change first is that a
-/// definition local to the module (`internal`, `private`) must become visible
-/// to the other objects — hidden, so no further than that.
+/// Nearly all of a native build is this, and nearly all of this takes one
+/// function at a time: so a module of any size is shared out between
+/// threads, a run of its functions to each, and each share is optimized and
+/// compiled by itself. LLVM keeps a module and everything in it to one
+/// thread, so each thread reads its own copy from bitcode and takes out of
+/// it every function that is not its to emit, leaving a declaration: a
+/// reference to it is then a reference to the object that does emit it. A
+/// definition local to the module (`internal`, `private`) has to become
+/// visible to the other objects first: hidden, so no further than that.
 ///
-/// It does not scale with the threads, and will not from in here: half of
-/// what a thread then spends is still the pass manager taking LLVM's one
-/// `PassRegistry` lock per pass per function. Four threads are about 2.7 times
-/// one. Separate processes would not share the lock.
+/// What is given up is what the optimizer does between two functions that
+/// are now in different shares, which is to put one inside the other. For
+/// what this generator writes that is very little: the 34 programs of
+/// `compute-bench`, each cut in four, ran 0.2% more instructions. The
+/// functions that are written to be inlined, the generator's own helpers
+/// (`HELPER`), are in every share.
 ///
-/// `ALM_NATIVE_UNITS` sets the number of objects (`1`: the module as it is).
+/// (The optimizer used to run once over the whole module, before this, on
+/// one thread: two thirds of a build.)
+///
+/// `ALM_NATIVE_UNITS` sets the number of shares (`1`: the module as it is).
+/// `ALM_DUMP_IR` leaves the optimized module beside its object, as
+/// `program.ll`, or `program.<n>.ll` for each share.
 fn emit_objects(
     module: &Module,
+    context: &Context,
     machine: &TargetMachine,
     opt: OptLevel,
     build_dir: &Path,
+    stages: &mut Stages,
 ) -> Result<Vec<PathBuf>, String> {
-    // Every function with a body, and how many instructions it has.
+    // Every function with a body that is not a helper, and how many
+    // instructions it has.
     let mut sizes: Vec<(Vec<u8>, usize)> = Vec::new();
     // With the runtime's bitcode merged in (`ALM_MERGE_RUNTIME`) the module
     // holds bodies that are there to be inlined and not emitted, and local
@@ -425,6 +467,9 @@ fn emit_objects(
             continue;
         }
         whole |= function.get_linkage() == Linkage::AvailableExternally;
+        if function.get_name().to_bytes().starts_with(HELPER) {
+            continue;
+        }
         let mut size = 0;
         for block in function.get_basic_blocks() {
             let mut next = block.get_first_instruction();
@@ -444,20 +489,31 @@ fn emit_objects(
         .ok()
         .and_then(|text| text.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| crate::project::job_threads(total / UNIT_FLOOR).min(UNIT_THREADS))
+        .unwrap_or_else(|| (total / UNIT_FLOOR).clamp(1, UNIT_MOST))
         .min(sizes.len().max(1));
+    let dump = std::env::var_os("ALM_DUMP_IR").is_some();
     if units <= 1 || whole {
+        optimize(module, context, machine, opt)?;
+        stages.done("optimize");
+        if dump {
+            let _ = module.print_to_file(build_dir.join("program.ll"));
+        }
         let object = build_dir.join("program.o");
         machine
             .write_to_file(module, FileType::Object, &object)
             .map_err(|e| e.to_string())?;
+        stages.done("object");
         return Ok(vec![object]);
     }
 
-    // What was local to the module is now shared between objects.
+    // What was local to the module is now shared between objects, but for
+    // the helpers, which every object has for itself.
     let local = |linkage: Linkage| matches!(linkage, Linkage::Internal | Linkage::Private);
     for function in module.get_functions() {
-        if function.count_basic_blocks() > 0 && local(function.get_linkage()) {
+        if function.count_basic_blocks() > 0
+            && local(function.get_linkage())
+            && !function.get_name().to_bytes().starts_with(HELPER)
+        {
             function.set_linkage(Linkage::External);
             function.as_global_value().set_visibility(inkwell::GlobalVisibility::Hidden);
         }
@@ -494,58 +550,97 @@ fn emit_objects(
     let bitcode: &[u8] = bitcode.as_slice();
     let objects: Vec<PathBuf> =
         (0..units).map(|unit| build_dir.join(format!("program.{unit}.o"))).collect();
-    let owner = &owner;
-    let emitted: Vec<Result<(), String>> = std::thread::scope(|scope| {
-        let threads: Vec<_> = objects
-            .iter()
-            .enumerate()
-            .map(|(unit, object)| scope.spawn(move || emit_unit(bitcode, unit, owner, opt, object)))
+    let (owner, objects_ref) = (&owner, &objects);
+    // Each thread takes the next share nobody has taken.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = &next;
+    let threads = crate::project::job_threads(units);
+    let emitted: Vec<Result<Vec<Spent>, String>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut spent = Vec::new();
+                    loop {
+                        let unit = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if unit >= units {
+                            return Ok(spent);
+                        }
+                        spent.push(emit_unit(bitcode, unit, owner, opt, &objects_ref[unit], dump)?);
+                    }
+                })
+            })
             .collect();
-        threads
+        workers
             .into_iter()
-            .map(|thread| thread.join().unwrap_or_else(|_| Err("a code generation thread panicked".to_string())))
+            .map(|worker| worker.join().unwrap_or_else(|_| Err("a code generation thread panicked".to_string())))
             .collect()
     });
+    let mut spent = Spent::default();
     for result in emitted {
-        result?;
+        for unit in result? {
+            spent.read += unit.read;
+            spent.optimize += unit.optimize;
+            spent.object += unit.object;
+        }
     }
+    stages.done("units");
+    stages.notes.push(format!(
+        "{units} units on {threads} threads, of whose time: read {:.0} ms, optimize {:.0} ms, object {:.0} ms",
+        spent.read, spent.optimize, spent.object
+    ));
     Ok(objects)
 }
 
-/// One thread's share of `emit_objects`: the object for the functions `owner`
-/// gives to `unit`. Everything that is not a function — the globals — goes in
-/// the first.
+/// What a thread spent on a share of the module, in milliseconds: reading
+/// the module and taking out what is not its own, optimizing, and writing
+/// the object.
+#[derive(Default)]
+struct Spent {
+    read: f64,
+    optimize: f64,
+    object: f64,
+}
+
+/// One share of `emit_objects`: the object for the functions `owner` gives
+/// to `unit`. Everything that is not a function, the globals, goes in the
+/// first.
 fn emit_unit(
     bitcode: &[u8],
     unit: usize,
     owner: &std::collections::HashMap<Vec<u8>, usize>,
     opt: OptLevel,
     object: &Path,
-) -> Result<(), String> {
+    dump: bool,
+) -> Result<Spent, String> {
+    let mut since = std::time::Instant::now();
+    let mut lap = || {
+        let now = std::time::Instant::now();
+        let took = (now - since).as_secs_f64() * 1e3;
+        since = now;
+        took
+    };
+    let mut spent = Spent::default();
     let context = Context::create();
     let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(bitcode, "unit");
     let module = Module::parse_bitcode_from_buffer(&buffer, &context)
         .map_err(|e| format!("could not read the module back: {e}"))?;
     // A function that is another object's to emit is reduced to its
     // declaration. Marking it `available_externally` would be enough to keep
-    // it out of the object, but not out of the way: the pass manager still
-    // walks every function that has a body through every pass, and each step
-    // of that takes a lock all of LLVM shares (`PassRegistry`, for the pass's
-    // name). Eight threads each doing that for the whole module spent most
-    // of their time waiting for one another.
+    // it out of the object, but not out of the way: every pass would still
+    // be run over it.
     let others: Vec<FunctionValue> = module
         .get_functions()
         .filter(|function| {
             function.count_basic_blocks() > 0
-                && owner.get(function.get_name().to_bytes()) != Some(&unit)
+                && owner.get(function.get_name().to_bytes()).is_some_and(|&its| its != unit)
         })
         .collect();
     for function in others {
         let name = function.get_name().to_string_lossy().into_owned();
         let declared = module.add_function("alm.declared", function.get_type(), Some(Linkage::External));
         declared.set_call_conventions(function.get_call_conventions());
-        // What the optimizer worked out about the function is what a call to
-        // it is compiled against, in this object as in the one that emits it.
+        // What the generator said of the function is what a call to it is
+        // compiled against, in this object as in the one that emits it.
         let places = [AttributeLoc::Function, AttributeLoc::Return]
             .into_iter()
             .chain((0..function.count_params()).map(AttributeLoc::Param));
@@ -558,7 +653,7 @@ fn emit_unit(
             .as_global_value()
             .set_visibility(function.as_global_value().get_visibility());
         function.replace_all_uses_with(declared);
-        // SAFETY: nothing refers to `function` any more — every use was just
+        // Safe: nothing refers to `function` any more — every use has just
         // moved to `declared` — and it is not used again here.
         unsafe { function.delete() };
         declared.as_global_value().set_name(&name);
@@ -571,9 +666,17 @@ fn emit_unit(
         }
     }
     let (_, machine) = host_machine(opt)?;
+    spent.read = lap();
+    optimize(&module, &context, &machine, opt)?;
+    spent.optimize = lap();
+    if dump {
+        let _ = module.print_to_file(object.with_extension("ll"));
+    }
     machine
         .write_to_file(&module, FileType::Object, object)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    spent.object = lap();
+    Ok(spent)
 }
 
 /// Removes the transient build dir when the build ends (success or error),
@@ -779,6 +882,19 @@ struct Codegen<'ctx> {
     /// records are made and read here at all (`ALM_NO_INLINE_RECORD`).
     alloc_fn: Option<FunctionValue<'ctx>>,
     inline_record: bool,
+    /// The functions that stand for a sequence generated code is full of
+    /// (`helper`), by name; which of them is being written, if one is; and
+    /// whether there are to be any (`ALM_NO_HELPERS`: every sequence in
+    /// place, as it was).
+    helpers: HashMap<&'static str, FunctionValue<'ctx>>,
+    helping: bool,
+    /// Whether the values that are made once (a string literal, a
+    /// constructor without arguments, the closure of a function that has
+    /// captured nothing) are all made when the program starts
+    /// (`emit_constants`), and not each where it is first come to
+    /// (`ALM_LAZY_CONSTANTS`, as it was).
+    eager_constants: bool,
+    use_helpers: bool,
     /// What is known of the records in hand where code is being generated
     /// (`known`), for the block `known_in`, and what has been said to hold
     /// where each of some blocks begins (`carry_to`). `ALM_NO_KNOWN_RECORD`
@@ -830,6 +946,10 @@ impl<'ctx> Codegen<'ctx> {
             steady_loops: std::env::var_os("ALM_NO_STEADY_INTS").is_none(),
             shapes: HashMap::new(),
             alloc_fn: None,
+            helpers: HashMap::new(),
+            helping: false,
+            eager_constants: std::env::var_os("ALM_LAZY_CONSTANTS").is_none(),
+            use_helpers: std::env::var_os("ALM_NO_HELPERS").is_none(),
             inline_record: std::env::var_os("ALM_NO_INLINE_RECORD").is_none(),
             known: Known::default(),
             known_in: None,
@@ -1017,13 +1137,72 @@ impl<'ctx> Codegen<'ctx> {
             init_fns.push((fv, value.name.clone()));
         }
 
-        self.emit_init(&init_fns);
+        let constants = self.module.add_function(
+            "init.constants",
+            self.ctx.void_type().fn_type(&[], false),
+            Some(Linkage::Internal),
+        );
+        self.emit_init(constants, &init_fns);
         self.emit_main(program.main.as_deref());
+        self.emit_constants(constants);
     }
 
-    /// `alm_init` runs each global value's initializer in order and stores
-    /// the result into its global.
-    fn emit_init(&mut self, inits: &[(FunctionValue<'ctx>, String)]) {
+    /// `init.constants` makes every value of which the program has one: each
+    /// string literal, each constructor without arguments, the closure of
+    /// each function that is passed around having captured nothing. A use of
+    /// one is then a read of the global it is kept in, which the collector
+    /// scans as a root.
+    ///
+    /// Each used to be made where it was first come to, so that every use
+    /// asked first whether it had been: a load, a test and two more blocks
+    /// around a call, a couple of thousand times over in a charting library,
+    /// for the optimizer to go over and the code generator to lay out. Making
+    /// a few thousand strings takes a program a fraction of a millisecond.
+    fn emit_constants(&mut self, constants: FunctionValue<'ctx>) {
+        self.cur_fn = Some(constants);
+        let block = self.ctx.append_basic_block(constants, "entry");
+        self.builder.position_at_end(block);
+        if self.eager_constants {
+            // In an order that is the same every time: the tables are not.
+            let mut literals: Vec<(String, inkwell::values::GlobalValue<'ctx>)> =
+                self.literals.iter().map(|(text, global)| (text.clone(), *global)).collect();
+            literals.sort_by(|a, b| a.0.cmp(&b.0));
+            for (text, global) in literals {
+                let (ptr, len) = self.string_data(&text);
+                let made = self.call_val("rt_str", &[ptr.into(), self.i64_t.const_int(len, false).into()]);
+                self.builder.build_store(global.as_pointer_value(), made).unwrap();
+            }
+            let mut nullaries: Vec<((String, u32), inkwell::values::GlobalValue<'ctx>)> =
+                self.nullaries.iter().map(|(key, global)| (key.clone(), *global)).collect();
+            nullaries.sort_by(|a, b| a.0.cmp(&b.0));
+            for ((name, index), global) in nullaries {
+                let name_ptr = self.cstring(&name);
+                let made = self.call_val(
+                    "rt_ctor",
+                    &[name_ptr.into(), self.i32c(index).into(), self.i32c(0).into(), self.ptr_t.const_null().into()],
+                );
+                self.builder.build_store(global.as_pointer_value(), made).unwrap();
+            }
+            let mut plain: Vec<(String, inkwell::values::GlobalValue<'ctx>)> =
+                self.plain_closures.iter().map(|(function, global)| (function.clone(), *global)).collect();
+            plain.sort_by(|a, b| a.0.cmp(&b.0));
+            for (function, global) in plain {
+                let arity = self.arities[&function] as u32;
+                let fn_ptr = self.functions[&function].as_global_value().as_pointer_value();
+                let made = self.call_val(
+                    "rt_closure",
+                    &[fn_ptr.into(), self.i32c(arity).into(), self.i32c(0).into(), self.ptr_t.const_null().into()],
+                );
+                self.builder.build_store(global.as_pointer_value(), made).unwrap();
+            }
+        }
+        self.builder.build_return(None).unwrap();
+    }
+
+    /// `alm_init` makes the program's constants (`emit_constants`), then
+    /// runs each global value's initializer in order and stores the result
+    /// into its global.
+    fn emit_init(&mut self, constants: FunctionValue<'ctx>, inits: &[(FunctionValue<'ctx>, String)]) {
         let fv = self.module.add_function(
             "alm_init",
             self.ctx.void_type().fn_type(&[], false),
@@ -1031,6 +1210,7 @@ impl<'ctx> Codegen<'ctx> {
         );
         let block = self.ctx.append_basic_block(fv, "entry");
         self.builder.position_at_end(block);
+        self.builder.build_call(constants, &[], "").unwrap();
         for (init_fn, global_name) in inits {
             let value = self
                 .builder
@@ -2261,6 +2441,9 @@ impl<'ctx> Codegen<'ctx> {
             .build_load(self.i64_t, global.as_pointer_value(), "cached")
             .unwrap()
             .into_int_value();
+        if self.eager_constants {
+            return cached;
+        }
         let made = self
             .builder
             .build_int_compare(IntPredicate::NE, cached, self.i64_t.const_zero(), "made")
@@ -2322,6 +2505,9 @@ impl<'ctx> Codegen<'ctx> {
             .build_load(self.i64_t, global.as_pointer_value(), "cached")
             .unwrap()
             .into_int_value();
+        if self.eager_constants {
+            return cached;
+        }
         let made = self
             .builder
             .build_int_compare(IntPredicate::NE, cached, self.i64_t.const_zero(), "made")
@@ -2438,6 +2624,9 @@ impl<'ctx> Codegen<'ctx> {
             .build_load(self.i64_t, global.as_pointer_value(), "cached")
             .unwrap()
             .into_int_value();
+        if self.eager_constants {
+            return cached;
+        }
         let made = self
             .builder
             .build_int_compare(IntPredicate::NE, cached, self.i64_t.const_zero(), "made")
@@ -3044,9 +3233,79 @@ impl<'ctx> Codegen<'ctx> {
         function
     }
 
+    /// The function that stands for one of the sequences generated code is
+    /// full of, written the first time it is wanted: `alm.late.number` and
+    /// `alm.late.number.int` for `number_of`, `alm.late.float` for
+    /// `float_word`. A program calls it where it would have had the sequence,
+    /// and has the sequence there in the end all the same: an optimized build
+    /// puts each call's function in its place once the optimizer is done
+    /// (see `optimize` for what that saves), and only a `--dev` build, which
+    /// is asked for to be quick to make, leaves the calls.
+    fn helper(&mut self, name: &'static str) -> FunctionValue<'ctx> {
+        if let Some(&function) = self.helpers.get(name) {
+            return function;
+        }
+        let reads = name != "alm.late.float";
+        let fn_type = match reads {
+            true => self.f64_t.fn_type(&[self.i64_t.into()], false),
+            false => self.i64_t.fn_type(&[self.f64_t.into()], false),
+        };
+        let function = self.module.add_function(name, fn_type, Some(Linkage::Internal));
+        let attribute = |name: &str, value: u64| {
+            self.ctx.create_enum_attribute(inkwell::attributes::Attribute::get_named_enum_kind_id(name), value)
+        };
+        function.add_attribute(AttributeLoc::Function, attribute("noinline", 0));
+        function.add_attribute(AttributeLoc::Function, attribute("nounwind", 0));
+        if reads {
+            // What a Float's word stands for is read and nothing is written:
+            // two readings of one word with nothing written between are one.
+            function.add_attribute(AttributeLoc::Function, attribute("memory", 0b01_01_01));
+            function.add_attribute(AttributeLoc::Function, attribute("willreturn", 0));
+        }
+        // Its body is written by what writes the sequence in place, with the
+        // function being generated, and what is known in it, put aside.
+        let at = self.builder.get_insert_block();
+        let outer = self.cur_fn.replace(function);
+        let (known, known_in) = (std::mem::take(&mut self.known), self.known_in.take());
+        self.helping = true;
+        let entry = self.ctx.append_basic_block(function, "entry");
+        self.builder.position_at_end(entry);
+        let argument = function.get_nth_param(0).unwrap();
+        match name {
+            "alm.late.float" => {
+                let word = self.float_word(argument.into_float_value());
+                self.builder.build_return(Some(&word)).unwrap();
+            }
+            _ => {
+                let double = self.number_of(argument.into_int_value(), name == "alm.late.number.int");
+                self.builder.build_return(Some(&double)).unwrap();
+            }
+        }
+        self.helping = false;
+        self.cur_fn = outer;
+        (self.known, self.known_in) = (known, known_in);
+        if let Some(at) = at {
+            self.builder.position_at_end(at);
+        }
+        self.helpers.insert(name, function);
+        function
+    }
+
+    fn call_helper(
+        &self,
+        helper: FunctionValue<'ctx>,
+        argument: BasicMetadataValueEnum<'ctx>,
+    ) -> inkwell::values::BasicValueEnum<'ctx> {
+        self.builder.build_call(helper, &[argument], "h").unwrap().try_as_basic_value().left().unwrap()
+    }
+
     /// The value word of a double: the double itself, rotated, for nearly
     /// every one, and an allocation for the rest (see `word_of_float`).
     fn float_word(&mut self, double: FloatValue<'ctx>) -> IntValue<'ctx> {
+        if self.use_helpers && !self.helping {
+            let helper = self.helper("alm.late.float");
+            return self.call_helper(helper, double.into()).into_int_value();
+        }
         let boxed = self.block("boxed");
         let merge = self.block("float");
         self.carry_to(merge);
@@ -3074,44 +3333,40 @@ impl<'ctx> Codegen<'ctx> {
     /// `number`, of a word that is `likely_int` an Int (the argument of
     /// `toFloat`) or likely a Float that is its own word.
     fn number_of(&mut self, w: IntValue<'ctx>, likely_int: bool) -> FloatValue<'ctx> {
+        if self.use_helpers && !self.helping {
+            let helper = self.helper(if likely_int { "alm.late.number.int" } else { "alm.late.number" });
+            return self.call_helper(helper, w.into()).into_float_value();
+        }
+        // The one case that is expected is done here, a Float that is its
+        // own word or (for `toFloat`) an Int; the runtime answers for the
+        // others. (Both cases and a call for the third, at every reading of
+        // a Float, were two blocks in five of all that a geometry library
+        // compiled to.)
         let zero = self.i64_t.const_zero();
-        let float_bb = self.block("is_float");
-        let other = self.block("not_float");
-        let int_bb = self.block("is_int");
-        let slow = self.block("allocated");
+        let direct_bb = self.block(if likely_int { "is_int" } else { "is_float" });
+        let slow = self.block("other_number");
         let merge = self.block("double");
         self.carry_to(merge);
 
         let int_bit = self.builder.build_and(w, self.i64_t.const_int(1, false), "int_bit").unwrap();
         let is_int = self.builder.build_int_compare(IntPredicate::NE, int_bit, zero, "is_int").unwrap();
-        let tag = self.builder.build_and(w, self.i64_t.const_int(7, false), "tag").unwrap();
-        let tagged = self.builder.build_int_compare(IntPredicate::NE, tag, zero, "tagged").unwrap();
-        let not_int = self.builder.build_not(is_int, "not_int").unwrap();
-        let in_word = self.builder.build_and(tagged, not_int, "in_word").unwrap();
-        if likely_int {
-            let rest = self.block("not_int");
-            self.branch(is_int, int_bb, rest, true);
-            self.builder.position_at_end(rest);
-            self.builder.build_conditional_branch(in_word, float_bb, slow).unwrap();
-            // Nothing comes this way.
-            self.builder.position_at_end(other);
-            self.builder.build_unconditional_branch(slow).unwrap();
+        let expected = if likely_int {
+            is_int
         } else {
-            self.branch(in_word, float_bb, other, true);
-        }
+            let tag = self.builder.build_and(w, self.i64_t.const_int(7, false), "tag").unwrap();
+            let tagged = self.builder.build_int_compare(IntPredicate::NE, tag, zero, "tagged").unwrap();
+            let not_int = self.builder.build_not(is_int, "not_int").unwrap();
+            self.builder.build_and(tagged, not_int, "in_word").unwrap()
+        };
+        self.branch(expected, direct_bb, slow, true);
 
-        self.builder.position_at_end(float_bb);
-        let direct = self.float_of_word(w);
-        self.builder.build_unconditional_branch(merge).unwrap();
-
-        if !likely_int {
-            self.builder.position_at_end(other);
-            self.builder.build_conditional_branch(is_int, int_bb, slow).unwrap();
-        }
-
-        self.builder.position_at_end(int_bb);
-        let n = self.builder.build_right_shift(w, self.i64_t.const_int(1, false), true, "n").unwrap();
-        let of_int = self.builder.build_signed_int_to_float(n, self.f64_t, "of_int").unwrap();
+        self.builder.position_at_end(direct_bb);
+        let direct = if likely_int {
+            let n = self.builder.build_right_shift(w, self.i64_t.const_int(1, false), true, "n").unwrap();
+            self.builder.build_signed_int_to_float(n, self.f64_t, "of_int").unwrap()
+        } else {
+            self.float_of_word(w)
+        };
         self.builder.build_unconditional_branch(merge).unwrap();
 
         self.builder.position_at_end(slow);
@@ -3127,7 +3382,7 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(merge);
         let phi = self.builder.build_phi(self.f64_t, "double").unwrap();
-        phi.add_incoming(&[(&direct, float_bb), (&of_int, int_bb), (&loaded, slow)]);
+        phi.add_incoming(&[(&direct, direct_bb), (&loaded, slow)]);
         phi.as_basic_value().into_float_value()
     }
 
