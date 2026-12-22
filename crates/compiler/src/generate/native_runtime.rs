@@ -250,12 +250,23 @@ unsafe fn immix_set_mark(g: usize) {
     *IMMIX_MARK_BM.add(g >> 3) |= 1 << (g & 7);
 }
 
-/// Conservatively consider a word: if it's an even in-heap pointer to a real
-/// object start not yet marked, mark it and push it for scanning.
+/// Conservatively consider a word: if it points at or into an object in the
+/// heap that is not yet marked, mark the object and push it for scanning.
+///
+/// A pointer INTO an object keeps it alive, not only a pointer to its start.
+/// A `HashMap` refers to its table by a pointer to the middle of it, a `&str`
+/// or an iterator by one into a buffer, and compiled code may keep only the
+/// address of a field it is about to read: with any of those as the last
+/// reference, the object was left unmarked, and its block went back on the
+/// free list while still in use.
+///
+/// Ints and floats held in a value word are not 8-aligned, and neither is a
+/// pointer into a byte buffer, so alignment no longer says "not a pointer".
+/// A number that happens to lie in the heap's address range retains whatever
+/// it points into; that is a few objects kept too long, never one lost.
 #[inline]
 unsafe fn immix_try_mark(word: usize) {
-    // Tagged ints are odd; real object pointers are 8-aligned and even.
-    if word & 7 != 0 || word < IMMIX_BASE {
+    if word < IMMIX_BASE {
         return;
     }
     let top = IMMIX_BASE + IMMIX_NEXT_FRESH * IMMIX_BLOCK;
@@ -263,13 +274,79 @@ unsafe fn immix_try_mark(word: usize) {
         return;
     }
     let g = (word - IMMIX_BASE) >> 3;
-    if !immix_test_obj_bit(g) || immix_test_mark(g) {
+    if word & 7 == 0 && immix_test_obj_bit(g) {
+        immix_mark_object(word, g);
+        return;
+    }
+    immix_mark_interior(word, g);
+}
+
+#[inline]
+unsafe fn immix_mark_object(obj: usize, g: usize) {
+    if immix_test_mark(g) {
         return;
     }
     immix_set_mark(g);
-    *IMMIX_WL.add(IMMIX_WL_TOP) = word;
+    *IMMIX_WL.add(IMMIX_WL_TOP) = obj;
     IMMIX_WL_TOP += 1;
     assert!(IMMIX_WL_TOP < (64 << 20) / 8, "immix: mark stack overflow");
+}
+
+/// `word` is in the heap but is not the start of an object: mark the object
+/// it points into, if it points into one. `g` is its granule.
+#[inline(never)]
+unsafe fn immix_mark_interior(word: usize, g: usize) {
+    const PER_BLOCK: usize = IMMIX_BLOCK >> 3;
+    let block = g / PER_BLOCK;
+    let start = match *IMMIX_BSTATE.add(block) {
+        // A block of small objects: the nearest start at or before `word`.
+        // Objects do not cross blocks, so the search ends at this one's first
+        // granule, a byte of the bitmap at a time.
+        1 => {
+            let first_byte = (block * PER_BLOCK) >> 3;
+            let mut byte = g >> 3;
+            let mut bits = *IMMIX_OBJ_BM.add(byte) & (0xFFu8 >> (7 - (g & 7)));
+            loop {
+                if bits != 0 {
+                    break (byte << 3) + 7 - bits.leading_zeros() as usize;
+                }
+                if byte == first_byte {
+                    return;
+                }
+                byte -= 1;
+                bits = *IMMIX_OBJ_BM.add(byte);
+            }
+        }
+        // A span of blocks holding one large object, which starts in the
+        // first of them.
+        2 | 3 => {
+            let mut head = block;
+            while *IMMIX_BSTATE.add(head) == 2 {
+                if head == 0 {
+                    return;
+                }
+                head -= 1;
+            }
+            if *IMMIX_BSTATE.add(head) != 3 {
+                return;
+            }
+            let first = head * PER_BLOCK;
+            let mut at = first;
+            while !immix_test_obj_bit(at) {
+                at += 1;
+                if at == first + PER_BLOCK {
+                    return;
+                }
+            }
+            at
+        }
+        _ => return,
+    };
+    let obj = IMMIX_BASE + (start << 3);
+    let size = *((obj - 8) as *const usize);
+    if word >= obj && word < obj + size.max(1) {
+        immix_mark_object(obj, start);
+    }
 }
 
 /// Conservatively scan a word range for heap pointers.
