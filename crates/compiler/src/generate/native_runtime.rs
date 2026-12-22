@@ -95,6 +95,27 @@ static mut IMMIX_DATA_LO: usize = 0;
 static mut IMMIX_DATA_HI: usize = 0;
 static mut IMMIX_SINCE_GC: usize = 0; // bytes allocated since last GC
 static mut IMMIX_THRESHOLD: usize = 256 << 20;
+/// The heap is at most this many blocks: all of them, or `ALM_IMMIX_HEAP_MB`.
+static mut IMMIX_LIMIT: usize = IMMIX_N_BLOCKS;
+
+/// A count of megabytes in the environment, in bytes. Allocation-free:
+/// `getenv`, not `std::env::var` (see `immix_ensure_init`).
+unsafe fn immix_env_mb(name: &[u8]) -> Option<usize> {
+    let mut p = getenv(name.as_ptr() as *const i8);
+    if p.is_null() || *p == 0 {
+        return None;
+    }
+    let mut n: usize = 0;
+    while *p != 0 {
+        let c = *p as u8;
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add((c - b'0') as usize);
+        p = p.add(1);
+    }
+    Some(n.saturating_mul(1 << 20))
+}
 
 unsafe fn immix_mmap(len: usize) -> *mut u8 {
     const PROT_RW: i32 = 0x1 | 0x2;
@@ -124,25 +145,13 @@ unsafe fn immix_ensure_init() {
     IMMIX_NEXT_FRESH = 0;
     IMMIX_CUR = 0;
     IMMIX_CUR_END = 0;
-    // getenv (not std::env::var, which allocates) — parse a base-10 MB count.
-    let ev = getenv(b"ALM_IMMIX_GC_MB\0".as_ptr() as *const i8);
-    if !ev.is_null() {
-        let mut p = ev;
-        let mut n: usize = 0;
-        let mut any = false;
-        while *p != 0 {
-            let c = *p as u8;
-            if !(b'0'..=b'9').contains(&c) {
-                any = false;
-                break;
-            }
-            n = n * 10 + (c - b'0') as usize;
-            any = true;
-            p = p.add(1);
-        }
-        if any {
-            IMMIX_THRESHOLD = n << 20;
-        }
+    // How much is allocated between collections, and how large the heap may
+    // get: a collection is tried before it is given up on.
+    if let Some(bytes) = immix_env_mb(b"ALM_IMMIX_GC_MB\0") {
+        IMMIX_THRESHOLD = bytes;
+    }
+    if let Some(bytes) = immix_env_mb(b"ALM_IMMIX_HEAP_MB\0") {
+        IMMIX_LIMIT = (bytes / IMMIX_BLOCK).clamp(1, IMMIX_N_BLOCKS);
     }
     FLAG_ARG_CHECK = !getenv(b"ALM_ARG_CHECK\0".as_ptr() as *const i8).is_null();
     // __DATA segment (memoized-constant globals holding heap pointers). The
@@ -162,28 +171,92 @@ unsafe fn immix_new_block() {
         immix_collect_roots();
         IMMIX_SINCE_GC = 0;
     }
-    let idx = if IMMIX_FREE_TOP > 0 {
+    let idx = loop {
+        if IMMIX_FREE_TOP == 0 {
+            let i = IMMIX_NEXT_FRESH;
+            if i >= IMMIX_LIMIT && IMMIX_SINCE_GC > 0 {
+                // No room: collect, whatever has been allocated since the
+                // last time, and look again.
+                immix_collect_roots();
+                IMMIX_SINCE_GC = 0;
+                continue;
+            }
+            assert!(i < IMMIX_LIMIT, "immix: heap exhausted");
+            IMMIX_NEXT_FRESH += 1;
+            break i as u32;
+        }
         IMMIX_FREE_TOP -= 1;
-        *IMMIX_FREE.add(IMMIX_FREE_TOP)
-    } else {
-        let i = IMMIX_NEXT_FRESH;
-        assert!(i < IMMIX_N_BLOCKS, "immix: heap exhausted");
-        IMMIX_NEXT_FRESH += 1;
-        i as u32
+        let i = *IMMIX_FREE.add(IMMIX_FREE_TOP);
+        // The list is what was free at the last sweep. A large object may
+        // have taken the block since.
+        if *IMMIX_BSTATE.add(i as usize) == 0 {
+            break i;
+        }
     };
     *IMMIX_BSTATE.add(idx as usize) = 1; // small-occupied
     IMMIX_CUR = IMMIX_BASE + idx as usize * IMMIX_BLOCK;
     IMMIX_CUR_END = IMMIX_CUR + IMMIX_BLOCK;
 }
 
-/// Objects larger than a block: a contiguous span of fresh blocks, kept (never
-/// reclaimed) but still scanned when reachable. Rare (big strings/arrays).
+/// Where the search for a run of free blocks starts: after the last one found,
+/// and at the bottom of the heap again after a sweep.
+static mut IMMIX_LARGE_HINT: usize = 0;
+
+/// The first of `nblocks` free blocks in a row among blocks `from..to`.
+unsafe fn immix_free_run(nblocks: usize, from: usize, to: usize) -> Option<usize> {
+    let mut run = 0;
+    for idx in from..to {
+        if *IMMIX_BSTATE.add(idx) == 0 {
+            run += 1;
+            if run == nblocks {
+                return Some(idx + 1 - nblocks);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
+/// Objects larger than a block: a span of blocks to itself, in a row. The
+/// backing of a list of a few thousand elements is one, and so is any long
+/// string, so these are not rare, and a program that builds them over and
+/// over needs them back: they are swept like any other object, and the span
+/// comes from blocks a sweep freed when enough of those are in a row. (They
+/// were never reclaimed, and always in blocks nothing had used: such a program
+/// grew by every large object it had ever made, until the heap ran out.)
 #[inline(never)]
 unsafe fn immix_large(total: usize) -> *mut u8 {
+    // An allocation is where a collection can happen, and for a program that
+    // makes nothing small this is the only one.
+    if IMMIX_SINCE_GC >= IMMIX_THRESHOLD {
+        immix_collect_roots();
+        IMMIX_SINCE_GC = 0;
+    }
     let nblocks = (total + IMMIX_BLOCK - 1) / IMMIX_BLOCK;
-    let head = IMMIX_NEXT_FRESH;
-    assert!(head + nblocks <= IMMIX_N_BLOCKS, "immix: heap exhausted (large)");
-    IMMIX_NEXT_FRESH += nblocks;
+    let head = loop {
+        // The free list is at least as long as the number of free blocks.
+        let reused = if IMMIX_FREE_TOP >= nblocks {
+            let hint = IMMIX_LARGE_HINT.min(IMMIX_NEXT_FRESH);
+            immix_free_run(nblocks, hint, IMMIX_NEXT_FRESH)
+                .or_else(|| immix_free_run(nblocks, 0, (hint + nblocks).min(IMMIX_NEXT_FRESH)))
+        } else {
+            None
+        };
+        if let Some(head) = reused {
+            IMMIX_LARGE_HINT = head + nblocks;
+            break head;
+        }
+        if IMMIX_NEXT_FRESH + nblocks <= IMMIX_LIMIT {
+            let head = IMMIX_NEXT_FRESH;
+            IMMIX_NEXT_FRESH += nblocks;
+            break head;
+        }
+        // No room: collect, unless that has just been done, and look again.
+        assert!(IMMIX_SINCE_GC > 0, "immix: heap exhausted (large)");
+        immix_collect_roots();
+        IMMIX_SINCE_GC = 0;
+    };
     *IMMIX_BSTATE.add(head) = 3; // large-head
     for k in 1..nblocks {
         *IMMIX_BSTATE.add(head + k) = 2; // large-cont
@@ -271,6 +344,11 @@ unsafe fn immix_try_mark(word: usize) {
     }
     let top = IMMIX_BASE + IMMIX_NEXT_FRESH * IMMIX_BLOCK;
     if word >= top {
+        // Just past the end of the heap is just past the end of its last
+        // object, if that ends there.
+        if word < top + 8 && IMMIX_NEXT_FRESH > 0 {
+            immix_mark_ending_at(IMMIX_NEXT_FRESH);
+        }
         return;
     }
     let g = (word - IMMIX_BASE) >> 3;
@@ -292,17 +370,93 @@ unsafe fn immix_mark_object(obj: usize, g: usize) {
     assert!(IMMIX_WL_TOP < (64 << 20) / 8, "immix: mark stack overflow");
 }
 
+/// The granule a large object starts at, given a block of its span: the one
+/// start in the first block of the span.
+unsafe fn immix_large_start(block: usize) -> Option<usize> {
+    const PER_BLOCK: usize = IMMIX_BLOCK >> 3;
+    let mut head = block;
+    while *IMMIX_BSTATE.add(head) == 2 {
+        if head == 0 {
+            return None;
+        }
+        head -= 1;
+    }
+    if *IMMIX_BSTATE.add(head) != 3 {
+        return None;
+    }
+    let first = head * PER_BLOCK;
+    (first..first + PER_BLOCK).find(|&at| immix_test_obj_bit(at))
+}
+
+/// Where an object's allocation ends: the first address that is not its.
+#[inline]
+unsafe fn immix_end(obj: usize) -> usize {
+    (obj + (*((obj - 8) as *const usize)).max(1) + 7) & !7
+}
+
+/// Mark the object that ends exactly where `block` starts, if one does: a
+/// pointer to the start of a block is a pointer just past the end of it.
+#[inline(never)]
+unsafe fn immix_mark_ending_at(block: usize) {
+    const PER_BLOCK: usize = IMMIX_BLOCK >> 3;
+    let before = block - 1;
+    let start = match *IMMIX_BSTATE.add(before) {
+        // The last object of a block of small ones.
+        1 => {
+            let first_byte = (before * PER_BLOCK) >> 3;
+            let mut byte = ((block * PER_BLOCK) >> 3) - 1;
+            loop {
+                let bits = *IMMIX_OBJ_BM.add(byte);
+                if bits != 0 {
+                    break (byte << 3) + 7 - bits.leading_zeros() as usize;
+                }
+                if byte == first_byte {
+                    return;
+                }
+                byte -= 1;
+            }
+        }
+        2 | 3 => match immix_large_start(before) {
+            Some(start) => start,
+            None => return,
+        },
+        _ => return,
+    };
+    let obj = IMMIX_BASE + (start << 3);
+    if immix_end(obj) == IMMIX_BASE + block * IMMIX_BLOCK {
+        immix_mark_object(obj, start);
+    }
+}
+
 /// `word` is in the heap but is not the start of an object: mark the object
 /// it points into, if it points into one. `g` is its granule.
+///
+/// "Into" reaches one word either way: the word before the object, where its
+/// size is kept, and the word after its last. A loop over a buffer whose start
+/// nothing needs any longer is compiled to keep only what it steps with, and
+/// that is as often a pointer one element before the start (a loop that goes
+/// backwards, counting from one) or the pointer to the end (a loop that goes
+/// forwards and has just read the last element) as a pointer into the buffer.
+/// Either was the only reference left to a buffer still being read, and it
+/// was collected: `List.foldr` over a list of several chunks, with a function
+/// that allocates. A word between two objects is taken for both.
 #[inline(never)]
 unsafe fn immix_mark_interior(word: usize, g: usize) {
     const PER_BLOCK: usize = IMMIX_BLOCK >> 3;
     let block = g / PER_BLOCK;
+    if g % PER_BLOCK == 0 && block > 0 {
+        immix_mark_ending_at(block);
+    }
     let start = match *IMMIX_BSTATE.add(block) {
-        // A block of small objects: the nearest start at or before `word`.
-        // Objects do not cross blocks, so the search ends at this one's first
-        // granule, a byte of the bitmap at a time.
+        // A block of small objects.
         1 => {
+            // The word before the object that starts at the next granule.
+            if (g + 1) % PER_BLOCK != 0 && immix_test_obj_bit(g + 1) {
+                immix_mark_object(IMMIX_BASE + ((g + 1) << 3), g + 1);
+            }
+            // The nearest start at or before `word`. Objects do not cross
+            // blocks, so the search ends at this one's first granule, a byte
+            // of the bitmap at a time.
             let first_byte = (block * PER_BLOCK) >> 3;
             let mut byte = g >> 3;
             let mut bits = *IMMIX_OBJ_BM.add(byte) & (0xFFu8 >> (7 - (g & 7)));
@@ -317,34 +471,15 @@ unsafe fn immix_mark_interior(word: usize, g: usize) {
                 bits = *IMMIX_OBJ_BM.add(byte);
             }
         }
-        // A span of blocks holding one large object, which starts in the
-        // first of them.
-        2 | 3 => {
-            let mut head = block;
-            while *IMMIX_BSTATE.add(head) == 2 {
-                if head == 0 {
-                    return;
-                }
-                head -= 1;
-            }
-            if *IMMIX_BSTATE.add(head) != 3 {
-                return;
-            }
-            let first = head * PER_BLOCK;
-            let mut at = first;
-            while !immix_test_obj_bit(at) {
-                at += 1;
-                if at == first + PER_BLOCK {
-                    return;
-                }
-            }
-            at
-        }
+        // A span of blocks holding one large object.
+        2 | 3 => match immix_large_start(block) {
+            Some(start) => start,
+            None => return,
+        },
         _ => return,
     };
     let obj = IMMIX_BASE + (start << 3);
-    let size = *((obj - 8) as *const usize);
-    if word >= obj && word < obj + size.max(1) {
+    if word + 8 >= obj && word < immix_end(obj) + 8 {
         immix_mark_object(obj, start);
     }
 }
@@ -386,37 +521,63 @@ pub unsafe extern "C" fn immix_mark_and_sweep(sp: *mut u8) {
         immix_scan_range(obj, obj + size);
     }
 
-    // Sweep: free small-occupied blocks with no surviving object.
-    for idx in 0..IMMIX_NEXT_FRESH {
-        if *IMMIX_BSTATE.add(idx) != 1 {
-            continue; // free / large — leave alone
-        }
+    // Sweep. A block of small objects none of which is marked is free, and so
+    // are the blocks of a large object that is not. A block's marks are 64
+    // words of the bitmap, read as words: bit by bit, this loop was most of a
+    // collection when little was alive.
+    const WORDS: usize = (IMMIX_BLOCK >> 3) / 64;
+    let marks = IMMIX_MARK_BM as *const u64;
+    let mut idx = 0;
+    while idx < IMMIX_NEXT_FRESH {
+        let state = *IMMIX_BSTATE.add(idx);
         let bstart = IMMIX_BASE + idx * IMMIX_BLOCK;
-        // Don't reclaim the block currently being bumped into.
-        if IMMIX_CUR >= bstart && IMMIX_CUR < bstart + IMMIX_BLOCK {
-            continue;
-        }
-        let g0 = (bstart - IMMIX_BASE) >> 3;
-        let gn = IMMIX_BLOCK >> 3;
-        let mut live = false;
-        let mut g = g0;
-        while g < g0 + gn {
-            if immix_test_mark(g) {
-                live = true;
-                break;
+        // Free and continuation blocks have nothing to decide; and the block
+        // being bumped into stays.
+        let decide = match state {
+            1 => !(IMMIX_CUR >= bstart && IMMIX_CUR < bstart + IMMIX_BLOCK),
+            3 => true,
+            _ => false,
+        };
+        if decide {
+            let mut live = false;
+            for w in 0..WORDS {
+                if *marks.add(idx * WORDS + w) != 0 {
+                    live = true;
+                    break;
+                }
             }
-            g += 1;
-        }
-        if !live {
-            // Reclaim: clear this block's object-start bits, return to free list.
-            for gg in g0..g0 + gn {
-                *IMMIX_OBJ_BM.add(gg >> 3) &= !(1u8 << (gg & 7));
+            if !live {
+                // Its object starts go, and it is free. A large object has
+                // its one start in its first block.
+                std::ptr::write_bytes(IMMIX_OBJ_BM.add(idx * WORDS * 8), 0, WORDS * 8);
+                *IMMIX_BSTATE.add(idx) = 0;
+                if state == 3 {
+                    while idx + 1 < IMMIX_NEXT_FRESH && *IMMIX_BSTATE.add(idx + 1) == 2 {
+                        idx += 1;
+                        *IMMIX_BSTATE.add(idx) = 0;
+                    }
+                }
             }
-            *IMMIX_BSTATE.add(idx) = 0;
+        }
+        idx += 1;
+    }
+    // Free blocks at the top of the heap are no longer part of it.
+    while IMMIX_NEXT_FRESH > 0 && *IMMIX_BSTATE.add(IMMIX_NEXT_FRESH - 1) == 0 {
+        IMMIX_NEXT_FRESH -= 1;
+    }
+    // The free list, made again from what is free now, lowest block on top:
+    // it may hold blocks a large object took since the last sweep, and a
+    // block must never be on it twice.
+    IMMIX_FREE_TOP = 0;
+    let mut idx = IMMIX_NEXT_FRESH;
+    while idx > 0 {
+        idx -= 1;
+        if *IMMIX_BSTATE.add(idx) == 0 {
             *IMMIX_FREE.add(IMMIX_FREE_TOP) = idx as u32;
             IMMIX_FREE_TOP += 1;
         }
     }
+    IMMIX_LARGE_HINT = 0;
 }
 
 #[inline]
@@ -5082,6 +5243,12 @@ unsafe fn fold_pairs(pairs: Vec<(u64, u64)>, init: u64, f: u64, rev: bool) -> u6
         for &(k, v) in pairs.iter().rev() {
             acc = ap3(f, k, v, acc);
         }
+        // A loop that goes backwards may keep, of the buffer, only a pointer
+        // one element before it, and the collector takes that for a reference
+        // when the element is a word (see `immix_mark_interior`). These are
+        // two: this keeps the buffer's owner in the frame for as long as the
+        // loop runs.
+        std::hint::black_box(&pairs);
     } else {
         for &(k, v) in &pairs {
             acc = ap3(f, k, v, acc);

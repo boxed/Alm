@@ -117,6 +117,86 @@ fn custom_types_case_and_records() {
     assert_eq!(out, "54");
 }
 
+/// Compile `source` and run it with `env` set and a deadline, returning its
+/// stdout: for programs whose point is how the collector behaves.
+fn run_native_with(test_name: &str, source: &str, env: &[(&str, &str)]) -> String {
+    let dir = common::test_dir("alm-native-tests", test_name);
+    let entry = dir.join("Test.elm");
+    std::fs::write(&entry, source).expect("write fixture");
+    let checked = project::check_project(&entry).unwrap_or_else(|errors| {
+        panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let program = ir::lower::lower_project(&checked.modules);
+    let binary: PathBuf = dir.join("test");
+    generate::native::build(&program, &binary, generate::native::OptLevel::Release)
+        .unwrap_or_else(|e| panic!("native build failed: {}", e));
+    let mut command = Command::new("timeout");
+    command.arg("30").arg(&binary);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().expect("run binary");
+    assert!(
+        output.status.success(),
+        "binary failed with {:?}:\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim_end().to_string()
+}
+
+#[test]
+fn large_objects_are_collected() {
+    // Each round makes two lists of a hundred thousand elements, whose
+    // buffers are objects of most of a megabyte: a gigabyte of them in all,
+    // in a heap that may not pass 64 MB. A large object was never reclaimed,
+    // so this grew by every one it had made.
+    let out = run_native_with(
+        "large_objects",
+        "module Test exposing (..)\n\
+         \n\
+         rounds i acc =\n\
+         \x20   if i == 0 then\n\
+         \x20       acc\n\
+         \x20   else\n\
+         \x20       rounds (i - 1) (acc + List.length (List.map (\\x -> x + i) (List.range 1 100000)))\n\
+         \n\
+         main = String.fromInt (rounds 600 0)\n",
+        &[("ALM_IMMIX_HEAP_MB", "64")],
+    );
+    assert_eq!(out, "60000000");
+}
+
+#[test]
+fn a_buffer_read_backwards_survives_a_collection() {
+    // `List.foldr` over a list of several chunks gathers it into a buffer and
+    // reads that last to first. Compiled, the loop kept only a pointer to the
+    // word before the buffer, which the collector did not take for a reference
+    // to it: a collection in the middle (the function allocates, and here one
+    // comes every megabyte) freed the buffer under the loop, and the next
+    // large object was put where it had been.
+    let source = "module Test exposing (..)\n\
+         \n\
+         build n acc =\n\
+         \x20   if n <= 0 then\n\
+         \x20       acc\n\
+         \x20   else\n\
+         \x20       build (n - 1) ((\"n\" ++ String.fromInt n) :: acc)\n\
+         \n\
+         fold ws =\n\
+         \x20   List.foldr (\\w acc -> modBy 1000003 (acc * 31 + String.length (w ++ \"x\") + List.length (List.range 1 5000))) 7 ws\n\
+         \n\
+         main =\n\
+         \x20   let\n\
+         \x20       ws = build 20000 []\n\
+         \x20   in\n\
+         \x20   String.fromInt (fold ws) ++ \",\" ++ String.fromInt (fold (List.map (\\w -> w ++ \"!\") ws))\n";
+    let calm = run_native_with("foldr_calm", source, &[]);
+    let stressed = run_native_with("foldr_stressed", source, &[("ALM_IMMIX_GC_MB", "1")]);
+    assert_eq!(calm, stressed);
+}
+
 #[test]
 fn tail_recursion_runs_as_a_loop() {
     // A million iterations would overflow the stack without the loop
