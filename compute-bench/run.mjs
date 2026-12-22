@@ -11,6 +11,22 @@
 //                     in-process, no process startup).
 // All four run the SAME Main.elm. Correctness is checked (all agree) before
 // timing. Timing = median of TIMED runs after WARMUP runs.
+//
+// Every figure but native's comes from a node process of its own: one
+// workload, one of elm / alm-js / wasm-gc. The elm harness is one bundle
+// holding every workload, so in one process they share its kernel functions:
+// after `fib` and the others had been through `A2` and `List.map`, those call
+// sites had seen many shapes of function and elm's `list map 1M` measured
+// 103 ms, against 25 ms run first. alm's bundles are one per workload and
+// never paid that, which flattered alm by up to four times. And whichever of
+// the three ran second in a process inherited the first one's heap.
+//
+// That heap matters, so each process starts by giving itself one that has
+// held something large (`primeHeap`), as a program that has been running for
+// a while has. In a process that has allocated nothing yet, V8 collects far
+// more eagerly: elm's `list map 1M` takes 103 ms there and 26 ms after two
+// million small objects have come and gone. The fresh figure is the one that
+// flatters alm, so it is not the one reported.
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -49,8 +65,14 @@ const WORKLOADS = [
 
 // `node run.mjs <text>` runs the workloads whose module name contains the
 // text, and leaves results.json as it is: a part of the table is not a result.
-const only = process.argv[2];
-const selected = only ? WORKLOADS.filter((w) => w.module.includes(only)) : WORKLOADS;
+// `node run.mjs --one <module> <elm|js|wasm>` is the child that times one
+// workload one way and prints the figure and the workload's result as JSON.
+const child = process.argv[2] === "--one" ? process.argv[3] : null;
+const engine = process.argv[4];
+const only = child ? null : process.argv[2];
+const selected = child
+  ? WORKLOADS.filter((w) => w.module === child)
+  : only ? WORKLOADS.filter((w) => w.module.includes(only)) : WORKLOADS;
 
 const NATIVE_RUNS = 12;
 const WARMUP = 10;
@@ -104,14 +126,11 @@ function timeNative(bin, runs) {
   return { ms: best, out };
 }
 
-// Official-elm harness: one long-lived Platform.worker; `send` computes
-// synchronously (see timeElm), the outgoing port updates elmLast on a later
-// tick (used only to verify the result).
-const elmApp = require(path.join(build, "ElmBench.js")).Elm.ElmBench.init();
+// Official-elm harness: a Platform.worker; `send` computes synchronously (see
+// timeElm), the outgoing port updates elmLast on a later tick (used only to
+// verify the result).
 let elmLast = null;
-elmApp.ports.fromBench.subscribe((v) => { elmLast = v; });
-
-function timeElm(name, size, warmup, timed) {
+function timeElm(elmApp, name, size, warmup, timed) {
   const send = () => elmApp.ports.toBench.send({ name, size });
   for (let i = 0; i < warmup; i++) send();
   const ts = [];
@@ -123,6 +142,39 @@ function timeElm(name, size, warmup, timed) {
   return median(ts);
 }
 
+function primeHeap() {
+  let held = [];
+  for (let i = 0; i < 2e6; i++) held.push({ i });
+  held = null;
+}
+
+if (child) {
+  const w = selected[0];
+  let ms, value;
+  primeHeap();
+  if (engine === "elm") {
+    const elmApp = require(path.join(build, "ElmBench.js")).Elm.ElmBench.init();
+    elmApp.ports.fromBench.subscribe((v) => { elmLast = v; });
+    // the result arrives on a later tick — drain, then read it
+    elmApp.ports.toBench.send({ name: w.module, size: w.size });
+    await new Promise((r) => setTimeout(r, 0));
+    value = BigInt(elmLast);
+    ms = timeElm(elmApp, w.module, w.size, WARMUP, TIMED);
+  } else if (engine === "js") {
+    // The bundle publishes itself as `Elm`, the same shape official elm emits.
+    const js = require(path.join(build, w.module + ".js")).Elm[w.module];
+    const jsBench = () => js.bench(w.size);
+    value = BigInt(jsBench());
+    ms = timeCalls(jsBench, WARMUP, TIMED);
+  } else {
+    const wasmMain = await loadWasm(path.join(build, w.module + ".wasm"));
+    value = BigInt(wasmMain());
+    ms = timeCalls(wasmMain, WARMUP, TIMED);
+  }
+  console.log(JSON.stringify({ ms, value: String(value) }));
+  process.exit(0);
+}
+
 // Startup floor: wall-time of a no-work native binary (dyld + GC init +
 // worker-thread spawn). Subtracted from each workload so the reported figure
 // is compute only, comparable to the warm in-process JS and wasm numbers.
@@ -130,32 +182,21 @@ const startupFloor = timeNative(path.join(build, "Noop.native"), NATIVE_RUNS).ms
 
 const results = [];
 for (const w of selected) {
-  // The bundle publishes itself as `Elm`, the same shape official elm emits.
-  const js = require(path.join(build, w.module + ".js")).Elm[w.module];
-  const jsBench = () => js.bench(w.size);
-  const wasmMain = await loadWasm(path.join(build, w.module + ".wasm"));
-  const nativeBin = path.join(build, w.module + ".native");
-  // correctness (elm result arrives on a later tick — drain, then compare)
-  const jsVal = BigInt(jsBench());
-  const wasmVal = BigInt(wasmMain());
-  const native = timeNative(nativeBin, NATIVE_RUNS);
-  const natVal = BigInt(native.out);
-  elmApp.ports.toBench.send({ name: w.module, size: w.size });
-  await new Promise((r) => setTimeout(r, 0));
-  const elmVal = BigInt(elmLast);
-  if (jsVal !== wasmVal || jsVal !== natVal || jsVal !== elmVal) {
+  const timed = (how) => JSON.parse(execFileSync(
+    process.execPath, [fileURLToPath(import.meta.url), "--one", w.module, how],
+    { stdio: ["ignore", "pipe", "inherit"], timeout: 120000 },
+  ).toString());
+  const [elm, js, wasm] = [timed("elm"), timed("js"), timed("wasm")];
+  const native = timeNative(path.join(build, w.module + ".native"), NATIVE_RUNS);
+  if (js.value !== wasm.value || js.value !== native.out || js.value !== elm.value) {
     console.error(
-      `DISAGREE ${w.name}: elm=${elmVal} js=${jsVal} wasm=${wasmVal} native=${natVal}`);
+      `DISAGREE ${w.name}: elm=${elm.value} js=${js.value} wasm=${wasm.value} native=${native.out}`);
     process.exit(1);
   }
-
-  const elmMs = timeElm(w.module, w.size, WARMUP, TIMED);
-  const jsMs = timeCalls(jsBench, WARMUP, TIMED);
-  const wasmMs = timeCalls(wasmMain, WARMUP, TIMED);
   // Report native COMPUTE only: take off the fixed process-startup cost the
   // warm in-process figures never pay.
   const nativeMs = Math.max(0, native.ms - startupFloor);
-  results.push({ name: w.name, elm: elmMs, js: jsMs, wasm: wasmMs, native: nativeMs });
+  results.push({ name: w.name, elm: elm.ms, js: js.ms, wasm: wasm.ms, native: nativeMs });
 }
 
 const pad = (s, n) => String(s).padEnd(n);

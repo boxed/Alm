@@ -263,6 +263,63 @@ held by differential tests for both JavaScript and wasm. `ALM_NO_CACHE=1` turns
 it off; `ALM_TIMING=1` breaks a compile down by phase and reports how many
 modules the cache reused.
 
+### Runtime
+
+How fast the compiled program runs, measured by `compute-bench/run.mjs` on Apple
+Silicon with node 23: 22 programs without a DOM, each one `Int -> Int` compiled
+from the same source by `elm make --optimize` (0.19.2) and by alm for each of
+its targets, with the four results checked to agree. Figures are the median of
+25 calls after 10 to warm up; the fastest in each row is bold.
+
+| workload | elm | alm-js | alm-wasm | alm-native |
+|---|---|---|---|---|
+| fib 35 | 47.3 ms | 49.1 ms | 47.7 ms | **27.0 ms** |
+| binary-trees d14×60 | 8.8 ms | 9.0 ms | **6.7 ms** | 18.6 ms |
+| list map 1M | 32.9 ms | 10.9 ms | **2.1 ms** | 9.7 ms |
+| list filter 1M | 23.5 ms | 8.7 ms | **2.6 ms** | 8.2 ms |
+| list fold 1M | 13.1 ms | 8.5 ms | **4.4 ms** | 7.1 ms |
+| Dict 100k build+get | 46.0 ms | 29.4 ms | **25.8 ms** | 35.5 ms |
+| mandelbrot 400² | 6.0 ms | **5.6 ms** | 5.7 ms | 54.1 ms |
+| sort 100k ints | 25.4 ms | 9.1 ms | 8.1 ms | **8.0 ms** |
+| float-list sum 1M | 58.5 ms | 23.2 ms | **3.1 ms** | 34.9 ms |
+| list cons + match 500k | 22.5 ms | 23.4 ms | **8.1 ms** | 25.9 ms |
+| list recursion 1k×500 | **9.1 ms** | 13.5 ms | 12.0 ms | 32.8 ms |
+| list append 300k | 21.9 ms | 6.6 ms | 9.1 ms | **6.0 ms** |
+| list of records 300k | 34.3 ms | 16.7 ms | **10.3 ms** | 18.2 ms |
+| list of strings 200k | 19.7 ms | 13.0 ms | **7.1 ms** | 10.8 ms |
+| list foldr cons 500k | 21.2 ms | 10.7 ms | **4.5 ms** | 14.7 ms |
+| list zip/unzip 300k | 60.3 ms | 34.2 ms | 27.2 ms | **23.4 ms** |
+| list sortBy 100k | 71.7 ms | 44.8 ms | **29.6 ms** | 59.1 ms |
+| list search 1k×2000 | 56.9 ms | **10.3 ms** | 15.0 ms | 46.1 ms |
+| list take/drop 300k | 17.1 ms | 4.7 ms | **2.0 ms** | 5.4 ms |
+| list named fns 500k | 41.6 ms | 17.0 ms | **15.7 ms** | 17.8 ms |
+| list filterMap 500k | 36.1 ms | 8.1 ms | **8.0 ms** | 10.6 ms |
+| list of lists 500k | 19.0 ms | 8.5 ms | **5.6 ms** | 5.6 ms |
+
+Against elm's JavaScript, alm's JavaScript is faster on 18 of the 22 (1.96x as a
+geometric mean), its wasm-gc on 20 (3.16x) and its native code on 18 (1.55x).
+
+Most of that is `List`. alm keeps a list as chunks of a dense array where elm
+has a cell per element, so the kernels (`map`, `filter`, `foldl`, `append`,
+`sort`, `take`, ...) run over arrays, and on wasm-gc a `List Int` or
+`List Float` holds its numbers unboxed. The same choice is why the rows that
+walk a list by hand are the ones alm does not win: `x :: rest` has to make a
+view of the rest of the chunk, where elm follows a pointer. `list recursion`
+(the textbook non-tail-recursive `map` and `filter`) is 1.5x slower than elm on
+JavaScript and 1.3x on wasm-gc, and `list cons + match` is level on JavaScript.
+`fib` and `binary-trees`, which touch no list, come out the same as elm's on
+JavaScript, as they should: it is the same code.
+
+Native code is the youngest of the three. Values are uniformly boxed and most
+operations call into the runtime library, which is what `mandelbrot` shows:
+floats are no longer allocated, but each one is still packed into a word
+between operations.
+
+Each figure comes from a process of its own, started with a heap that has held
+a couple of million objects. That last part is for elm's benefit: in a process
+that has allocated nothing yet, V8 collects far more eagerly and elm's
+`list map 1M` takes 103 ms rather than 33.
+
 ## Validation
 
 `tests/browser/run.sh` compiles two test apps with alm **and** the official
