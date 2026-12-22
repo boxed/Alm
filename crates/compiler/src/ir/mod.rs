@@ -168,6 +168,18 @@ pub enum Expr {
     },
     /// Unreachable (missing case branch — a compiler bug if ever hit).
     Crash(String),
+    /// A machine word that is not a value: where a list cursor is in its
+    /// chunk. Only ever held in a local or handed to the runtime as one.
+    Word(u64),
+    /// A word and a constant, added.
+    WordAdd(Box<Expr>, u64),
+    /// `then` if the two are the same word, `otherwise` if they are not.
+    IfSame {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +199,14 @@ pub enum Test {
     IsStr(String),
     IsCons,
     IsNil,
+    /// Not a test: names the subject, for the tests and bindings after it and
+    /// for the branch. This is how a branch works something out once that
+    /// several of its tests need — the next place of a list cursor.
+    Bind(String),
+    /// The subject is the same word as this local.
+    Same(String),
+    /// The subject is not the same word as this local.
+    Differs(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +386,9 @@ fn print_test(test: &Test) -> String {
         Test::IsStr(s) => format!("is-str[{:?}]", s),
         Test::IsCons => "is-cons".to_string(),
         Test::IsNil => "is-nil".to_string(),
+        Test::Bind(name) => format!("as {}", name),
+        Test::Same(name) => format!("same-as {}", name),
+        Test::Differs(name) => format!("differs-from {}", name),
     }
 }
 
@@ -441,6 +464,15 @@ fn inline_expr(expr: &Expr) -> String {
         }
         Expr::TailCall { args } => format!("(tail-call {})", inline_list(args)),
         Expr::Crash(message) => format!("(crash {:?})", message),
+        Expr::Word(word) => format!("(word {})", word),
+        Expr::WordAdd(word, by) => format!("(word+ {} {})", inline_expr(word), by),
+        Expr::IfSame { left, right, then, otherwise } => format!(
+            "(if-same {} {} {} {})",
+            inline_expr(left),
+            inline_expr(right),
+            inline_expr(then),
+            inline_expr(otherwise)
+        ),
         // Compound forms inside an inline position: render on one line.
         Expr::Let { .. }
         | Expr::LetRec { .. }

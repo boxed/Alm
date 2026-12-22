@@ -1543,6 +1543,83 @@ pub unsafe extern "C" fn rt_cons(head: u64, tail: u64) -> u64 {
     cons(head, tail)
 }
 
+// LIST CURSORS
+//
+// A function that walks a list by hand holds it as a cursor: the chunk it is
+// in (`n`, a list value), the index in that chunk's backing of the element it
+// is at (`o`), and the index the chunk ends at (`e`). The indexes are bare
+// machine words, not values. `o == e` only for the empty list, so the
+// generated code tells a cons from a nil, and steps along a chunk, without
+// coming here; it comes here for an element, and to get to the next chunk. The
+// view that `rt_list_tail` builds for every step is never built.
+
+/// The chunk a cursor over `xs` starts in: `xs`, unless it is a chunk with
+/// nothing in it.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cur_norm(xs: u64) -> u64 {
+    let mut cur = xs;
+    while let Value::List { len: 0, next, .. } = deref(cur) {
+        cur = *next;
+    }
+    cur
+}
+
+/// Where the chunk `n` starts in its backing. `0` for the empty list.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cur_off(n: u64) -> u64 {
+    match deref(n) {
+        Value::List { off, .. } => *off as u64,
+        _ => 0,
+    }
+}
+
+/// Where the chunk `n` ends in its backing. `0` for the empty list.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cur_end(n: u64) -> u64 {
+    match deref(n) {
+        Value::List { off, len, .. } => (*off + *len) as u64,
+        _ => 0,
+    }
+}
+
+/// The chunk after `n`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cur_next(n: u64) -> u64 {
+    match deref(n) {
+        Value::List { next, .. } => rt_cur_norm(*next),
+        _ => crash!("the chunk after the empty list"),
+    }
+}
+
+/// The element a cursor is at.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cur_head(n: u64, o: u64) -> u64 {
+    match deref(n) {
+        Value::List { data, .. } => match deref(*data) {
+            Value::LBack { buf, .. } => buf[o as usize],
+            _ => crash!("head of an empty list"),
+        },
+        _ => crash!("head of an empty list"),
+    }
+}
+
+/// The list a cursor stands for, as a value: the view that was not built
+/// while it was only being walked.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cur_list(n: u64, o: u64) -> u64 {
+    match deref(n) {
+        Value::List { data, off, len, next } => {
+            let o = o as u32;
+            if o == *off {
+                n
+            } else {
+                alloc(Value::List { data: *data, off: o, len: *off + *len - o, next: *next })
+            }
+        }
+        _ => n,
+    }
+}
+
 /// `x` at the end of the buffer a function that conses onto its own result
 /// fills on its way round (see `TailCtx::Loop::onto` in the lowering). The
 /// buffer is the backing of the chunk it will become, or `()` until the first
@@ -2725,6 +2802,9 @@ unsafe fn list_append(a: u64, b: u64) -> u64 {
     let Value::List { data, off, len, next } = deref(b) else { return a };
     let (data, off, len, next) = (*data, *off as usize, *len as usize, *next);
     let n = list_len(a);
+    if n == 0 {
+        return b;
+    }
     let fits = matches!(deref(data), Value::LBack { hd, .. } if *hd as usize == off && off >= n);
     if fits {
         // Raw pointers: `a` may be a view of this very backing.

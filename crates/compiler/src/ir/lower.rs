@@ -47,6 +47,8 @@ pub fn lower_project(modules: &[can::Module]) -> Program {
         functions: Vec::new(),
         values: Vec::new(),
         synthesized: HashSet::new(),
+        cursors: HashMap::new(),
+        own: None,
     };
 
     for module in modules {
@@ -228,6 +230,51 @@ struct Lowerer {
     values: Vec<GlobalValue>,
     /// Constructor wrappers and field accessors already emitted.
     synthesized: HashSet<String>,
+    /// The locals of the function being lowered that are held as list
+    /// cursors (see `generate::list_cursor`), by name.
+    cursors: HashMap<String, Cursor>,
+    /// The function being lowered, if it has parameters that are cursors.
+    own: Option<OwnFn>,
+}
+
+/// A list held as a cursor: the locals that hold the chunk it is in, the index
+/// of its first element in that chunk's backing, and the index the chunk ends
+/// at. The two indexes are the same only for the empty list. The runtime's
+/// `rt_cur_*` functions are the other half of this.
+#[derive(Clone)]
+struct Cursor {
+    n: String,
+    o: String,
+    e: String,
+    /// There is a local of the variable's own name too, holding the list as a
+    /// value. Without one, a use of the list as a value builds it there.
+    value: bool,
+}
+
+/// A function with cursor parameters. It is two functions: the one that is
+/// called from elsewhere, taking lists, and `inner`, taking cursors, which the
+/// first calls and which is what the function calls when it calls itself.
+struct OwnFn {
+    own: crate::generate::list_cursor::Own,
+    inner: String,
+    /// `inner` takes the buffer of a loop modulo cons first.
+    onto: bool,
+}
+
+fn builtin(symbol: &str, args: Vec<Expr>) -> Expr {
+    Expr::CallBuiltin { symbol: symbol.to_string(), args }
+}
+
+fn local(name: &str) -> Expr {
+    Expr::Local(name.to_string())
+}
+
+fn let_all(lets: Vec<(String, Expr)>, body: Expr) -> Expr {
+    lets.into_iter().rev().fold(body, |body, (name, value)| Expr::Let {
+        name,
+        value: Box::new(value),
+        body: Box::new(body),
+    })
 }
 
 impl Lowerer {
@@ -301,6 +348,52 @@ impl Lowerer {
             && self_ref.as_ref().is_some_and(|(self_name, kind)| {
                 has_cons_tail_call(self_name, *kind, args.len(), body)
             });
+        // The parameters that are walked, and so are cursors.
+        let positions = self_ref
+            .as_ref()
+            .and_then(|(self_name, kind)| {
+                crate::generate::list_cursor::plan(self_name, kind.as_ref(), args, body, onto)
+            })
+            .map(|plan| plan.positions)
+            .unwrap_or_default();
+        let inner = format!("{}$loop", name);
+
+        // A function nested in this one is lowered in the middle of it, and
+        // its locals are its own.
+        let outer_cursors = std::mem::take(&mut self.cursors);
+        let outer_own = self.own.take();
+        let mut held: Vec<(String, Expr)> = Vec::new();
+        if let (false, Some((self_name, kind))) = (positions.is_empty(), self_ref.as_ref()) {
+            let own = crate::generate::list_cursor::Own {
+                name: self_name.clone(),
+                kind: kind.as_ref(),
+                arity: args.len(),
+                positions: positions.clone(),
+                // A call it makes to itself from the top level goes straight
+                // to the function that takes cursors, wherever the call is.
+                worker: matches!(kind, SelfKind::TopLevel),
+                modulo_cons: onto,
+            };
+            for &at in &positions {
+                let can::Pattern_::Var(param) = &args[at].value else { continue };
+                let uses = crate::generate::list_cursor::uses(param, body, true, Some(&own));
+                let cursor = Cursor {
+                    n: format!("{}$n", param),
+                    o: format!("{}$o", param),
+                    e: format!("{}$e", param),
+                    value: uses.value >= 2,
+                };
+                if cursor.value {
+                    held.push((
+                        param.to_string(),
+                        builtin("rt_cur_list", vec![local(&cursor.n), local(&cursor.o)]),
+                    ));
+                }
+                self.cursors.insert(param.to_string(), cursor);
+            }
+            self.own = Some(OwnFn { own, inner: inner.clone(), onto });
+        }
+
         let tail = if tail_recursive || onto {
             let (self_name, kind) = self_ref.unwrap();
             TailCtx::Loop {
@@ -321,8 +414,11 @@ impl Lowerer {
                 body: Box::new(lowered),
             };
         }
+        lowered = let_all(held, lowered);
+        self.cursors = outer_cursors;
+        self.own = outer_own;
 
-        if !onto {
+        if !onto && positions.is_empty() {
             self.functions.push(Function {
                 name,
                 params,
@@ -332,30 +428,266 @@ impl Lowerer {
             });
             return;
         }
-        // Two functions: the loop, which takes the buffer after the captures,
-        // and the one everyone calls, which starts it with no buffer yet.
-        let looping = format!("{}$loop", name);
-        let mut loop_params = params[..num_captures].to_vec();
-        loop_params.push(BUF.to_string());
-        loop_params.extend(params[num_captures..].iter().cloned());
+        // Two functions. The inner one takes the buffer of a loop modulo cons
+        // after the captures, and three words for a parameter that is a
+        // cursor. The one everyone calls starts it: no buffer yet, and each
+        // cursor at the head of its list.
+        let mut inner_params = params[..num_captures].to_vec();
+        let mut handed_on: Vec<Expr> = params[..num_captures].iter().map(|p| local(p)).collect();
+        let mut starts: Vec<(String, Expr)> = Vec::new();
+        if onto {
+            inner_params.push(BUF.to_string());
+            handed_on.push(Expr::Unit);
+        }
+        for (at, param) in params[num_captures..].iter().enumerate() {
+            if positions.contains(&at) {
+                for part in ["n", "o", "e"] {
+                    inner_params.push(format!("{}${}", param, part));
+                }
+                handed_on.extend(self.cursor_over(local(param), &mut starts));
+            } else {
+                inner_params.push(param.clone());
+                handed_on.push(local(param));
+            }
+        }
         self.functions.push(Function {
-            name: looping.clone(),
-            params: loop_params,
+            name: inner.clone(),
+            params: inner_params,
             captures: num_captures,
-            tail_recursive: true,
+            tail_recursive: tail_recursive || onto,
             body: lowered,
         });
-        let mut handed_on: Vec<Expr> =
-            params[..num_captures].iter().map(|p| Expr::Local(p.clone())).collect();
-        handed_on.push(Expr::Unit);
-        handed_on.extend(params[num_captures..].iter().map(|p| Expr::Local(p.clone())));
         self.functions.push(Function {
             name,
             params,
             captures: num_captures,
             tail_recursive: false,
-            body: Expr::CallDirect { function: looping, args: handed_on },
+            body: let_all(starts, Expr::CallDirect { function: inner, args: handed_on }),
         });
+    }
+
+    // LIST CURSORS
+
+    /// A local variable, as a value. One that is held only as a cursor is
+    /// made into the list it stands for here: the view that walking it did
+    /// not build.
+    fn local_value(&self, name: &str) -> Expr {
+        match self.cursors.get(name) {
+            Some(cursor) if !cursor.value => {
+                builtin("rt_cur_list", vec![local(&cursor.n), local(&cursor.o)])
+            }
+            _ => local(name),
+        }
+    }
+
+    /// The three words of a cursor at the head of the list `value`, which is
+    /// first named by one of `lets`.
+    fn cursor_over(&mut self, value: Expr, lets: &mut Vec<(String, Expr)>) -> [Expr; 3] {
+        let chunk = self.fresh_temp();
+        lets.push((chunk.clone(), builtin("rt_cur_norm", vec![value])));
+        [
+            local(&chunk),
+            builtin("rt_cur_off", vec![local(&chunk)]),
+            builtin("rt_cur_end", vec![local(&chunk)]),
+        ]
+    }
+
+    /// The arguments of a call the function makes to itself, as its inner
+    /// function takes them: a cursor where a parameter is one. `lets` are to
+    /// go around the call.
+    fn own_args(&mut self, args: &[can::Expr], lets: &mut Vec<(String, Expr)>) -> Vec<Expr> {
+        let positions =
+            self.own.as_ref().map(|own| own.own.positions.clone()).unwrap_or_default();
+        let mut out = Vec::with_capacity(args.len() + 2 * positions.len());
+        for (at, arg) in args.iter().enumerate() {
+            if !positions.contains(&at) {
+                out.push(self.expr(arg, &TailCtx::No, false));
+                continue;
+            }
+            let held = match &arg.value {
+                can::Expr_::VarLocal(name) => self.cursors.get(name.as_str()).cloned(),
+                _ => None,
+            };
+            match held {
+                Some(cursor) => {
+                    out.extend([local(&cursor.n), local(&cursor.o), local(&cursor.e)])
+                }
+                None => {
+                    let value = self.expr(arg, &TailCtx::No, false);
+                    out.extend(self.cursor_over(value, lets));
+                }
+            }
+        }
+        out
+    }
+
+    /// The cursor one element on from `cursor`, named by tests of the branch.
+    /// Within a chunk that is an add; at the end of one, the next chunk.
+    fn cursor_step(&mut self, cursor: &Cursor, tests: &mut Vec<(Expr, Test)>) -> Cursor {
+        let (plus, n, o, e) =
+            (self.fresh_temp(), self.fresh_temp(), self.fresh_temp(), self.fresh_temp());
+        let at_end = |then: Expr, otherwise: Expr| Expr::IfSame {
+            left: Box::new(local(&plus)),
+            right: Box::new(local(&cursor.e)),
+            then: Box::new(then),
+            otherwise: Box::new(otherwise),
+        };
+        tests.push((Expr::WordAdd(Box::new(local(&cursor.o)), 1), Test::Bind(plus.clone())));
+        tests.push((
+            at_end(builtin("rt_cur_next", vec![local(&cursor.n)]), local(&cursor.n)),
+            Test::Bind(n.clone()),
+        ));
+        tests.push((
+            at_end(builtin("rt_cur_off", vec![local(&n)]), local(&plus)),
+            Test::Bind(o.clone()),
+        ));
+        tests.push((
+            at_end(builtin("rt_cur_end", vec![local(&n)]), local(&cursor.e)),
+            Test::Bind(e.clone()),
+        ));
+        Cursor { n, o, e, value: false }
+    }
+
+    /// Whether the branch `body` uses `name`, a list its pattern binds, at all.
+    fn cursor_used(&self, name: &Name, body: &can::Expr, tail: bool) -> bool {
+        let own = self.own.as_ref().map(|own| &own.own);
+        let uses = crate::generate::list_cursor::uses(name, body, tail, own);
+        uses.cursor > 0 || uses.value > 0
+    }
+
+    /// The tests and bindings for matching `pattern` against a list held as
+    /// `cursor`. A name the pattern gives the list, or a tail of it, is a
+    /// cursor in `body`; `bound` records what the name was before, to be put
+    /// back after the branch.
+    #[allow(clippy::too_many_arguments)]
+    fn cursor_tests(
+        &mut self,
+        pattern: &can::Pattern,
+        cursor: &Cursor,
+        body: &can::Expr,
+        tail: bool,
+        tests: &mut Vec<(Expr, Test)>,
+        bindings: &mut Vec<(String, Expr)>,
+        bound: &mut Vec<(String, Option<Cursor>)>,
+    ) {
+        use can::Pattern_::*;
+        let mut name_it = |lowerer: &mut Self, name: &Name, bindings: &mut Vec<(String, Expr)>| {
+            let own = lowerer.own.as_ref().map(|own| &own.own);
+            let uses = crate::generate::list_cursor::uses(name, body, tail, own);
+            // Wanted as a value more than once: build it once, on the way in.
+            let value = uses.value >= 2;
+            if value {
+                bindings.push((
+                    name.to_string(),
+                    builtin("rt_cur_list", vec![local(&cursor.n), local(&cursor.o)]),
+                ));
+            }
+            let named = Cursor { value, ..cursor.clone() };
+            bound.push((name.to_string(), lowerer.cursors.insert(name.to_string(), named)));
+        };
+        match &pattern.value {
+            Anything => {}
+            Var(name) => name_it(self, name, bindings),
+            Alias(inner, name) => {
+                name_it(self, &name.value, bindings);
+                self.cursor_tests(inner, cursor, body, tail, tests, bindings, bound);
+            }
+            Cons(head, rest) => {
+                tests.push((local(&cursor.o), Test::Differs(cursor.e.clone())));
+                self.cursor_head(head, cursor, tests, bindings);
+                let wanted = match &rest.value {
+                    Anything => false,
+                    Var(name) => self.cursor_used(name, body, tail),
+                    _ => true,
+                };
+                if wanted {
+                    let next = self.cursor_step(cursor, tests);
+                    self.cursor_tests(rest, &next, body, tail, tests, bindings, bound);
+                }
+            }
+            List(items) => {
+                let mut at = cursor.clone();
+                for item in items {
+                    tests.push((local(&at.o), Test::Differs(at.e.clone())));
+                    self.cursor_head(item, &at, tests, bindings);
+                    at = self.cursor_step(&at, tests);
+                }
+                tests.push((local(&at.o), Test::Same(at.e.clone())));
+            }
+            // No other pattern matches a list.
+            Unit | Record(_) | Tuple(..) | Ctor(..) | Chr(_) | Str(_) | Int(_) => {
+                let value = builtin("rt_cur_list", vec![local(&cursor.n), local(&cursor.o)]);
+                self.pattern_tests(pattern, &value, tests, bindings);
+            }
+        }
+    }
+
+    /// Match `pattern` against the element `cursor` is at.
+    fn cursor_head(
+        &mut self,
+        pattern: &can::Pattern,
+        cursor: &Cursor,
+        tests: &mut Vec<(Expr, Test)>,
+        bindings: &mut Vec<(String, Expr)>,
+    ) {
+        let head = builtin("rt_cur_head", vec![local(&cursor.n), local(&cursor.o)]);
+        match &pattern.value {
+            can::Pattern_::Anything => {}
+            can::Pattern_::Var(_) => self.pattern_tests(pattern, &head, tests, bindings),
+            // Looked into more than once: fetched once.
+            _ => {
+                let element = self.fresh_temp();
+                tests.push((head, Test::Bind(element.clone())));
+                self.pattern_tests(pattern, &local(&element), tests, bindings);
+            }
+        }
+    }
+
+    /// A `case` that takes apart a list held as a cursor.
+    fn cursor_case(
+        &mut self,
+        cursor: &Cursor,
+        branches: &[(can::Pattern, can::Expr)],
+        tail: &TailCtx,
+        is_tail: bool,
+    ) -> Expr {
+        let in_loop = is_tail && matches!(tail, TailCtx::Loop { .. });
+        let mut lowered: Vec<Branch> = Vec::new();
+        let mut exhaustive = false;
+        for (pattern, body) in branches {
+            let mut tests = Vec::new();
+            let mut bindings = Vec::new();
+            let mut bound = Vec::new();
+            self.cursor_tests(pattern, cursor, body, in_loop, &mut tests, &mut bindings, &mut bound);
+            let body = self.expr(body, tail, is_tail);
+            for (name, before) in bound.into_iter().rev() {
+                match before {
+                    Some(before) => self.cursors.insert(name, before),
+                    None => self.cursors.remove(&name),
+                };
+            }
+            let catch_all = tests.iter().all(|(_, test)| matches!(test, Test::Bind(_)));
+            lowered.push(Branch { tests, bindings, body });
+            if catch_all {
+                exhaustive = true;
+                break;
+            }
+        }
+        if !exhaustive {
+            lowered.push(Branch {
+                tests: Vec::new(),
+                bindings: Vec::new(),
+                body: Expr::Crash(
+                    "missing case branch (exhaustiveness checking should have caught this)"
+                        .to_string(),
+                ),
+            });
+        }
+        Expr::Case {
+            scrutinee: Box::new(Expr::Unit),
+            temp: self.fresh_temp(),
+            branches: lowered,
+        }
     }
 
     // EXPRESSIONS
@@ -389,9 +721,10 @@ impl Lowerer {
                                     args: vec![buf, self.expr(head, &TailCtx::No, false)],
                                 };
                             }
+                            let mut lets = Vec::new();
                             let mut all = vec![buf];
-                            all.extend(self.exprs(args));
-                            Expr::TailCall { args: all }
+                            all.extend(self.own_args(args, &mut lets));
+                            let_all(lets, Expr::TailCall { args: all })
                         }
                         // Anything else is where the list ends.
                         None => Expr::CallBuiltin {
@@ -414,7 +747,7 @@ impl Lowerer {
             // GLSL shaders target WebGL, which the native backend has no
             // runtime for; they are only reachable through the JS backend.
             Shader(_) => Expr::Crash("GLSL shaders are not supported by the native backend".to_string()),
-            VarLocal(name) => Expr::Local(name.to_string()),
+            VarLocal(name) => self.local_value(name.as_str()),
             VarTopLevel(name) => self.global_ref(&self.module.clone(), name),
             VarForeign(module, name) => {
                 if self.arities.contains_key(&(module.clone(), name.clone())) {
@@ -599,14 +932,32 @@ impl Lowerer {
             if let TailCtx::Loop { name, kind, arity, onto } = tail {
                 if is_self_ref(func, name, *kind) && args.len() == *arity {
                     // Round again, with the buffer (if there is one) as it is.
+                    let mut lets = Vec::new();
                     let mut all = Vec::with_capacity(args.len() + 1);
                     if *onto {
                         all.push(Expr::Local(BUF.to_string()));
                     }
-                    all.extend(self.exprs(args));
-                    return Expr::TailCall { args: all };
+                    all.extend(self.own_args(args, &mut lets));
+                    return let_all(lets, Expr::TailCall { args: all });
                 }
             }
+        }
+        // A call the function makes to itself from anywhere else: straight to
+        // the function that takes its lists as cursors, with no buffer yet.
+        let to_inner = self.own.as_ref().and_then(|own| {
+            let itself = matches!(own.own.kind, crate::generate::list_cursor::SelfRef::TopLevel)
+                && is_self_ref(func, &own.own.name, SelfKind::TopLevel)
+                && args.len() == own.own.arity;
+            itself.then(|| (own.inner.clone(), own.onto))
+        });
+        if let Some((inner, onto)) = to_inner {
+            let mut lets = Vec::new();
+            let mut all = Vec::with_capacity(args.len() + 1);
+            if onto {
+                all.push(Expr::Unit);
+            }
+            all.extend(self.own_args(args, &mut lets));
+            return let_all(lets, Expr::CallDirect { function: inner, args: all });
         }
 
         use can::Expr_::*;
@@ -870,7 +1221,7 @@ impl Lowerer {
             function: name,
             captures: captures
                 .into_iter()
-                .map(|c| Expr::Local(c.to_string()))
+                .map(|c| self.local_value(c.as_str()))
                 .collect(),
         }
     }
@@ -884,6 +1235,13 @@ impl Lowerer {
         tail: &TailCtx,
         is_tail: bool,
     ) -> Expr {
+        if let can::Expr_::VarLocal(name) = &scrutinee.value {
+            if crate::generate::list_cursor::takes_a_list_apart(branches) {
+                if let Some(cursor) = self.cursors.get(name.as_str()).cloned() {
+                    return self.cursor_case(&cursor, branches, tail, is_tail);
+                }
+            }
+        }
         let temp = self.fresh_temp();
         let scrutinee = self.expr(scrutinee, &TailCtx::No, false);
         let subject = Expr::Local(temp.clone());

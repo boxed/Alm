@@ -1295,6 +1295,35 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.build_unreachable().unwrap();
                 None
             }
+            Expr::Word(word) => Some(self.i64_t.const_int(*word, false)),
+            Expr::WordAdd(word, by) => {
+                let word = self.gen(word)?;
+                let by = self.i64_t.const_int(*by, false);
+                Some(self.builder.build_int_add(word, by, "w").unwrap())
+            }
+            Expr::IfSame { left, right, then, otherwise } => {
+                let left = self.gen(left)?;
+                let right = self.gen(right)?;
+                let flag = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, left, right, "same")
+                    .unwrap();
+                let slot = self.alloca("same");
+                let merge = self.block("merge");
+                let then_bb = self.block("then");
+                let else_bb = self.block("else");
+                self.builder.build_conditional_branch(flag, then_bb, else_bb).unwrap();
+                let mut merged = false;
+                for (block, arm) in [(then_bb, then), (else_bb, otherwise)] {
+                    self.builder.position_at_end(block);
+                    if let Some(value) = self.gen(arm) {
+                        self.builder.build_store(slot, value).unwrap();
+                        self.builder.build_unconditional_branch(merge).unwrap();
+                        merged = true;
+                    }
+                }
+                self.finish_merge(merge, slot, merged)
+            }
         }
     }
 
@@ -1358,6 +1387,12 @@ impl<'ctx> Codegen<'ctx> {
             let next = self.block("next");
             for (subject, test) in &branch.tests {
                 let s = self.gen(subject)?;
+                if let Test::Bind(name) = test {
+                    // Its name is its own, so that it stays bound after this
+                    // branch gets in nobody's way.
+                    self.locals.insert(name.clone(), Binding::Reg(s));
+                    continue;
+                }
                 let flag = self.gen_test(s, test);
                 let pass = self.block("pass");
                 self.builder
@@ -1432,6 +1467,15 @@ impl<'ctx> Codegen<'ctx> {
             }
             Test::IsCons => self.call_bool("rt_is_cons", &[subject.into()]),
             Test::IsNil => self.call_bool("rt_is_nil", &[subject.into()]),
+            Test::Same(other) | Test::Differs(other) => {
+                let other = self.gen(&Expr::Local(other.clone())).expect("a local is a value");
+                let predicate = match test {
+                    Test::Same(_) => IntPredicate::EQ,
+                    _ => IntPredicate::NE,
+                };
+                self.builder.build_int_compare(predicate, subject, other, "same").unwrap()
+            }
+            Test::Bind(_) => unreachable!("a binding is not a test: gen_case takes it"),
         }
     }
 

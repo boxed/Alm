@@ -131,7 +131,10 @@ fn local_recursive_function_is_letrec_with_tail_loop() {
     );
     assert!(ir.contains("letrec"));
     assert!(ir.contains("function (tail)"));
-    assert!(ir.contains("(tail-call (add acc 1) rest)"));
+    // The list is walked through a cursor: three words, and no tail built.
+    assert!(ir.contains("$loop(^go, acc, ys$n, ys$o, ys$e):"), "{}", ir);
+    assert!(ir.contains("(tail-call (add acc 1) $v"), "{}", ir);
+    assert!(!ir.contains(" tail)"), "{}", ir);
 }
 
 #[test]
