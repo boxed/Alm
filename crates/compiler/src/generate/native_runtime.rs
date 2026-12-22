@@ -78,6 +78,8 @@ struct ImmixSegCmd64 {
 const IMMIX_HEAP_MAX: usize = 4 << 30;
 const IMMIX_BLOCK: usize = 32 << 10; // 32 KiB
 const IMMIX_N_BLOCKS: usize = IMMIX_HEAP_MAX / IMMIX_BLOCK;
+/// The most objects the heap can hold: the smallest is a size word and a word.
+const IMMIX_WL_ENTRIES: usize = IMMIX_HEAP_MAX / 16;
 
 static mut IMMIX_BASE: usize = 0;
 static mut IMMIX_CUR: usize = 0; // bump cursor in the current block
@@ -141,7 +143,12 @@ unsafe fn immix_ensure_init() {
     IMMIX_MARK_BM = immix_mmap(IMMIX_HEAP_MAX / 8 / 8);
     IMMIX_BSTATE = immix_mmap(IMMIX_N_BLOCKS);
     IMMIX_FREE = immix_mmap(IMMIX_N_BLOCKS * 4) as *mut u32;
-    IMMIX_WL = immix_mmap(64 << 20) as *mut usize; // 8M-entry mark stack
+    // The mark stack: an object goes on it once in a collection, when it is
+    // marked, so room for as many objects as the heap can hold is room
+    // enough. That much address space, of which only what a collection uses
+    // is ever touched. (It held 8M, and the backing of a list of more
+    // elements than that, each an object, was more than it held.)
+    IMMIX_WL = immix_mmap(IMMIX_WL_ENTRIES * 8) as *mut usize;
     IMMIX_NEXT_FRESH = 0;
     IMMIX_CUR = 0;
     IMMIX_CUR_END = 0;
@@ -277,34 +284,52 @@ unsafe fn immix_set_obj_bit(obj: usize) {
 /// the Rust global allocator both route here.
 #[inline]
 unsafe fn immix_alloc(size: usize, align: usize) -> *mut u8 {
+    immix_alloc_as(size, align, 0)
+}
+
+/// Set in an object's size word: nothing in it points anywhere, so a
+/// collection has no reason to read it. The text of a string is such an
+/// object, and a long one was read a word at a time, each word looked up as
+/// though it were an address, at every collection it lived through.
+const IMMIX_NO_POINTERS: usize = 1 << 63;
+
+/// The size an object's header says it has.
+#[inline]
+unsafe fn immix_size(obj: usize) -> usize {
+    *((obj - 8) as *const usize) & !IMMIX_NO_POINTERS
+}
+
+/// `immix_alloc`, with `flag` either 0 or `IMMIX_NO_POINTERS`.
+#[inline]
+unsafe fn immix_alloc_as(size: usize, align: usize, flag: usize) -> *mut u8 {
     immix_ensure_init();
     let align = if align < 8 { 8 } else { align };
     let cur = *std::ptr::addr_of!(IMMIX_CUR);
     let obj = (cur + 8 + align - 1) & !(align - 1); // 8-byte header, then aligned
     let new = (obj + size + 7) & !7;
     if new <= *std::ptr::addr_of!(IMMIX_CUR_END) {
-        *((obj - 8) as *mut usize) = size;
+        *((obj - 8) as *mut usize) = size | flag;
         immix_set_obj_bit(obj);
         *std::ptr::addr_of_mut!(IMMIX_CUR) = new;
         *std::ptr::addr_of_mut!(IMMIX_SINCE_GC) += size + 8;
         return obj as *mut u8;
     }
-    immix_alloc_slow(size, align)
+    immix_alloc_slow(size, align, flag)
 }
 
 #[inline(never)]
-unsafe fn immix_alloc_slow(size: usize, align: usize) -> *mut u8 {
+unsafe fn immix_alloc_slow(size: usize, align: usize, flag: usize) -> *mut u8 {
     IMMIX_SINCE_GC += size + 8;
     if size + 8 + align >= IMMIX_BLOCK {
         let base = immix_large(size + 8 + align) as usize;
         let obj = (base + 8 + align - 1) & !(align - 1);
-        *((obj - 8) as *mut usize) = size;
+        *((obj - 8) as *mut usize) = size | flag;
         immix_set_obj_bit(obj);
         return obj as *mut u8;
     }
     immix_new_block();
     let obj = (IMMIX_CUR + 8 + align - 1) & !(align - 1);
-    *((obj - 8) as *mut usize) = size;
+    *((obj - 8) as *mut usize) = size | flag;
     immix_set_obj_bit(obj);
     IMMIX_CUR = (obj + size + 7) & !7;
     obj as *mut u8
@@ -367,7 +392,7 @@ unsafe fn immix_mark_object(obj: usize, g: usize) {
     immix_set_mark(g);
     *IMMIX_WL.add(IMMIX_WL_TOP) = obj;
     IMMIX_WL_TOP += 1;
-    assert!(IMMIX_WL_TOP < (64 << 20) / 8, "immix: mark stack overflow");
+    debug_assert!(IMMIX_WL_TOP <= IMMIX_WL_ENTRIES, "immix: mark stack overflow");
 }
 
 /// The granule a large object starts at, given a block of its span: the one
@@ -391,7 +416,7 @@ unsafe fn immix_large_start(block: usize) -> Option<usize> {
 /// Where an object's allocation ends: the first address that is not its.
 #[inline]
 unsafe fn immix_end(obj: usize) -> usize {
-    (obj + (*((obj - 8) as *const usize)).max(1) + 7) & !7
+    (obj + immix_size(obj).max(1) + 7) & !7
 }
 
 /// Mark the object that ends exactly where `block` starts, if one does: a
@@ -517,8 +542,22 @@ pub unsafe extern "C" fn immix_mark_and_sweep(sp: *mut u8) {
     while IMMIX_WL_TOP > 0 {
         IMMIX_WL_TOP -= 1;
         let obj = *IMMIX_WL.add(IMMIX_WL_TOP);
-        let size = *((obj - 8) as *const usize);
-        immix_scan_range(obj, obj + size);
+        let header = *((obj - 8) as *const usize);
+        if header & IMMIX_NO_POINTERS != 0 {
+            continue;
+        }
+        // A word that points into the object it is in says nothing new: a
+        // value kept with its items in one allocation (`alloc_behind`) has
+        // one, to where the items are.
+        let size = header;
+        let mut at = obj;
+        while at + 8 <= obj + size {
+            let word = *(at as *const usize);
+            if word.wrapping_sub(obj) >= size {
+                immix_try_mark(word);
+            }
+            at += 8;
+        }
     }
 
     // Sweep. A block of small objects none of which is marked is free, and so
@@ -593,7 +632,10 @@ unsafe impl GlobalAlloc for Bump {
     // heap. `dealloc` is a no-op (the collector reclaims); the default
     // `realloc` (alloc + copy + dealloc) is therefore exactly right.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        immix_alloc(layout.size().max(1), layout.align())
+        // What is aligned to a byte is bytes: the text of a string, a buffer
+        // of them. Nothing that holds an address is.
+        let flag = if layout.align() == 1 { IMMIX_NO_POINTERS } else { 0 };
+        immix_alloc_as(layout.size().max(1), layout.align(), flag)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -811,6 +853,49 @@ fn alloc(value: Value) -> u64 {
     }
 }
 
+
+/// Room for a `Value` and, behind it in the same allocation, for the `n`
+/// items of the `Vec` it holds: a tuple, a closure, a record, a constructor
+/// of several arguments and a string literal are each one object, where they
+/// were two. The `Vec` made over those items works as any other. Nothing
+/// frees here (the collector reclaims whole objects, and a pointer into one
+/// keeps it), so a `Vec` that outgrows its place just moves out of it.
+///
+/// The caller writes the `Value` and every item before anything else can
+/// allocate.
+#[inline(always)]
+unsafe fn alloc_behind<T>(n: usize) -> (*mut Value, *mut T) {
+    const HEAD: usize = std::mem::size_of::<Value>();
+    const _: () = assert!(HEAD % 8 == 0);
+    let p = immix_alloc(HEAD + n * std::mem::size_of::<T>(), std::mem::align_of::<Value>());
+    (p as *mut Value, p.add(HEAD) as *mut T)
+}
+
+/// Copies `n` words: a handful, nearly always. A copy of a length not known
+/// until it runs compiles to a call of `memcpy`, which costs more than moving
+/// three words does; the writes here are ones the compiler leaves as they are.
+#[inline(always)]
+unsafe fn copy_words(from: *const u64, to: *mut u64, n: usize) {
+    if n > 8 {
+        std::ptr::copy_nonoverlapping(from, to, n);
+        return;
+    }
+    let mut i = 0;
+    while i < n {
+        to.add(i).write_volatile(*from.add(i));
+        i += 1;
+    }
+}
+
+/// A tuple of the given items.
+#[inline(always)]
+unsafe fn tuple_of(items: &[u64]) -> u64 {
+    let n = items.len();
+    let (value, behind) = alloc_behind::<u64>(n);
+    copy_words(items.as_ptr(), behind, n);
+    std::ptr::write(value, Value::Tuple(Vec::from_raw_parts(behind, n, n)));
+    value as u64
+}
 
 /// Raw 8-byte-aligned allocation for the typed backend's unboxed heap objects
 /// (tagged constructors, boxed recursive fields), never individually freed —
@@ -1609,17 +1694,33 @@ pub unsafe extern "C" fn rt_float(f: f64) -> u64 {
 #[no_mangle]
 #[inline]
 pub unsafe extern "C" fn rt_chr(c: i32) -> u64 {
+    // One of each ASCII Char, made when first asked for: a Char is only ever
+    // read, and taking a string apart made one for every character of it.
+    // (The table is the program's data, which a collection starts from.)
+    if (c as u32) < 128 {
+        let slot = std::ptr::addr_of_mut!(ASCII_CHARS[c as usize]);
+        if *slot == 0 {
+            *slot = alloc(Value::Char(c as u32));
+        }
+        return *slot;
+    }
     alloc(Value::Char(c as u32))
 }
+static mut ASCII_CHARS: [u64; 128] = [0; 128];
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_str(ptr: *const u8, len: i64) -> u64 {
-    let bytes = if len <= 0 {
-        Vec::new()
-    } else {
-        std::slice::from_raw_parts(ptr, len as usize).to_vec()
-    };
-    mkstr(bytes)
+    let n = len.max(0) as usize;
+    // The one address in a string kept with its text is that of the text.
+    const HEAD: usize = std::mem::size_of::<Value>();
+    let value =
+        immix_alloc_as(HEAD + n, std::mem::align_of::<Value>(), IMMIX_NO_POINTERS) as *mut Value;
+    let behind = (value as *mut u8).add(HEAD);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(ptr, behind, n);
+    }
+    std::ptr::write(value, Value::Str(Vec::from_raw_parts(behind, n, n)));
+    value as u64
 }
 
 unsafe fn ctor(name: *const u8, index: u32, args: Vec<u64>) -> u64 {
@@ -1696,18 +1797,28 @@ pub unsafe extern "C" fn rt_ctor(
     } else {
         0u64
     };
-    let rest: Vec<u64> = if argc >= 2 {
-        (1..argc).map(|i| *args.add(i)).collect()
-    } else {
-        Vec::new()
-    };
-    alloc(Value::Ctor {
-        name,
-        index: index as u32,
-        argc: argc as u32,
-        arg0,
-        rest,
-    })
+    if argc < 2 {
+        return alloc(Value::Ctor {
+            name,
+            index: index as u32,
+            argc: argc as u32,
+            arg0,
+            rest: Vec::new(),
+        });
+    }
+    let (value, behind) = alloc_behind::<u64>(argc - 1);
+    copy_words(args.add(1), behind, argc - 1);
+    std::ptr::write(
+        value,
+        Value::Ctor {
+            name,
+            index: index as u32,
+            argc: argc as u32,
+            arg0,
+            rest: Vec::from_raw_parts(behind, argc - 1, argc - 1),
+        },
+    );
+    value as u64
 }
 
 #[no_mangle]
@@ -1838,7 +1949,10 @@ pub unsafe extern "C" fn rt_listbuf_done(buf: u64, tail: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_tuple(n: i32, items: *const u64) -> u64 {
-    alloc(Value::Tuple(collect(items, n)))
+    if n <= 0 || items.is_null() {
+        return tuple_of(&[]);
+    }
+    tuple_of(std::slice::from_raw_parts(items, n as usize))
 }
 
 #[no_mangle]
@@ -1850,18 +1964,25 @@ pub unsafe extern "C" fn rt_closure(
 ) -> u64 {
     let arity = arity as usize;
     let ncaps = ncaps as usize;
-    let mut args = vec![0u64; arity];
-    if ncaps > 0 && !caps.is_null() {
-        for (i, slot) in args.iter_mut().enumerate().take(ncaps) {
-            *slot = *caps.add(i);
-        }
+    let (value, behind) = alloc_behind::<u64>(arity);
+    let given = if caps.is_null() { 0 } else { ncaps.min(arity) };
+    copy_words(caps, behind, given);
+    let mut i = given;
+    while i < arity {
+        // As in `copy_words`: not a call of `memset` for a word or two.
+        behind.add(i).write_volatile(0);
+        i += 1;
     }
-    alloc(Value::Closure {
-        func,
-        arity: arity as u32,
-        applied: ncaps as u32,
-        args,
-    })
+    std::ptr::write(
+        value,
+        Value::Closure {
+            func,
+            arity: arity as u32,
+            applied: ncaps as u32,
+            args: Vec::from_raw_parts(behind, arity, arity),
+        },
+    );
+    value as u64
 }
 
 // --- DEBUG: closure arity checker (only wired when the typed backend is
@@ -1945,9 +2066,13 @@ pub unsafe extern "C" fn rt_closure_set(closure: u64, i: i32, value: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_record_new(n: i32) -> u64 {
-    alloc(Value::Record {
-        fields: vec![(std::ptr::null(), 0u64); n as usize],
-    })
+    let n = n.max(0) as usize;
+    let (value, behind) = alloc_behind::<(*const u8, u64)>(n);
+    for i in 0..n {
+        std::ptr::write(behind.add(i), (std::ptr::null(), 0u64));
+    }
+    std::ptr::write(value, Value::Record { fields: Vec::from_raw_parts(behind, n, n) });
+    value as u64
 }
 
 #[no_mangle]
@@ -1965,9 +2090,13 @@ pub unsafe extern "C" fn rt_record_set(
 #[no_mangle]
 pub unsafe extern "C" fn rt_record_clone(record: u64) -> u64 {
     match deref(record) {
-        Value::Record { fields } => alloc(Value::Record {
-            fields: fields.clone(),
-        }),
+        Value::Record { fields } => {
+            let n = fields.len();
+            let (value, behind) = alloc_behind::<(*const u8, u64)>(n);
+            std::ptr::copy_nonoverlapping(fields.as_ptr(), behind, n);
+            std::ptr::write(value, Value::Record { fields: Vec::from_raw_parts(behind, n, n) });
+            value as u64
+        }
         _ => crash!("record clone: not a record"),
     }
 }
@@ -1986,6 +2115,56 @@ pub unsafe extern "C" fn rt_record_replace(record: u64, name: *const u8, value: 
 }
 
 // ACCESS
+
+/// `rt_access`, looking first where this mention of the field found it last
+/// time (`at` is the mention's own word, 0 to begin with). A name the
+/// program wrote is one string wherever it is written, so the name there
+/// being this very string is all that is asked; any other answer is found
+/// the long way and remembered.
+#[no_mangle]
+pub unsafe extern "C" fn rt_access_at(record: u64, name: *const u8, at: *mut usize) -> u64 {
+    if let Value::Record { fields } = deref(record) {
+        let guess = *at;
+        if guess < fields.len() {
+            let (field_name, value) = *fields.get_unchecked(guess);
+            if field_name == name {
+                return value;
+            }
+        }
+        for (i, &(field_name, value)) in fields.iter().enumerate() {
+            if ceq(field_name, name) {
+                *at = i;
+                return value;
+            }
+        }
+    }
+    crash!("record access: unknown field");
+}
+
+/// `rt_record_replace`, with the same memory of where the field was.
+#[no_mangle]
+pub unsafe extern "C" fn rt_record_replace_at(
+    record: u64,
+    name: *const u8,
+    value: u64,
+    at: *mut usize,
+) {
+    if let Value::Record { fields } = deref_mut(record) {
+        let guess = *at;
+        if guess < fields.len() && fields.get_unchecked(guess).0 == name {
+            fields.get_unchecked_mut(guess).1 = value;
+            return;
+        }
+        for (i, field) in fields.iter_mut().enumerate() {
+            if ceq(field.0, name) {
+                field.1 = value;
+                *at = i;
+                return;
+            }
+        }
+    }
+    crash!("record update: unknown field");
+}
 
 #[no_mangle]
 #[inline]
@@ -2199,6 +2378,24 @@ type Fn62 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u6
 type Fn63 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 type Fn64 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 
+/// `call_fn` for the arguments at `a`: a function of up to four is called
+/// here, without the table of every arity.
+#[inline(always)]
+unsafe fn call_few(func: *const (), arity: usize, a: *const u64) -> u64 {
+    if !*std::ptr::addr_of!(FLAG_ARG_CHECK) {
+        match arity {
+            1 => return (std::mem::transmute::<_, Fn1>(func))(*a),
+            2 => return (std::mem::transmute::<_, Fn2>(func))(*a, *a.add(1)),
+            3 => return (std::mem::transmute::<_, Fn3>(func))(*a, *a.add(1), *a.add(2)),
+            4 => {
+                return (std::mem::transmute::<_, Fn4>(func))(*a, *a.add(1), *a.add(2), *a.add(3))
+            }
+            _ => {}
+        }
+    }
+    call_fn(func, arity, std::slice::from_raw_parts(a, arity))
+}
+
 #[inline]
 unsafe fn call_fn(func: *const (), arity: usize, a: &[u64]) -> u64 {
     // DIAG (ALM_ARG_CHECK=1): every application funnels through here —
@@ -2341,7 +2538,7 @@ pub unsafe extern "C" fn rt_apply(mut f: u64, n: i32, mut args: *const u64) -> u
         // what a call of a kernel function is. Its arguments are handed over
         // where they stand.
         if applied == 0 && n >= arity {
-            f = call_fn(func, arity, std::slice::from_raw_parts(args, arity));
+            f = call_few(func, arity, args);
             args = args.add(arity);
             n -= arity;
             continue;
@@ -2355,13 +2552,13 @@ pub unsafe extern "C" fn rt_apply(mut f: u64, n: i32, mut args: *const u64) -> u
         let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
         let all = buffer.as_mut_ptr() as *mut u64;
         if let Value::Closure { args: caps, .. } = deref(f) {
-            std::ptr::copy_nonoverlapping(caps.as_ptr(), all, applied);
+            copy_words(caps.as_ptr(), all, applied);
         }
-        std::ptr::copy_nonoverlapping(args, all.add(applied), take);
+        copy_words(args, all.add(applied), take);
         if take < missing {
             return rt_closure(func, arity as i32, (applied + take) as i32, all);
         }
-        f = call_fn(func, arity, std::slice::from_raw_parts(all, arity));
+        f = call_few(func, arity, all);
         args = args.add(take);
         n -= take;
     }
@@ -2380,13 +2577,13 @@ unsafe fn ap1(f: u64, a: u64) -> u64 {
                 return rt_apply(f, 1, [a].as_ptr());
             }
             if applied == 0 {
-                return call_fn(func, 1, &[a]);
+                return call_few(func, 1, [a].as_ptr());
             }
             let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
             let all = buffer.as_mut_ptr() as *mut u64;
-            std::ptr::copy_nonoverlapping(args.as_ptr(), all, applied);
+            copy_words(args.as_ptr(), all, applied);
             *all.add(applied) = a;
-            call_fn(func, arity, std::slice::from_raw_parts(all, arity))
+            call_few(func, arity, all)
         }
         _ => rt_apply(f, 1, [a].as_ptr()),
     }
@@ -2401,14 +2598,14 @@ unsafe fn ap2(f: u64, a: u64, b: u64) -> u64 {
                 return rt_apply(f, 2, [a, b].as_ptr());
             }
             if applied == 0 {
-                return call_fn(func, 2, &[a, b]);
+                return call_few(func, 2, [a, b].as_ptr());
             }
             let mut buffer = std::mem::MaybeUninit::<[u64; 64]>::uninit();
             let all = buffer.as_mut_ptr() as *mut u64;
-            std::ptr::copy_nonoverlapping(args.as_ptr(), all, applied);
+            copy_words(args.as_ptr(), all, applied);
             *all.add(applied) = a;
             *all.add(applied + 1) = b;
-            call_fn(func, arity, std::slice::from_raw_parts(all, arity))
+            call_few(func, arity, all)
         }
         _ => rt_apply(f, 2, [a, b].as_ptr()),
     }
@@ -2767,7 +2964,7 @@ unsafe fn is_ctor0(v: u64) -> bool {
     matches!(deref(v), Value::Ctor { index: 0, .. })
 }
 unsafe fn pair(a: u64, b: u64) -> u64 {
-    alloc(Value::Tuple(vec![a, b]))
+    tuple_of(&[a, b])
 }
 
 // FLOAT FORMATTING — Rust's shortest round-tripping decimal matches JS
@@ -6867,7 +7064,7 @@ unsafe fn str_slice<'a>(w: u64) -> &'a [u8] {
 // to the JS backend for ASCII input.
 
 unsafe fn triple(a: u64, b: u64, c: u64) -> u64 {
-    alloc(Value::Tuple(vec![a, b, c]))
+    tuple_of(&[a, b, c])
 }
 
 /// Decode the UTF-8 scalar at byte `o` and its byte length. Assumes valid
@@ -6951,7 +7148,7 @@ unsafe extern "C" fn parser_is_sub_char(predicate: u64, offset: u64, string: u64
         return rt_int(-1);
     }
     let (cp, _len) = decode_char(s, bo);
-    if !rt_is_true(ap1(predicate, alloc(Value::Char(cp)))) {
+    if !rt_is_true(ap1(predicate, rt_chr(cp as i32))) {
         return rt_int(-1);
     }
     if cp == 0x0A {
@@ -7506,12 +7703,62 @@ fn json_parse(bytes: &[u8]) -> Result<JsonValue, String> {
 // KERNEL VALUE TABLE — the globals the generated code imports.
 
 macro_rules! kernel_fns {
-    ($( $id:ident $sym:literal $f:path , $ar:literal ; )*) => {
+    ($( $id:ident $sym:literal $f:path , $ar:tt ; )*) => {
         $( #[export_name = $sym] static $id: Global = Global::NULL; )*
         unsafe fn init_kernel_fns() {
             $( $id.set(rt_closure(($f as usize) as *const (), $ar, 0, std::ptr::null())); )*
         }
+        $( kernel_direct!($sym, $f, $ar); )*
     };
+}
+
+/// The way in to a kernel function for generated code that gives it all its
+/// arguments: `rtk$Maybe$map` beside the global `$Maybe$map` that holds the
+/// function as a value. A call through the value looks at a closure, at how
+/// much of it is applied, and jumps twice on what it finds. The compiler
+/// reads the same table (its build script does) for which calls these are.
+macro_rules! kernel_direct {
+    ($sym:literal, $f:path, 1) => {
+        const _: () = {
+            #[export_name = concat!("rtk", $sym)]
+            unsafe extern "C" fn direct(a: u64) -> u64 {
+                $f(a)
+            }
+        };
+    };
+    ($sym:literal, $f:path, 2) => {
+        const _: () = {
+            #[export_name = concat!("rtk", $sym)]
+            unsafe extern "C" fn direct(a: u64, b: u64) -> u64 {
+                $f(a, b)
+            }
+        };
+    };
+    ($sym:literal, $f:path, 3) => {
+        const _: () = {
+            #[export_name = concat!("rtk", $sym)]
+            unsafe extern "C" fn direct(a: u64, b: u64, c: u64) -> u64 {
+                $f(a, b, c)
+            }
+        };
+    };
+    ($sym:literal, $f:path, 4) => {
+        const _: () = {
+            #[export_name = concat!("rtk", $sym)]
+            unsafe extern "C" fn direct(a: u64, b: u64, c: u64, d: u64) -> u64 {
+                $f(a, b, c, d)
+            }
+        };
+    };
+    ($sym:literal, $f:path, 5) => {
+        const _: () = {
+            #[export_name = concat!("rtk", $sym)]
+            unsafe extern "C" fn direct(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+                $f(a, b, c, d, e)
+            }
+        };
+    };
+    ($sym:literal, $f:path, $more:tt) => {};
 }
 
 macro_rules! kernel_vals {

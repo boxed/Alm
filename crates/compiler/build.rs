@@ -17,7 +17,54 @@ use std::process::Command;
 /// A rustc toolchain whose bundled LLVM matches the backend's (LLVM 16).
 const RUNTIME_TOOLCHAIN: &str = "+1.72.1";
 
+/// What the runtime's `kernel_fns!` table says each kernel function takes,
+/// as a sorted list the compiler looks a symbol up in: a call that gives a
+/// kernel function all its arguments is made to the function itself, and the
+/// compiler has to know that it does. Written whether or not the native
+/// backend is built, because the lowering that reads it always is.
+fn write_kernel_arities(source: &str, out_dir: &std::path::Path) {
+    let bytes = std::fs::read(source).expect("read the native runtime");
+    let text = String::from_utf8_lossy(&bytes);
+    let start = text.find("\nkernel_fns! {").expect("the kernel_fns! table");
+    let table = &text[start..];
+    let table = &table[..table.find("\n}").expect("the end of the table")];
+    let mut entries: Vec<(String, usize)> = Vec::new();
+    for line in table.lines() {
+        // `G_MAYBE_MAP "$Maybe$map" maybe_map, 2;`
+        let line = line.trim();
+        if !line.starts_with("G_") {
+            continue;
+        }
+        let mut quoted = line.split('"');
+        let (Some(_), Some(symbol), Some(rest)) = (quoted.next(), quoted.next(), quoted.next())
+        else {
+            panic!("kernel_fns! line not understood: {line}");
+        };
+        let arity = rest
+            .split(',')
+            .nth(1)
+            .and_then(|after| after.trim().split(';').next())
+            .and_then(|digits| digits.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("kernel_fns! line without an arity: {line}"));
+        entries.push((symbol.to_string(), arity));
+    }
+    assert!(entries.len() > 100, "the kernel_fns! table was not found whole");
+    entries.sort();
+    let mut out = String::from("pub(crate) static KERNEL_ARITIES: &[(&str, usize)] = &[\n");
+    for (symbol, arity) in &entries {
+        out.push_str(&format!("    ({symbol:?}, {arity}),\n"));
+    }
+    out.push_str("];\n");
+    std::fs::write(out_dir.join("kernel_arities.rs"), out).expect("write kernel_arities.rs");
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/generate/native_runtime.rs");
+    write_kernel_arities(
+        "src/generate/native_runtime.rs",
+        &PathBuf::from(env::var("OUT_DIR").unwrap()),
+    );
+
     // Every artifact below exists for the native backend. Without that feature
     // nothing includes them, and the build needs neither LLVM, a C compiler,
     // nor the pinned rustc — which is what lets alm build on a platform that

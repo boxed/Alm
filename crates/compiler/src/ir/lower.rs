@@ -998,6 +998,14 @@ impl Lowerer {
                     args: self.exprs(args),
                 }
             }
+            // Any other kernel function given all its arguments: a call of the
+            // function, not of the closure that stands for it as a value.
+            VarForeign(module, name) if kernel_arity(module, name) == Some(args.len()) => {
+                Expr::CallBuiltin {
+                    symbol: format!("rtk{}", foreign_symbol(module, name)),
+                    args: self.exprs(args),
+                }
+            }
             _ => Expr::CallClosure {
                 function: Box::new(self.expr(func, &TailCtx::No, false)),
                 args: self.exprs(args),
@@ -1589,6 +1597,23 @@ fn has_cons_tail_call(name: &Name, kind: SelfKind, arity: usize, body: &can::Exp
 /// is a call with an argument missing: `List.filterMap` was listed as taking
 /// one, so `List.filterMap f` on its own — a partial application — called the
 /// runtime with whatever the second argument register held.
+include!(concat!(env!("OUT_DIR"), "/kernel_arities.rs"));
+
+/// The symbol of the global that holds a kernel function as a value.
+fn foreign_symbol(module: &Name, name: &Name) -> String {
+    format!("${}${}", module.as_str().replace('.', "$"), name)
+}
+
+/// How many arguments the kernel function `module.name` takes, if the
+/// runtime has a way in for a call that gives it all of them (`rtk$…`, see
+/// `kernel_direct!` there: it makes one for a function of up to five).
+fn kernel_arity(module: &Name, name: &Name) -> Option<usize> {
+    let symbol = foreign_symbol(module, name);
+    let at = KERNEL_ARITIES.binary_search_by(|(known, _)| (*known).cmp(symbol.as_str())).ok()?;
+    let arity = KERNEL_ARITIES[at].1;
+    (1..=5).contains(&arity).then_some(arity)
+}
+
 fn direct_builtin(module: &Name, name: &Name) -> Option<usize> {
     Some(match (module.as_str(), name.as_str()) {
         ("Basics", "modBy") | ("Basics", "remainderBy") => 2,

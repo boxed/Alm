@@ -665,6 +665,8 @@ struct Codegen<'ctx> {
     nullaries: HashMap<(String, u32), GlobalValue<'ctx>>,
     /// See `plain_closure`.
     plain_closures: HashMap<String, GlobalValue<'ctx>>,
+    /// See `literal`.
+    literals: HashMap<String, GlobalValue<'ctx>>,
 
     // Per-function state.
     cur_fn: Option<FunctionValue<'ctx>>,
@@ -697,6 +699,7 @@ impl<'ctx> Codegen<'ctx> {
             cstrings: HashMap::new(),
             nullaries: HashMap::new(),
             plain_closures: HashMap::new(),
+            literals: HashMap::new(),
             cur_fn: None,
             locals: HashMap::new(),
             slots: Vec::new(),
@@ -726,6 +729,8 @@ impl<'ctx> Codegen<'ctx> {
             ("rt_record_clone", Value, &[Val]),
             ("rt_record_replace", Void, &[Val, P, Val]),
             ("rt_access", Value, &[Val, P]),
+            ("rt_access_at", Value, &[Val, P, P]),
+            ("rt_record_replace_at", Void, &[Val, P, Val, P]),
             ("rt_ctor_arg", Value, &[Val, I32]),
             ("rt_tuple_item", Value, &[Val, I32]),
             ("rt_list_head", Value, &[Val]),
@@ -1060,13 +1065,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             Expr::Chr(c) => Some(self.call_val("rt_chr", &[self.i32c(*c as u32).into()])),
-            Expr::Str(s) => {
-                let (ptr, len) = self.string_data(s);
-                Some(self.call_val(
-                    "rt_str",
-                    &[ptr.into(), self.i64_t.const_int(len, false).into()],
-                ))
-            }
+            Expr::Str(s) => Some(self.literal(s)),
             Expr::Bool(b) => {
                 let name = if *b { "rt_true_v" } else { "rt_false_v" };
                 Some(self.foreign(name))
@@ -1130,6 +1129,19 @@ impl<'ctx> Codegen<'ctx> {
                     "rt_apply",
                     &[f.into(), self.i32c(args.len() as u32).into(), array.into()],
                 ))
+            }
+            Expr::CallBuiltin { symbol, args }
+                if args.len() == 2
+                    && matches!(symbol.as_str(), "rtb$Basics$modBy" | "rtb$Basics$remainderBy") =>
+            {
+                let by = self.gen(&args[0])?;
+                let n = self.gen(&args[1])?;
+                let division = if symbol.as_str() == "rtb$Basics$modBy" {
+                    Division::Modulo
+                } else {
+                    Division::Remainder
+                };
+                Some(self.divide(division, n, by))
             }
             Expr::CallBuiltin { symbol, args } => {
                 let function = self.builtin_fn(symbol, args.len());
@@ -1198,9 +1210,10 @@ impl<'ctx> Codegen<'ctx> {
                 for (name, value) in fields {
                     let v = self.gen(value)?;
                     let name_ptr = self.cstring(name.as_str());
+                    let at = self.field_place();
                     self.call_void(
-                        "rt_record_replace",
-                        &[clone.into(), name_ptr.into(), v.into()],
+                        "rt_record_replace_at",
+                        &[clone.into(), name_ptr.into(), v.into(), at.into()],
                     );
                 }
                 Some(clone)
@@ -1208,7 +1221,8 @@ impl<'ctx> Codegen<'ctx> {
             Expr::Access { record, field } => {
                 let r = self.gen(record)?;
                 let name_ptr = self.cstring(field.as_str());
-                Some(self.call_val("rt_access", &[r.into(), name_ptr.into()]))
+                let at = self.field_place();
+                Some(self.call_val("rt_access_at", &[r.into(), name_ptr.into(), at.into()]))
             }
             Expr::GetField { of, step } => {
                 let v = self.gen(of)?;
@@ -1532,6 +1546,132 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(merge);
         let phi = self.builder.build_phi(self.i64_t, "ctor").unwrap();
         phi.add_incoming(&[(&cached, from), (&fresh, make)]);
+        phi.as_basic_value().into_int_value()
+    }
+
+    /// Where a mention of a record's field found it last time: a word of the
+    /// program's own, which the runtime reads and writes. The records one
+    /// place in a program sees are nearly always of one type, made in one
+    /// place, so the field is nearly always where it was, and a look there
+    /// saves going through the record's names for it.
+    fn field_place(&mut self) -> PointerValue<'ctx> {
+        let global = self.module.add_global(self.i64_t, None, "at");
+        global.set_linkage(Linkage::Internal);
+        global.set_initializer(&self.i64_t.const_zero());
+        global.as_pointer_value()
+    }
+
+    /// A string literal. A string is never changed, so there is one of each,
+    /// made the first time the literal is come to and kept in a global that
+    /// the collector scans as a root: `"px"` in a view was copied out of the
+    /// program's data each time it was passed.
+    fn literal(&mut self, text: &str) -> IntValue<'ctx> {
+        let global = match self.literals.get(text) {
+            Some(global) => *global,
+            None => {
+                let global = self.module.add_global(self.i64_t, None, "literal");
+                global.set_linkage(Linkage::Internal);
+                global.set_initializer(&self.i64_t.const_zero());
+                self.literals.insert(text.to_string(), global);
+                global
+            }
+        };
+        let cached = self
+            .builder
+            .build_load(self.i64_t, global.as_pointer_value(), "cached")
+            .unwrap()
+            .into_int_value();
+        let made = self
+            .builder
+            .build_int_compare(IntPredicate::NE, cached, self.i64_t.const_zero(), "made")
+            .unwrap();
+        let from = self.builder.get_insert_block().unwrap();
+        let make = self.block("make");
+        let merge = self.block("literal");
+        self.builder.build_conditional_branch(made, merge, make).unwrap();
+
+        self.builder.position_at_end(make);
+        let (ptr, len) = self.string_data(text);
+        let fresh =
+            self.call_val("rt_str", &[ptr.into(), self.i64_t.const_int(len, false).into()]);
+        self.builder.build_store(global.as_pointer_value(), fresh).unwrap();
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i64_t, "str").unwrap();
+        phi.add_incoming(&[(&cached, from), (&fresh, make)]);
+        phi.as_basic_value().into_int_value()
+    }
+
+    /// `n // by`, `modBy by n` or `remainderBy by n`. Two Ints, divided by
+    /// neither 0 nor -1 (what each of the three answers then is the
+    /// runtime's to say), are divided here; by a literal, that is a multiply
+    /// and a shift.
+    fn divide(&mut self, division: Division, n: IntValue<'ctx>, by: IntValue<'ctx>) -> IntValue<'ctx> {
+        let one = self.i64_t.const_int(1, false);
+        let ints = self.both_ints(n, by);
+        // The Int 0 is the word 1, and the Int -1 the word of all ones.
+        let not_zero = self.builder.build_int_compare(IntPredicate::NE, by, one, "nz").unwrap();
+        let not_minus = self
+            .builder
+            .build_int_compare(IntPredicate::NE, by, self.i64_t.const_all_ones(), "nm")
+            .unwrap();
+        let plain = self.builder.build_and(not_zero, not_minus, "plain").unwrap();
+        let quick = self.builder.build_and(ints, plain, "quick").unwrap();
+        let fast = self.block("ints");
+        let slow = self.block("numbers");
+        let merge = self.block("divided");
+        self.builder.build_conditional_branch(quick, fast, slow).unwrap();
+
+        self.builder.position_at_end(fast);
+        let x = self.builder.build_right_shift(n, one, true, "x").unwrap();
+        let y = self.builder.build_right_shift(by, one, true, "y").unwrap();
+        let result = match division {
+            Division::Quotient => self.builder.build_int_signed_div(x, y, "q").unwrap(),
+            Division::Remainder => self.builder.build_int_signed_rem(x, y, "r").unwrap(),
+            Division::Modulo => {
+                // The remainder takes the sign of `n`; the modulus that of `by`.
+                let r = self.builder.build_int_signed_rem(x, y, "r").unwrap();
+                let zero = self.i64_t.const_zero();
+                let some = self.builder.build_int_compare(IntPredicate::NE, r, zero, "some").unwrap();
+                let signs = self.builder.build_xor(r, y, "signs").unwrap();
+                let differ =
+                    self.builder.build_int_compare(IntPredicate::SLT, signs, zero, "differ").unwrap();
+                let adjust = self.builder.build_and(some, differ, "adjust").unwrap();
+                let add = self.builder.build_select(adjust, y, zero, "add").unwrap().into_int_value();
+                self.builder.build_int_add(r, add, "m").unwrap()
+            }
+        };
+        let shifted = self.builder.build_left_shift(result, one, "shifted").unwrap();
+        let quick_value = self.builder.build_or(shifted, one, "int").unwrap();
+        let fast_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(slow);
+        let slow_value = match division {
+            Division::Quotient => self.call_val("rt_idiv", &[n.into(), by.into()]),
+            Division::Modulo | Division::Remainder => {
+                let symbol = if division == Division::Modulo {
+                    "rtb$Basics$modBy"
+                } else {
+                    "rtb$Basics$remainderBy"
+                };
+                let function = self.builtin_fn(symbol, 2);
+                self.builder
+                    .build_call(function, &[by.into(), n.into()], "b")
+                    .unwrap()
+                    .try_as_basic_value()
+                    .left()
+                    .unwrap()
+                    .into_int_value()
+            }
+        };
+        let slow_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(merge).unwrap();
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.i64_t, "division").unwrap();
+        phi.add_incoming(&[(&quick_value, fast_end), (&slow_value, slow_end)]);
         phi.as_basic_value().into_int_value()
     }
 
@@ -1897,6 +2037,11 @@ impl<'ctx> Codegen<'ctx> {
             let b = self.gen(&args[1])?;
             return Some(self.arith(op, a, b));
         }
+        if op == PrimOp::IDiv {
+            let a = self.gen(&args[0])?;
+            let b = self.gen(&args[1])?;
+            return Some(self.divide(Division::Quotient, a, b));
+        }
         if matches!(
             op,
             PrimOp::Eq | PrimOp::NotEq | PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge
@@ -1936,6 +2081,14 @@ impl<'ctx> Codegen<'ctx> {
         let metas: Vec<BasicMetadataValueEnum> = args.iter().map(|a| (*a).into()).collect();
         Some(self.call_val(name, &metas))
     }
+}
+
+/// What `divide` works out.
+#[derive(Clone, Copy, PartialEq)]
+enum Division {
+    Quotient,
+    Remainder,
+    Modulo,
 }
 
 /// Pair a function's parameter names with their incoming SSA values.
