@@ -15053,17 +15053,30 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Call(self.sb_push_int_idx));
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
-        // float (tag 3) — integral formatted exactly; non-integral is a known gap
+        // float (tag 3): as `String.fromFloat` writes it, which is how
+        // JSON.stringify does; an infinity or a NaN is `null` there. (This
+        // wrote the float truncated to an integer, and trapped on one too
+        // large to be an i64.)
         f.instruction(&Instruction::LocalGet(4));
         f.instruction(&Instruction::I32Const(3));
         f.instruction(&Instruction::I32Eq);
         f.instruction(&Instruction::If(BlockType::Empty));
         f.instruction(&Instruction::LocalGet(0));
+        // finite: x - x == 0
         ctor_arg0(&mut f, 1);
         unbox_f64(&mut f);
-        f.instruction(&Instruction::I64TruncF64S);
-        f.instruction(&Instruction::Call(self.box_int_idx));
-        f.instruction(&Instruction::Call(self.sb_push_int_idx));
+        ctor_arg0(&mut f, 1);
+        unbox_f64(&mut f);
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::F64Const(0.0.into()));
+        f.instruction(&Instruction::F64Eq);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        ctor_arg0(&mut f, 1);
+        f.instruction(&Instruction::Call(self.str_from_float_idx));
+        f.instruction(&Instruction::Else);
+        push_str_const(&mut f, "null");
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Call(self.sb_push_str_idx));
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
         // string (tag 4)
@@ -15790,11 +15803,25 @@ impl<'a> Codegen<'a> {
     }
 
     /// json_pnum() : parse a number → JINT (tag 2) if it has no '.'/'e', else
-    /// JFLOAT (tag 3). (Hand-rolled decimal→f64: exact for short inputs.)
+    /// JFLOAT (tag 3). The walk over the digits finds where the number ends
+    /// and what an integer's value is; a float's value is then read from
+    /// those characters by the host, as `String.toFloat` reads one — the
+    /// digit-by-digit value kept here was only exact for short inputs
+    /// (`-2e300` came out as -2.0000000000000004e+300).
     fn emit_json_pnum(&self) -> Function {
         // locals: c(0),sign(1),isf(2),exp(3),esign(4):i32, ival(5):i64,
-        //   fval(6),scale(7):f64
-        let mut f = Function::new([(5, ValType::I32), (1, ValType::I64), (2, ValType::F64)]);
+        //   fval(6),scale(7):f64, start(8):i32, text(9):ref null T_STR,
+        //   parsed(10):eqref
+        let mut f = Function::new([
+            (5, ValType::I32),
+            (1, ValType::I64),
+            (2, ValType::F64),
+            (1, ValType::I32),
+            (1, ref_null_to(T_STR)),
+            (1, eqref()),
+        ]);
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::LocalSet(8)); // start
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::LocalSet(1)); // sign
         f.instruction(&Instruction::I32Const(0));
@@ -15995,7 +16022,33 @@ impl<'a> Codegen<'a> {
         // build result
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        // JFLOAT: tag 3 [ sign * fval ]
+        // text = source[start..jpos]; parsed = String.toFloat text
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayNewDefault(T_STR));
+        f.instruction(&Instruction::LocalTee(9));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::GlobalGet(0));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::GlobalGet(1));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_STR, array_type_index_src: T_STR });
+        f.instruction(&Instruction::LocalGet(9));
+        f.instruction(&Instruction::Call(self.str_to_float_idx));
+        f.instruction(&Instruction::LocalTee(10));
+        f.instruction(&cast_to(T_CTOR));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        // JFLOAT: tag 3 [ the float the host read ]
+        f.instruction(&Instruction::I32Const(3));
+        ctor_arg0(&mut f, 10);
+        wrap1(&mut f);
+        f.instruction(&Instruction::Else);
+        // JFLOAT: tag 3 [ sign * fval ], should the host not read it
         f.instruction(&Instruction::I32Const(3));
         f.instruction(&Instruction::LocalGet(6));
         f.instruction(&Instruction::LocalGet(1));
@@ -16003,6 +16056,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::F64Mul);
         f.instruction(&Instruction::StructNew(T_FLOAT));
         wrap1(&mut f);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::Else);
         // JINT: tag 2 [ sign * ival ]
         f.instruction(&Instruction::I32Const(2));
