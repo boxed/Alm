@@ -97,6 +97,10 @@ fn main() {
         &["-C", &format!("target-cpu={cpu}")],
     );
 
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        largest_last(&out_dir.join("libalm_runtime.a"), &out_dir.join("rtmembers"));
+    }
+
     // Regex glue: a sibling crate that wraps `fancy-regex` behind a C ABI, so
     // the elm/regex kernels have a real engine without vendoring one into the
     // single-file runtime. It has crate dependencies, so it's built with cargo
@@ -166,6 +170,63 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=ALM_LINK_INPUTS_ID={id:016x}");
+}
+
+/// The members of an archive put in order of size, the largest last.
+///
+/// Apple's linker reads every member of an archive it is given, on several
+/// threads, and how it shares them out depends on where they are: with the
+/// few large ones side by side at the front, which is where rustc puts the
+/// runtime and the standard library (ahead of 300 compiler intrinsics of a
+/// few hundred bytes each), one thread gets most of the work. The same
+/// members with the large ones at the end link a program in 29 ms where it
+/// took 33, every time a program is linked. Which members there are, and
+/// what the linker takes from them, is the same either way.
+///
+/// Left as it was if anything here does not go as expected.
+fn largest_last(archive: &PathBuf, scratch: &PathBuf) {
+    let listed = |archive: &PathBuf| -> Option<Vec<String>> {
+        let listing = Command::new("ar").arg("t").arg(archive).output().ok()?;
+        let names = String::from_utf8(listing.stdout).ok()?;
+        Some(names.lines().filter(|name| !name.starts_with("__.SYMDEF")).map(str::to_string).collect())
+    };
+    let reordered = || -> Option<()> {
+        let _ = std::fs::remove_dir_all(scratch);
+        std::fs::create_dir_all(scratch).ok()?;
+        let members = listed(archive)?;
+        // Extracted by name: two members of one name would be one file.
+        let mut names = members.clone();
+        names.sort();
+        names.dedup();
+        if names.len() != members.len() {
+            return None;
+        }
+        let extracted = Command::new("ar").current_dir(scratch).arg("x").arg(archive).status().ok()?;
+        if !extracted.success() {
+            return None;
+        }
+        let mut sized: Vec<(u64, String)> = members
+            .iter()
+            .map(|name| Some((std::fs::metadata(scratch.join(name)).ok()?.len(), name.clone())))
+            .collect::<Option<_>>()?;
+        sized.sort();
+        let rebuilt = scratch.join("rebuilt.a");
+        let made = Command::new("libtool")
+            .current_dir(scratch)
+            .args(["-static", "-o"])
+            .arg(&rebuilt)
+            .args(sized.iter().map(|(_, name)| name))
+            .output()
+            .ok()?;
+        if !made.status.success() || listed(&rebuilt)?.len() != members.len() {
+            return None;
+        }
+        std::fs::rename(&rebuilt, archive).ok()
+    };
+    if reordered().is_none() {
+        println!("cargo:warning=the runtime archive was left in the order rustc wrote it");
+    }
+    let _ = std::fs::remove_dir_all(scratch);
 }
 
 fn build_regex_glue(out_dir: &PathBuf) {
