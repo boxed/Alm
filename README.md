@@ -217,19 +217,27 @@ rather than by the type spelled out, which is most of how that came down from
 1133 ms.
 
 The native target has no elm counterpart to measure against. Two libraries,
-each as the source of a project whose `main` pulls in every module; the
-incremental build is after a change to one function in one of the library's
-modules:
+each as the source of a project whose `main` mentions every function the
+library exposes; the incremental build is after a change to one function in
+one of the library's modules:
 
 | native | full | incremental | no-op |
 |---|---|---|---|
-| terezka/elm-charts | 352 ms | 79 ms | 6 ms |
-| terezka/elm-charts `--dev` | 148 ms | 68 ms | 6 ms |
-| ianmackenzie/elm-geometry | 554 ms | 87 ms | 6 ms |
-| ianmackenzie/elm-geometry `--dev` | 191 ms | 73 ms | 6 ms |
+| terezka/elm-charts | 268 ms | 79 ms | 6 ms |
+| terezka/elm-charts `--dev` | 134 ms | 61 ms | 6 ms |
+| ianmackenzie/elm-geometry | 534 ms | 83 ms | 6 ms |
+| ianmackenzie/elm-geometry `--dev` | 223 ms | 67 ms | 6 ms |
+
+Only what `main` comes to is compiled: a function or a top-level value that
+nothing reachable from `main` mentions is left out before any code is
+generated, as elm leaves it out of its JavaScript, and a value left out is
+not worked out when the program starts either. A library is mostly imported
+whole and used in part, and the part is what it costs: the same two projects
+with a `main` that imports the libraries and uses nothing of them build in 93
+and 107 ms, where they took 352 and 554 (`ALM_KEEP_UNREACHED` for everything).
 
 Nearly all of a native build is LLVM and the linker. The program is cut into
-objects of a few dozen functions each (46 for elm-charts, 93 for elm-geometry),
+objects of a few dozen functions each (32 for elm-charts, 89 for elm-geometry),
 and each is generated, optimized and turned into machine code by itself, on up
 to eight threads (`ALM_JOBS`). `--dev` skips the optimizer.
 
@@ -253,12 +261,29 @@ After a change to one function that is two objects to compile, the function's
 and the one that starts the program; a change that only moves lines compiles
 the second alone, and one undone compiles nothing, since the objects it
 replaced are still there (up to 64 MB of those that the last build did not
-use). The incremental builds above were 311, 120, 586 and 164 ms when every
-object was compiled each time. What is left is the front end, some 20 ms of
-compiling, and the linker, which is half of it: 35 ms to link the runtime
-library with a program of any size. It is run as `cc` would run it but
-without `cc`, which took another 12 ms to work that out each time
-(`ALM_LINK_WITH_CC` for the old way).
+use). An incremental build compiled every object each time before that, which
+was most of a full build.
+
+What is left of an incremental build is the front end, some 20 ms of
+compiling, and the linker, 27 ms of which 16 are what Apple's linker takes to
+link an empty C program. It was 45 ms:
+
+- The linker is run as `cc` would run it but without `cc`, which took 12 ms
+  to work that out each time (`ALM_LINK_WITH_CC` for the old way).
+- The regex engine behind elm/regex, 3.5 MB to read and 1.7 MB of every
+  executable, is linked into the programs that name a regex, and a stand-in of
+  five empty functions into the others.
+- What a program does not come to of the runtime is left out by the linker
+  (`-dead_strip`, on macOS; `ALM_NO_DEAD_STRIP`).
+- The runtime library's 324 members are in order of size, the largest last.
+  The linker reads them on several threads, and with the few large ones side
+  by side at the front, where rustc put them, one thread had most of the work.
+
+An executable is smaller for the same three reasons: a program that prints a
+line was 5.1 MB and is 1.4 MB, and it starts in 16 million instructions where
+it took 22 million, a regex having been compiled at every start for
+`Regex.never`. What remains of those 1.4 MB is the runtime's kernel functions,
+all of which it makes into values when it starts, used or not.
 
 A function is optimized without sight of the functions in the other objects.
 That costs the benchmarks under [Runtime](#runtime) nothing that can be
@@ -268,10 +293,11 @@ about `n` objects, `1` for a single module. How a program is cut depends on
 the program and not on the machine, so it compiles to the same code wherever
 it is built.
 
-The full builds took 487 and 778 ms before the work on how fast native programs
-run, and 1291 and 2693 ms after it: arithmetic, a field read or an allocation
-done where it stands is more for LLVM to optimize than a call to the library.
-Besides the threads, this is what brought that back:
+Full builds of the two libraries, every definition in them compiled, took 487
+and 778 ms before the work on how fast native programs run, and 1291 and
+2693 ms after it: arithmetic, a field read or an allocation done where it
+stands is more for LLVM to optimize than a call to the library. Besides the
+threads, this is what brought that back:
 
 - Reading a Float out of a value is a small function until the optimizer is
   done, and is put in place after it, where it used to be two in five of the
