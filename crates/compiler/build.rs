@@ -138,13 +138,28 @@ fn main() {
         .unwrap_or_else(|e| panic!("compiling bytes_jmp.c: {e}"));
     assert!(status.success(), "compiling the bytes_jmp shim failed");
 
+    // What stands in for the regex engine in a program that has no use for
+    // one (see the file).
+    let none_src = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("src/generate/regex_none.c");
+    println!("cargo:rerun-if-changed={}", none_src.display());
+    let status = Command::new("cc")
+        .arg("-O2")
+        .arg("-c")
+        .arg(&none_src)
+        .arg("-o")
+        .arg(out_dir.join("regex_none.o"))
+        .status()
+        .unwrap_or_else(|e| panic!("compiling regex_none.c: {e}"));
+    assert!(status.success(), "compiling regex_none.c failed");
+
     // One number for everything a native program is linked with. The compiler
     // keeps those files between builds instead of writing them out each time,
     // and this is how it knows the ones it finds are the ones it carries.
     // FNV-1a: it has to be the same number on every run, which the standard
     // library's hasher does not promise across versions.
     let mut id: u64 = 0xcbf2_9ce4_8422_2325;
-    for name in ["libalm_runtime.a", "libalm_regex.o", "bytes_jmp.o", "immix_gc.o"] {
+    for name in ["libalm_runtime.a", "libalm_regex.o", "regex_none.o", "bytes_jmp.o", "immix_gc.o"] {
         let bytes = std::fs::read(out_dir.join(name)).unwrap_or_else(|e| panic!("reading {name}: {e}"));
         for byte in (bytes.len() as u64).to_le_bytes().iter().chain(&bytes) {
             id = (id ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);

@@ -40,6 +40,10 @@ pub const RUNTIME_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libalm_
 /// localized, so its private `std` doesn't clash with the runtime's at link.
 pub const REGEX_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libalm_regex.o"));
 
+/// What a program that mentions no regex is linked with in place of
+/// `REGEX_OBJ` (`regex_none.c`).
+pub const REGEX_NONE_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/regex_none.o"));
+
 /// The setjmp/longjmp shim for Bytes.Decode failure (C, for `returns_twice`
 /// correctness); provides `alm_bytes_try` / `alm_bytes_fail`.
 pub const BYTES_JMP_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bytes_jmp.o"));
@@ -126,7 +130,23 @@ pub fn build_keeping(
         stages.done("verify");
         vec![emit_whole(&cg.module, &context, opt, merge_runtime, &build_dir, &mut stages)?]
     };
-    link(&objects, &build_dir, output, kept, &mut stages)
+    link(&objects, uses_regex(program), &build_dir, output, kept, &mut stages)
+}
+
+/// Whether a program can come to the regex engine: only through the kernel
+/// of elm/regex, which it would have to name. (A program that does not is
+/// linked without the engine: `REGEX`.)
+fn uses_regex(program: &Program) -> bool {
+    fn names(expr: &Expr) -> bool {
+        let named = match expr {
+            Expr::Foreign { module, .. } => module.as_str().contains("Regex"),
+            Expr::CallBuiltin { symbol, .. } => symbol.contains("Regex"),
+            _ => false,
+        };
+        named || expr.children().into_iter().any(names)
+    }
+    program.functions.iter().any(|function| names(&function.body))
+        || program.values.iter().any(|value| names(&value.body))
 }
 
 /// `ALM_TIMING`: how long each stage of a native build took. Nearly all of a
@@ -275,8 +295,16 @@ fn emit_whole<'ctx>(
 
 /// The objects of a program and what every program is linked with
 /// (`link_inputs`), made the executable at `output`.
+///
+/// What the program does not come to of what it is linked with is left out
+/// (`-dead_strip`): of the runtime that is the parts of the standard library
+/// nothing in it uses, a third of what the executable would be. The program's
+/// own objects have nothing of the kind left (`Program::reached`). Only where
+/// the linker is known to do this of itself, a function at a time, which is
+/// on macOS; `ALM_NO_DEAD_STRIP` for all of it.
 fn link(
     objects: &[PathBuf],
+    regex: bool,
     build_dir: &Path,
     output: &Path,
     kept: Option<&Path>,
@@ -285,7 +313,13 @@ fn link(
     // The C compiler driver is used purely as a linker — no C is compiled.
     let inputs = link_inputs(build_dir, kept)?;
     let mut args: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
-    args.extend(inputs.iter().map(PathBuf::as_path));
+    // The regex engine, or what stands in for it.
+    let without = if regex { REGEX_NONE } else { REGEX };
+    args.extend(inputs.iter().map(PathBuf::as_path).filter(|input| !input.ends_with(without)));
+    let flags: &[&str] = match cfg!(target_os = "macos") && std::env::var_os("ALM_NO_DEAD_STRIP").is_none() {
+        true => &["-Wl,-dead_strip"],
+        false => &[],
+    };
     // macOS has all of these in libSystem, which `cc` always links. Elsewhere
     // they are separate libraries and the trigonometry in Basics (sin, atan2,
     // fma …) goes unresolved without them. Libraries come after the objects
@@ -294,22 +328,23 @@ fn link(
         args.extend([Path::new("-lm"), Path::new("-lpthread"), Path::new("-ldl")]);
     }
     stages.done("write inputs");
-    let linked = match kept.and_then(|kept| DirectLinker::known(kept, &args, output)) {
+    let linked = match kept.and_then(|kept| DirectLinker::known(kept, &args, output, flags)) {
         Some(direct) => direct.run().or_else(|_| {
             // Whatever went wrong, `cc` is who says what, and who is asked
             // again the next time.
             direct.forget();
-            run_cc(&args, output)
+            run_cc(&args, output, flags)
         }),
-        None => run_cc(&args, output),
+        None => run_cc(&args, output, flags),
     };
     stages.done("link");
     linked
 }
 
-fn run_cc(inputs: &[&Path], output: &Path) -> Result<(), String> {
+fn run_cc(inputs: &[&Path], output: &Path, flags: &[&str]) -> Result<(), String> {
     let mut args = inputs.to_vec();
     args.extend([Path::new("-o"), output]);
+    args.extend(flags.iter().map(Path::new));
     run_linker("cc", &args)
 }
 
@@ -335,14 +370,14 @@ impl DirectLinker {
     const INPUTS: &'static str = "@inputs";
     const OUTPUT: &'static str = "@output";
 
-    fn known(kept: &Path, inputs: &[&Path], output: &Path) -> Option<DirectLinker> {
+    fn known(kept: &Path, inputs: &[&Path], output: &Path, flags: &[&str]) -> Option<DirectLinker> {
         if !cfg!(target_os = "macos") || std::env::var_os("ALM_LINK_WITH_CC").is_some() {
             return None;
         }
         let file = kept.join(env!("ALM_LINK_INPUTS_ID")).join("linker");
-        let template = DirectLinker::read(&file).or_else(|| {
-            let template = DirectLinker::ask(inputs, output)?;
-            let stamp = DirectLinker::stamp(&template[0]);
+        let template = DirectLinker::read(&file, flags).or_else(|| {
+            let template = DirectLinker::ask(inputs, output, flags)?;
+            let stamp = DirectLinker::stamp(&template[0], flags);
             // Whole or not at all: another build may be reading it.
             let written = file.with_extension(format!("{}.tmp", std::process::id()));
             std::fs::write(&written, format!("{stamp}\n{}\n", template.join("\n"))).ok()?;
@@ -361,19 +396,19 @@ impl DirectLinker {
     }
 
     /// What was kept, if it is still what `cc` would say.
-    fn read(file: &Path) -> Option<Vec<String>> {
+    fn read(file: &Path, flags: &[&str]) -> Option<Vec<String>> {
         let text = std::fs::read_to_string(file).ok()?;
         let mut lines = text.lines();
         let stamp = lines.next()?;
         let template: Vec<String> = lines.map(str::to_string).collect();
-        (template.len() > 2 && stamp == DirectLinker::stamp(&template[0])).then_some(template)
+        (template.len() > 2 && stamp == DirectLinker::stamp(&template[0], flags)).then_some(template)
     }
 
     /// Everything `cc` goes by, as far as can be told without running it:
-    /// which `cc` it is, which Xcode is selected, the variables that point
-    /// it elsewhere, and the linker itself, which is replaced when the
-    /// tools are.
-    fn stamp(linker: &str) -> String {
+    /// what it is asked for besides the inputs, which `cc` it is, which
+    /// Xcode is selected, the variables that point it elsewhere, and the
+    /// linker itself, which is replaced when the tools are.
+    fn stamp(linker: &str, flags: &[&str]) -> String {
         let cc = std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path).map(|dir| dir.join("cc")).find(|cc| cc.is_file())
         });
@@ -384,14 +419,15 @@ impl DirectLinker {
                 .collect();
         let selected = std::fs::read_link("/var/db/xcode_select_link").ok();
         let found = std::fs::metadata(linker).ok().map(|found| (found.len(), found.modified().ok()));
-        format!("{cc:?} {selected:?} {variables:?} {found:?}").replace('\n', " ")
+        format!("{flags:?} {cc:?} {selected:?} {variables:?} {found:?}").replace('\n', " ")
     }
 
     /// Ask `cc` what it would run to link these, and put `INPUTS` and
     /// `OUTPUT` where they are in it. None unless it is the linker, with
     /// the inputs side by side and in order.
-    fn ask(inputs: &[&Path], output: &Path) -> Option<Vec<String>> {
-        let asked = Command::new("cc").arg("-###").args(inputs).arg("-o").arg(output).output().ok()?;
+    fn ask(inputs: &[&Path], output: &Path, flags: &[&str]) -> Option<Vec<String>> {
+        let asked =
+            Command::new("cc").arg("-###").args(inputs).arg("-o").arg(output).args(flags).output().ok()?;
         if !asked.status.success() {
             return None;
         }
@@ -448,16 +484,24 @@ impl DirectLinker {
     }
 }
 
+/// The regex engine among `LINK_INPUTS`, and what stands in for it in a
+/// program that mentions no regex (`uses_regex`): a program is linked with
+/// one of the two.
+const REGEX: &str = "regex.o";
+const REGEX_NONE: &str = "regex_none.o";
+
 /// What every native program is linked with, and the name each goes by:
 /// - the runtime library;
-/// - the regex glue object, which resolves the elm/regex kernels' engine;
+/// - the regex glue object, which resolves the elm/regex kernels' engine, and
+///   what a program without a regex has in its place;
 /// - the setjmp/longjmp shim behind a failing `Bytes.Decode`;
 /// - the custom Immix-lite GC's register-spill trampoline (the runtime does
 ///   the collection, and all allocation is its own immix heap — there is no
 ///   external allocator to link).
-const LINK_INPUTS: [(&str, &[u8]); 4] = [
+const LINK_INPUTS: [(&str, &[u8]); 5] = [
     ("runtime.a", RUNTIME_LIB),
-    ("regex.o", REGEX_OBJ),
+    (REGEX, REGEX_OBJ),
+    (REGEX_NONE, REGEX_NONE_OBJ),
     ("bytes_jmp.o", BYTES_JMP_OBJ),
     ("immix_gc.o", IMMIX_GC_OBJ),
 ];
