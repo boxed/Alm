@@ -28,10 +28,19 @@
 //! above), so it is only done where each branch that is copied is small:
 //! see [`SMALL`]. `ALM_NO_FUSE` turns this and the expansion in lowering off.
 
-use super::{Branch, Expr, Program, Step, Test};
+use std::collections::HashMap;
+
+use super::{Branch, Expr, Function, Program, Step, Test};
 
 /// The most a branch can be made of and still be written out more than once.
 const SMALL: usize = 16;
+
+/// The most a function can be made of and still be written out where it is
+/// called (see `Maker`).
+const MAKER: usize = 40;
+
+/// How many calls are written out in one definition, at most.
+const OPENED: usize = 64;
 
 pub fn enabled() -> bool {
     std::env::var_os("ALM_NO_FUSE").is_none()
@@ -42,22 +51,136 @@ pub fn fuse(program: &mut Program) {
     if !enabled() {
         return;
     }
-    for function in &mut program.functions {
+    // A function after the ones it calls, so that what it calls is, where it
+    // can be, a `Maker` by the time its calls are read.
+    let mut makers: HashMap<String, Maker> = HashMap::new();
+    for at in callees_first(program) {
+        let function = &mut program.functions[at];
         if shadows(&function.params, &function.body) {
             continue;
         }
-        let mut fuser = Fuser { counter: 0, known: Vec::new() };
+        let mut fuser = Fuser { counter: 0, known: Vec::new(), makers: &makers, active: Vec::new(), opened: 0 };
         let body = std::mem::replace(&mut function.body, Expr::Unit);
         function.body = fuser.expr(body);
+        if let Some(maker) = Maker::of(function, &makers) {
+            makers.insert(function.name.clone(), maker);
+        }
     }
     for value in &mut program.values {
         if shadows(&[], &value.body) {
             continue;
         }
-        let mut fuser = Fuser { counter: 0, known: Vec::new() };
+        let mut fuser = Fuser { counter: 0, known: Vec::new(), makers: &makers, active: Vec::new(), opened: 0 };
         let body = std::mem::replace(&mut value.body, Expr::Unit);
         value.body = fuser.expr(body);
     }
+}
+
+/// The functions of the program, by where they are in it, each after the
+/// ones it mentions (as far as that can be: of functions that mention each
+/// other, one is first).
+fn callees_first(program: &Program) -> Vec<usize> {
+    let index: HashMap<&str, usize> =
+        program.functions.iter().enumerate().map(|(at, function)| (function.name.as_str(), at)).collect();
+    fn mentioned(expr: &Expr, index: &HashMap<&str, usize>, out: &mut Vec<usize>) {
+        if let Expr::CallDirect { function, .. } | Expr::Closure { function, .. } = expr {
+            out.extend(index.get(function.as_str()));
+        }
+        for child in expr.children() {
+            mentioned(child, index, out);
+        }
+    }
+    let callees: Vec<Vec<usize>> = program
+        .functions
+        .iter()
+        .map(|function| {
+            let mut out = Vec::new();
+            mentioned(&function.body, &index, &mut out);
+            out
+        })
+        .collect();
+    let mut reached = vec![false; callees.len()];
+    let mut order = Vec::with_capacity(callees.len());
+    for start in 0..callees.len() {
+        if reached[start] {
+            continue;
+        }
+        reached[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some((at, next)) = stack.last_mut() {
+            match callees[*at].get(*next) {
+                Some(&callee) => {
+                    *next += 1;
+                    if !reached[callee] {
+                        reached[callee] = true;
+                        stack.push((callee, 0));
+                    }
+                }
+                None => {
+                    order.push(*at);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    order
+}
+
+/// A small function that makes what it gives: `half x = if … then Just (x
+/// // 2) else Nothing`, `pair i = ( i, i + 1 )`. Called where a `case` takes
+/// the result apart, the call allocates what the `case` reads once and drops.
+/// There the function is written out in place of the call (`Fuser::open`),
+/// and the `case` meets the constructor being made, which is then not made.
+///
+/// It is written out nowhere else, and only if the `case` does go away for
+/// it: the rest of inlining is LLVM's.
+struct Maker {
+    params: Vec<String>,
+    /// The body, as this pass left it.
+    body: Expr,
+    /// Whether a call of it, with arguments that are there to be read, can
+    /// do nothing but give a value (`total`).
+    total: bool,
+}
+
+impl Maker {
+    fn of(function: &Function, makers: &HashMap<String, Maker>) -> Option<Maker> {
+        let body = &function.body;
+        let fit = function.captures == 0
+            && !function.tail_recursive
+            && !function.params.is_empty()
+            && makes(body)
+            && plain(body, &function.name)
+            && size(body) <= MAKER;
+        fit.then(|| Maker { params: function.params.clone(), body: body.clone(), total: total_in(body, Some(makers)) })
+    }
+}
+
+/// Whether an expression gives, one way through it at least, something it
+/// makes there.
+fn makes(expr: &Expr) -> bool {
+    match expr {
+        Expr::Let { body, .. } => makes(body),
+        Expr::If { branches, otherwise } => branches.iter().any(|(_, then)| makes(then)) || makes(otherwise),
+        Expr::Case { branches, .. } => branches.iter().any(|branch| makes(&branch.body)),
+        Expr::Ctor { .. } | Expr::Tuple(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a body can be written out where its function is called: it does
+/// not call the function, and every name it gives is one `Fuser::freshen`
+/// can give another.
+fn plain(expr: &Expr, own: &str) -> bool {
+    let here = match expr {
+        Expr::TailCall { .. } | Expr::LetRec { .. } | Expr::Word(_) | Expr::WordAdd(..) | Expr::IfSame { .. } => false,
+        Expr::CallDirect { function, .. } | Expr::Closure { function, .. } => function != own,
+        Expr::Case { branches, .. } => branches.iter().all(|branch| {
+            branch.tests.iter().all(|(_, test)| !matches!(test, Test::Bind(_) | Test::Same(_) | Test::Differs(_)))
+        }),
+        _ => true,
+    };
+    here && expr.children().into_iter().all(|child| plain(child, own))
 }
 
 /// Whether a definition gives a name to something where that name already
@@ -107,13 +230,20 @@ fn shadows(params: &[String], body: &Expr) -> bool {
     params.iter().any(|param| given(param, &mut scope)) || walk(body, &mut scope)
 }
 
-struct Fuser {
+struct Fuser<'a> {
     /// Numbers the locals made here, within the definition: see
     /// `Lowerer::counter` for why not across the program.
     counter: usize,
     /// The locals a test has found to be of a constructor, in the branches
     /// being read: the name, and the constructor's index.
     known: Vec<(String, u32)>,
+    /// The functions that can be written out where they are called.
+    makers: &'a HashMap<String, Maker>,
+    /// The ones being written out, which are not written out again inside
+    /// themselves.
+    active: Vec<String>,
+    /// How many have been, in this definition.
+    opened: usize,
 }
 
 /// The `case` being moved inwards: what its subject is called, and its
@@ -145,7 +275,7 @@ enum Answer {
     Unknown,
 }
 
-impl Fuser {
+impl<'a> Fuser<'a> {
     fn fresh(&mut self) -> String {
         self.counter += 1;
         format!("$f{}", self.counter)
@@ -173,6 +303,13 @@ impl Fuser {
             }
             Expr::Let { name, value, body } => {
                 let value = self.expr(*value);
+                // A call that makes its result and can do nothing else,
+                // read in one place: there, where a `case` may be what
+                // reads it. (A second subject of `Maybe.map2` is named in
+                // front like this, to be worked out whatever the first is.)
+                if self.sinks(&value) && uses(&body, &name) == 1 {
+                    return self.expr(replace_local(*body, &name, &value));
+                }
                 let body = self.expr(*body);
                 self.bind(name, value, body)
             }
@@ -190,7 +327,7 @@ impl Fuser {
         }
     }
 
-    fn leaf<'a>(&'a self, expr: &'a Expr) -> Option<Leaf<'a>> {
+    fn leaf<'e>(&'e self, expr: &'e Expr) -> Option<Leaf<'e>> {
         Some(match expr {
             Expr::Ctor { index, args, .. } => Leaf::Ctor(*index, args),
             Expr::Tuple(items) => Leaf::Tuple(items),
@@ -207,34 +344,201 @@ impl Fuser {
     /// A `case`, with its subject and its branches fused already.
     fn case(&mut self, scrutinee: Expr, temp: String, branches: Vec<Branch>) -> Expr {
         let outer = Outer { temp: &temp, branches: &branches };
-        let mut uses = vec![0usize; branches.len()];
-        let mut seen = 0;
-        self.count(&scrutinee, &outer, &mut uses, &mut seen);
-        let fits = branches
-            .iter()
-            .zip(&uses)
-            .all(|(branch, &uses)| uses < 2 || branch_size(branch) <= SMALL);
-        if seen == 0 || !fits {
-            return Expr::Case { scrutinee: Box::new(scrutinee), temp, branches };
+        // With the functions that make the subject written out, if the
+        // `case` then has somewhere to go.
+        if self.opens(&scrutinee) {
+            let opened = self.open(scrutinee.clone());
+            if self.fits(&opened, &outer) {
+                return self.push(opened, &outer);
+            }
         }
-        self.push(scrutinee, &outer)
+        if self.fits(&scrutinee, &outer) {
+            return self.push(scrutinee, &outer);
+        }
+        Expr::Case { scrutinee: Box::new(scrutinee), temp, branches }
+    }
+
+    /// Whether the `case` is to move into `subject`: one of its branches is
+    /// chosen somewhere there, and none that is not small is written twice.
+    fn fits(&mut self, subject: &Expr, outer: &Outer) -> bool {
+        let mut uses = vec![0usize; outer.branches.len()];
+        let mut seen = 0;
+        self.count(subject, outer, &mut uses, &mut seen);
+        seen > 0 && outer.branches.iter().zip(&uses).all(|(branch, &uses)| uses < 2 || branch_size(branch) <= SMALL)
+    }
+
+    // FUNCTIONS THAT MAKE WHAT THEY GIVE
+
+    /// The function called, if the call is one to write out: a `Maker`
+    /// given all its arguments.
+    fn maker(&self, expr: &Expr) -> Option<&'a Maker> {
+        let Expr::CallDirect { function, args } = expr else { return None };
+        let makers = self.makers;
+        let maker = makers.get(function)?;
+        let free = self.opened < OPENED && !self.active.contains(function);
+        (free && maker.params.len() == args.len()).then_some(maker)
+    }
+
+    /// Whether `value` is a call that can wait until what it gives is read.
+    fn sinks(&self, value: &Expr) -> bool {
+        self.maker(value).is_some_and(|maker| maker.total) && total_in(value, Some(self.makers))
+    }
+
+    /// Whether `subject` gets its value, somewhere, from a call `open`
+    /// would write out.
+    fn opens(&self, subject: &Expr) -> bool {
+        match subject {
+            Expr::Let { body, .. } | Expr::LetRec { body, .. } => self.opens(body),
+            Expr::If { branches, otherwise } => {
+                branches.iter().any(|(_, then)| self.opens(then)) || self.opens(otherwise)
+            }
+            Expr::IfSame { then, otherwise, .. } => self.opens(then) || self.opens(otherwise),
+            Expr::Case { branches, .. } => branches.iter().any(|branch| self.opens(&branch.body)),
+            other => self.maker(other).is_some(),
+        }
+    }
+
+    /// `subject`, with the calls it gets its value from written out.
+    fn open(&mut self, subject: Expr) -> Expr {
+        match subject {
+            Expr::Let { name, value, body } => Expr::Let { name, value, body: Box::new(self.open(*body)) },
+            Expr::LetRec { bindings, body } => Expr::LetRec { bindings, body: Box::new(self.open(*body)) },
+            Expr::If { branches, otherwise } => Expr::If {
+                branches: branches.into_iter().map(|(condition, then)| (condition, self.open(then))).collect(),
+                otherwise: Box::new(self.open(*otherwise)),
+            },
+            Expr::IfSame { left, right, then, otherwise } => Expr::IfSame {
+                left,
+                right,
+                then: Box::new(self.open(*then)),
+                otherwise: Box::new(self.open(*otherwise)),
+            },
+            Expr::Case { scrutinee, temp, branches } => Expr::Case {
+                scrutinee,
+                temp,
+                branches: branches
+                    .into_iter()
+                    .map(|branch| Branch { tests: branch.tests, bindings: branch.bindings, body: self.open(branch.body) })
+                    .collect(),
+            },
+            other => {
+                let Some(maker) = self.maker(&other) else { return other };
+                let Expr::CallDirect { function, args } = other else { unreachable!() };
+                let (lets, body) = self.inline(maker, args);
+                self.active.push(function);
+                let body = self.open(body);
+                self.active.pop();
+                lets.into_iter().rev().fold(body, |body, (name, value)| Expr::Let {
+                    name,
+                    value: Box::new(value),
+                    body: Box::new(body),
+                })
+            }
+        }
+    }
+
+    /// The body of `maker` for these arguments, and in front of it the
+    /// names for the arguments that need one: an argument that is a local
+    /// is read where the parameter was. Every name the body gives is a new
+    /// one: the lowerer numbers the names it makes within a definition, so
+    /// two definitions have the same ones.
+    fn inline(&mut self, maker: &Maker, args: Vec<Expr>) -> (Vec<(String, Expr)>, Expr) {
+        self.opened += 1;
+        let mut scope: Vec<(String, String)> = Vec::new();
+        let mut lets = Vec::new();
+        for (param, arg) in maker.params.iter().zip(args) {
+            match arg {
+                Expr::Local(local) => scope.push((param.clone(), local)),
+                arg => {
+                    let fresh = self.fresh();
+                    scope.push((param.clone(), fresh.clone()));
+                    lets.push((fresh, arg));
+                }
+            }
+        }
+        let body = self.freshen(maker.body.clone(), &mut scope);
+        (lets, body)
+    }
+
+    /// `expr` with a new name for every name it gives, and the names in
+    /// `scope` read as what is beside them. (`plain` has said there is
+    /// nothing here this cannot do.)
+    fn freshen(&mut self, expr: Expr, scope: &mut Vec<(String, String)>) -> Expr {
+        match expr {
+            Expr::Local(name) => match scope.iter().rev().find(|(old, _)| *old == name) {
+                Some((_, new)) => Expr::Local(new.clone()),
+                None => Expr::Local(name),
+            },
+            Expr::Let { name, value, body } => {
+                let value = Box::new(self.freshen(*value, scope));
+                let fresh = self.fresh();
+                scope.push((name, fresh.clone()));
+                let body = Box::new(self.freshen(*body, scope));
+                scope.pop();
+                Expr::Let { name: fresh, value, body }
+            }
+            Expr::Case { scrutinee, temp, branches } => {
+                let scrutinee = Box::new(self.freshen(*scrutinee, scope));
+                let fresh = self.fresh();
+                scope.push((temp, fresh.clone()));
+                let branches = branches
+                    .into_iter()
+                    .map(|branch| {
+                        let mark = scope.len();
+                        let tests = branch
+                            .tests
+                            .into_iter()
+                            .map(|(subject, test)| (self.freshen(subject, scope), test))
+                            .collect();
+                        // Each is in the scope of those before it.
+                        let mut bindings = Vec::with_capacity(branch.bindings.len());
+                        for (name, path) in branch.bindings {
+                            let path = self.freshen(path, scope);
+                            let fresh = self.fresh();
+                            scope.push((name, fresh.clone()));
+                            bindings.push((fresh, path));
+                        }
+                        let body = self.freshen(branch.body, scope);
+                        scope.truncate(mark);
+                        Branch { tests, bindings, body }
+                    })
+                    .collect();
+                scope.pop();
+                Expr::Case { scrutinee, temp: fresh, branches }
+            }
+            other => map_children(other, &mut |child| self.freshen(child, scope)),
+        }
     }
 
     /// `let name = value in body`, where `value` is a tuple or a constructor
     /// made for `body` to take apart: the parts, named, and nothing made.
     fn bind(&mut self, name: String, value: Expr, body: Expr) -> Expr {
         let keep = |name, value, body| Expr::Let { name, value: Box::new(value), body: Box::new(body) };
+        if !takes_apart(&body, &name) {
+            return keep(name, value, body);
+        }
+        let branches = [Branch { tests: Vec::new(), bindings: Vec::new(), body }];
+        let outer = Outer { temp: &name, branches: &branches };
+        // The value is what a function makes: with the function written
+        // out, if `body` (which is the rest of this one) is then written
+        // once, or is small.
+        if self.opens(&value) {
+            let opened = self.open(value.clone());
+            if self.fits(&opened, &outer) {
+                return self.push(opened, &outer);
+            }
+        }
         // Only where there is one place the value comes from, so that `body`
-        // (which is the rest of the function) is written once.
+        // is written once.
         let mut end = &value;
         while let Expr::Let { body, .. } = end {
             end = body;
         }
-        if !matches!(end, Expr::Tuple(_) | Expr::Ctor { .. }) || !takes_apart(&body, &name) {
-            return keep(name, value, body);
+        if matches!(end, Expr::Tuple(_) | Expr::Ctor { .. }) {
+            return self.push(value, &outer);
         }
-        let branches = [Branch { tests: Vec::new(), bindings: Vec::new(), body }];
-        self.push(value, &Outer { temp: &name, branches: &branches })
+        let [branch] = branches;
+        keep(name, value, branch.body)
     }
 
     /// How often each of the outer branches would be written if the `case`
@@ -457,6 +761,12 @@ fn let_used(lets: Vec<(String, Expr)>, body: Expr) -> Expr {
 /// and not go on for ever. Such an expression may be left out where nothing
 /// reads what it gives. An answer of no is always right.
 pub fn total(expr: &Expr) -> bool {
+    total_in(expr, None)
+}
+
+/// `total`, with the functions that are known to be (`Maker::total`).
+fn total_in(expr: &Expr, makers: Option<&HashMap<String, Maker>>) -> bool {
+    let total = |expr: &Expr| total_in(expr, makers);
     match expr {
         Expr::Bool(_)
         | Expr::Int(_)
@@ -471,20 +781,57 @@ pub fn total(expr: &Expr) -> bool {
         | Expr::Tuple(items) => items.iter().all(total),
         Expr::Record(fields) => fields.iter().all(|(_, value)| total(value)),
         Expr::GetField { of, .. } | Expr::Access { record: of, .. } => total(of),
-        Expr::Prim { op, args, .. } => {
+        Expr::Prim { op, args, float, int } => {
             use super::PrimOp::*;
-            // Not `//`, `/` and `^` only for want of having looked: equality
-            // crashes on functions, and appending can run out of memory no
-            // more than a constructor can.
-            matches!(op, Add | Sub | Mul | Neg | Lt | Le | Gt | Ge | And | Or) && args.iter().all(total)
+            let known = match op {
+                // (Dividing by 0 gives 0.)
+                Add | Sub | Mul | Neg | Lt | Le | Gt | Ge | And | Or | IDiv | FDiv => true,
+                // Equality crashes on functions: not on numbers.
+                Eq | NotEq => *float || *int,
+                // Not `^` only for want of having looked, and appending can
+                // run out of memory no more than a constructor can.
+                _ => false,
+            };
+            known && args.iter().all(total)
         }
         Expr::CallBuiltin { symbol, args } => {
-            matches!(
-                symbol.as_str(),
-                "rtb$String$length" | "rtb$String$fromInt" | "rtb$String$fromFloat" | "rtk$Basics$not"
-            ) && args.iter().all(total)
+            let known = match symbol.as_str() {
+                "rtb$String$length" | "rtb$String$fromInt" | "rtb$String$fromFloat" | "rtk$Basics$not" => true,
+                // By a number that is written there and is not 0.
+                "rtb$Basics$modBy" | "rtb$Basics$remainderBy" => {
+                    matches!(args.first(), Some(Expr::Int(by)) if *by != 0)
+                }
+                _ => false,
+            };
+            known && args.iter().all(total)
+        }
+        Expr::CallDirect { function, args } => {
+            makers.and_then(|makers| makers.get(function)).is_some_and(|maker| maker.total)
+                && args.iter().all(total)
+        }
+        Expr::If { branches, otherwise } => {
+            branches.iter().all(|(condition, then)| total(condition) && total(then)) && total(otherwise)
+        }
+        Expr::Let { value, body, .. } => total(value) && total(body),
+        // One of the branches is taken (the type checker saw to that), and
+        // the one that says none was is never come to.
+        Expr::Case { scrutinee, branches, .. } => {
+            total(scrutinee)
+                && branches.iter().all(|branch| {
+                    branch.tests.iter().all(|(subject, _)| total(subject))
+                        && branch.bindings.iter().all(|(_, path)| total(path))
+                        && (matches!(branch.body, Expr::Crash(_)) || total(&branch.body))
+                })
         }
         _ => false,
+    }
+}
+
+/// How many times `expr` reads the local `name`.
+fn uses(expr: &Expr, name: &str) -> usize {
+    match expr {
+        Expr::Local(local) => (local == name) as usize,
+        _ => expr.children().into_iter().map(|child| uses(child, name)).sum(),
     }
 }
 

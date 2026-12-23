@@ -6689,3 +6689,42 @@ fn shadowed_names_are_read_as_written() {
     let out = str_prog("shadowed", include_str!("fixtures/Shadowed.elm"), true);
     assert_eq!(out, "8005 7000 Just 304 84");
 }
+
+// Functions that make what they give, written out where a `case` takes the
+// result apart: every back end gives what JavaScript, which does none of
+// this, gives.
+#[test]
+fn makers_written_out_where_taken_apart() {
+    let out = str_prog("makers", include_str!("fixtures/Makers.elm"), true);
+    assert!(out.starts_with("[1,2,0,0,3,11]\n[1,1,3,1,5]\n"), "{out}");
+    assert!(out.contains("\n[10301,50302,90303]\n"), "{out}");
+}
+
+// And an argument of one is worked out though the function has no use for
+// it, and a call that might not come back is made though what it gives is
+// only read in a branch that is not taken.
+#[test]
+fn maker_arguments_are_all_worked_out() {
+    let program = |main: &str| {
+        format!(
+            "module Test exposing (main)\n\n\
+             half : Int -> Maybe Int\n\
+             half x =\n    if modBy 2 x == 0 then\n        Just (x // 2)\n\n    else\n        Nothing\n\n\
+             first : a -> b -> Maybe a\n\
+             first a _ =\n    Just a\n\n\
+             boom : Int -> Maybe Int\n\
+             boom x =\n    if x > 0 then\n        Debug.todo \"boom\"\n\n    else\n        Nothing\n\n\
+             count : Int -> Int\n\
+             count x =\n    if x > 0 then\n        Debug.todo \"count\"\n\n    else\n        x\n\n\
+             main : String\n\
+             main =\n    {main}\n"
+        )
+    };
+    assert_all_crash("maker_unused", &program("String.fromInt (Maybe.withDefault 0 (first 1 (count 1)))"));
+    assert_all_crash("maker_argument", &program("String.fromInt (Maybe.withDefault 0 (half (count 1)))"));
+    assert_all_crash(
+        "maker_named",
+        &program("let\n        m =\n            boom 1\n    in\n    case half 3 of\n        Just _ ->\n            Debug.toString m\n\n        Nothing ->\n            \"none\""),
+    );
+    assert_str_prog("maker_neither", &program("Debug.toString ( first 1 (count 0), Maybe.map2 (+) (half 3) (half 4) )"));
+}

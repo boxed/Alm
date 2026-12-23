@@ -229,7 +229,9 @@ pub fn lower_project_typed(modules: &[can::Module], types: &HashMap<Name, NodeTy
     }
     .reached();
     super::fuse::fuse(&mut program);
-    program
+    // Again: a function written out wherever it was called is one nothing
+    // calls.
+    program.reached()
 }
 
 fn group_defs(group: &can::DeclGroup) -> &[can::Def] {
