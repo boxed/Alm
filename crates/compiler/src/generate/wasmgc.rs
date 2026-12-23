@@ -4631,6 +4631,18 @@ impl<'a> Codegen<'a> {
         module.section(&DataCountSection { count: 1 });
         module.section(&code);
         module.section(&data);
+        // `ALM_WASM_NAMES`: the program's functions by name, for a profiler
+        // (V8's says `wasm-function[51]` without). The runtime's own come
+        // after them, in the order `build` hands their indices out.
+        if std::env::var_os("ALM_WASM_NAMES").is_some() {
+            let mut functions = wasm_encoder::NameMap::new();
+            for (i, function) in self.mono.functions.iter().enumerate() {
+                functions.append(N_IMPORTS + i as u32, &function.mangled);
+            }
+            let mut names = wasm_encoder::NameSection::new();
+            names.functions(&functions);
+            module.section(&names);
+        }
         let _ = ConstExpr::i32_const(0);
         let bytes = module.finish();
         // Source maps: resolve offsets against the TREE-SHAKEN binary. The
