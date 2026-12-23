@@ -164,14 +164,14 @@ fn every_attribute_helper_is_emitted() {
 fn off_pattern_attributes_render_like_elm() {
     let javascript = common::compile_single(
         "Attrs.elm",
-        r#"module Attrs exposing (view)
+        r#"module Attrs exposing (main)
 
 import Html exposing (Html, div)
 import Html.Attributes as At
 
 
-view : Html msg
-view =
+main : Html msg
+main =
     div [ At.accesskey 'k', At.start 3, At.autocomplete True, At.reversed True, At.form "f1", At.class "c" ] []
 "#,
     );
@@ -179,7 +179,7 @@ view =
     let out = common::run_node(
         &format!(
             "var m = require({:?}).Elm;\
-             console.log(m.Attrs.view.attrs.map(function (a) {{ return a.$ + ' ' + a.key + '=' + JSON.stringify(a.val); }}).join('|'));",
+             console.log(m.Attrs.main.attrs.map(function (a) {{ return a.$ + ' ' + a.key + '=' + JSON.stringify(a.val); }}).join('|'));",
             path.display()
         ),
         &javascript,
@@ -198,14 +198,14 @@ view =
 fn xss_vectors_are_screened_like_elm() {
     let javascript = common::compile_single(
         "Xss.elm",
-        r#"module Xss exposing (view)
+        r#"module Xss exposing (main)
 
 import Html exposing (Html, a, div, node, text)
 import Html.Attributes as At
 
 
-view : Html msg
-view =
+main : Html msg
+main =
     div []
         [ a [ At.href "  jaVa\tscript:alert(1)" ] [ text "x" ]
         , a [ At.href "https://ok" ] [ text "y" ]
@@ -219,7 +219,7 @@ view =
     let out = common::run_node(
         &format!(
             "var m = require({:?}).Elm;\
-             console.log(m.Xss.view.kids.map(function (k) {{ return k.tag + '[' + k.attrs.map(function (a) {{ return a.key + '=' + a.val; }}).join(',') + ']'; }}).join(' '));",
+             console.log(m.Xss.main.kids.map(function (k) {{ return k.tag + '[' + k.attrs.map(function (a) {{ return a.key + '=' + a.val; }}).join(',') + ']'; }}).join(' '));",
             path.display()
         ),
         &javascript,

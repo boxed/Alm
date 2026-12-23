@@ -27,24 +27,19 @@ fn project_of(dir: &Path, source: &str) -> std::path::PathBuf {
     entry
 }
 
-/// What the program prints as JavaScript (if `javascript`) and natively,
-/// and how large the native executable is.
-fn both(dir: &Path, source: &str, name: &str, javascript: bool) -> (String, String, u64) {
+/// What the program prints as JavaScript and natively, and how large the
+/// native executable is.
+fn both(dir: &Path, source: &str, name: &str) -> (String, String, u64) {
     let entry = project_of(dir, source);
     let checked = project::check_project(&entry).unwrap_or_else(|errors| {
         panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
     });
-    let js = match javascript {
-        true => {
-            let bundle = dir.join(format!("{name}.js"));
-            std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("write bundle");
-            run(Command::new("node").arg("-e").arg(format!(
-                "process.stdout.write(require({:?}).Elm.Test.main)",
-                bundle.display()
-            )))
-        }
-        false => String::new(),
-    };
+    let bundle = dir.join(format!("{name}.js"));
+    std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("write bundle");
+    let js = run(Command::new("node").arg("-e").arg(format!(
+        "process.stdout.write(require({:?}).Elm.Test.main)",
+        bundle.display()
+    )));
     let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
     let binary = dir.join(name);
     generate::native::build(&program, &binary, generate::native::OptLevel::Release)
@@ -121,10 +116,10 @@ main =
 #[test]
 fn the_regex_engine_is_in_the_programs_that_name_a_regex() {
     let dir = common::test_dir("alm-native-link", "regex");
-    let (js, native, with) = both(&dir, WITH_A_REGEX, "with", true);
+    let (js, native, with) = both(&dir, WITH_A_REGEX, "with");
     assert!(js.lines().count() == 7, "unexpected JS output:\n{js}");
     assert_eq!(native, js, "with a regex, native and JS disagree");
-    let (js, native, without) = both(&dir, WITH_A_REGEX_NOT_COME_TO, "without", true);
+    let (js, native, without) = both(&dir, WITH_A_REGEX_NOT_COME_TO, "without");
     assert_eq!(js, "ABC12\nDE3");
     assert_eq!(native, js, "without a regex, native and JS disagree");
     assert!(
@@ -134,9 +129,7 @@ fn the_regex_engine_is_in_the_programs_that_name_a_regex() {
 }
 
 /// A top-level value nothing comes to is not worked out, so one that cannot
-/// be does no harm: as in the JavaScript elm generates, which leaves it out.
-/// (The JavaScript this compiler generates does not, yet, and stops on it:
-/// so this program is held to what it is known to print.)
+/// be does no harm, natively or in the JavaScript, which leaves it out.
 #[test]
 fn what_main_never_comes_to_is_not_worked_out() {
     let dir = common::test_dir("alm-native-link", "reached");
@@ -169,6 +162,7 @@ main : String
 main =
     Debug.toString used
 "##;
-    let (_, native, _) = both(&dir, source, "reached", false);
-    assert_eq!(native, "[2,4,6]");
+    let (js, native, _) = both(&dir, source, "reached");
+    assert_eq!(js, "[2,4,6]");
+    assert_eq!(native, js, "native and JS disagree");
 }

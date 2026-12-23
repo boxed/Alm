@@ -5314,6 +5314,9 @@ function _Platform_incomingPort(name, converter) {
 
 var _Platform_effectManagers = {};
 
+// A module's `command` / `subscription`. The generated code hands it the
+// manager's registration besides, which it has no use for: naming it is what
+// keeps the registration in a bundle that has the leaf.
 function _Platform_leaf(home) {
     return function (value) { return { $: 'Leaf', home: home, value: value }; };
 }
@@ -5490,10 +5493,9 @@ function _Platform_wrap(value) {
     };
 }
 
-// One compiled module's public object. elm puts the program's initializer
-// directly on it (`Elm.Main.init(...)`); alm additionally exposes every
-// top-level binding, so `init` is layered on last and a binding of that name
-// never shadows the program.
+// The entry module's public object. elm puts the program's initializer
+// directly on it (`Elm.Main.init(...)`); alm has `main` itself there besides,
+// which need not be a program.
 function _Platform_module(exports, main) {
     if (main && main.$ === 'Program') { exports.init = _Platform_wrap(main).init; }
     return exports;

@@ -321,40 +321,32 @@ fn write_preamble(out: &mut String) {
     *out = std::mem::take(&mut gen.out);
 }
 
-/// The `Elm` object the bundle publishes, built from what each module exports.
+/// The `Elm` object the bundle publishes: the entry module, which is the last
+/// (every other is one it imports), with its `main`.
+///
+/// That is what elm publishes, and it is what the rest of the bundle hangs
+/// by: `tree_shake` keeps what `Elm` comes to. Every definition of every
+/// module used to be published here, which kept all of them: a library was
+/// in the bundle whole however little of it the program used, and a
+/// top-level value nothing used was still worked out when the page loaded
+/// (so one that could not be, an unused `Debug.todo`, stopped the page where
+/// elm's bundle does not have it at all).
 fn write_tail(out: &mut String, all_exports: &[(Name, Vec<Name>)]) {
     let mut module_objects = String::new();
-    for (i, (module_name, exports)) in all_exports.iter().enumerate() {
-        if i > 0 {
-            module_objects.push_str(", ");
-        }
+    if let Some((module_name, exports)) = all_exports.last() {
         let module_var = mangle_module(module_name);
-        let mut export_fields = String::new();
-        for (j, name) in exports.iter().enumerate() {
-            if j > 0 {
-                export_fields.push_str(", ");
-            }
-            write!(
-                export_fields,
-                "'{}': _Platform_wrap({}${})",
-                name,
-                module_var,
-                sanitize(name)
-            )
-            .unwrap();
-        }
         // elm publishes a module as `{init: …}` — the program's initializer
-        // sits directly on the module object. alm exports every top-level
-        // binding besides, so `_Platform_module` layers elm's `init` on top
-        // (last, so it wins over a binding that happens to be named `init`).
+        // sits directly on the module object. alm has `main` there besides
+        // (a `main` need not be a program here: a test's is often a String),
+        // so `_Platform_module` layers elm's `init` on top.
         if exports.iter().any(|n| n.as_str() == "main") {
             write!(
                 module_objects,
-                "'{}': _Platform_module({{ {} }}, {}$main)",
-                module_name, export_fields, module_var
+                "'{}': _Platform_module({{ 'main': _Platform_wrap({}$main) }}, {}$main)",
+                module_name, module_var, module_var
             )
         } else {
-            write!(module_objects, "'{}': {{ {} }}", module_name, export_fields)
+            write!(module_objects, "'{}': {{}}", module_name)
         }
         .unwrap();
     }
@@ -1184,32 +1176,36 @@ impl Generator {
         };
         let home = module.name.as_str();
         let mv = mangle_module(&module.name);
+        // A leaf names the manager's registration, which it has no other use
+        // for: that is what keeps the registration in a bundle whose program
+        // comes to the leaf (`tree_shake`), and to either of two.
         let leaf = |out: &mut String, kind: &str| {
-            writeln!(out, "var {mv}${kind} = _Platform_leaf('{home}');").unwrap();
+            writeln!(out, "var {mv}${kind} = _Platform_leaf('{home}', {mv}$$manager);").unwrap();
         };
         // createManager(init, onEffects, onSelfMsg, cmdMap, subMap). A Sub-only
         // manager passes 0 for the absent cmdMap so the runtime's dispatch picks
         // the subs argument (matches elm's generateManagerHelp).
-        let args = match manager {
+        let (args, leaves): (String, &[&str]) = match manager {
             can::Manager::Cmd(_) => {
-                leaf(&mut self.out, "command");
-                format!("{mv}$init, {mv}$onEffects, {mv}$onSelfMsg, {mv}$cmdMap")
+                (format!("{mv}$init, {mv}$onEffects, {mv}$onSelfMsg, {mv}$cmdMap"), &["command"])
             }
             can::Manager::Sub(_) => {
-                leaf(&mut self.out, "subscription");
-                format!("{mv}$init, {mv}$onEffects, {mv}$onSelfMsg, 0, {mv}$subMap")
+                (format!("{mv}$init, {mv}$onEffects, {mv}$onSelfMsg, 0, {mv}$subMap"), &["subscription"])
             }
-            can::Manager::Fx(_, _) => {
-                leaf(&mut self.out, "command");
-                leaf(&mut self.out, "subscription");
-                format!("{mv}$init, {mv}$onEffects, {mv}$onSelfMsg, {mv}$cmdMap, {mv}$subMap")
-            }
+            can::Manager::Fx(_, _) => (
+                format!("{mv}$init, {mv}$onEffects, {mv}$onSelfMsg, {mv}$cmdMap, {mv}$subMap"),
+                &["command", "subscription"],
+            ),
         };
+        // A value name never starts with `$`, so no other global is called this.
         writeln!(
             self.out,
-            "_Platform_effectManagers['{home}'] = _Platform_createManager({args});"
+            "var {mv}$$manager = _Platform_effectManagers['{home}'] = _Platform_createManager({args});"
         )
         .unwrap();
+        for kind in leaves {
+            leaf(&mut self.out, kind);
+        }
     }
 
     // DEFINITIONS
