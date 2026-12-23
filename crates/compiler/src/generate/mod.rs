@@ -2351,6 +2351,25 @@ impl Generator {
                     call.mark(expr.region);
                     return call;
                 }
+                // `modBy 10 n`, the modulus a number above zero written there:
+                // the arithmetic, with nothing to ask about the modulus and no
+                // call. `%` takes its sign from `n`, so a modulus is added and
+                // the remainder taken again, which no branch is needed for.
+                // (Where `%` gives a zero that is negative, `modBy 2 -4`, this
+                // gives the zero an Int has; the call gave the negative one.)
+                if let (VarForeign(home, name), [modulus, n]) = (&func.value, args.as_slice()) {
+                    if home.as_str() == "Basics" && name.as_str() == "modBy" {
+                        if let Int(m) = modulus.value {
+                            if m > 0 && m < (1 << 31) {
+                                let mut out = Mapped::raw("(((");
+                                out.push(self.expr(n));
+                                out.push_str(&format!(" % {m}) + {m}) % {m})"));
+                                out.mark(expr.region);
+                                return out;
+                            }
+                        }
+                    }
+                }
                 let func_js = self.expr(func);
                 let arg_js: Vec<Mapped> = args.iter().map(|a| self.expr(a)).collect();
                 let mut out = Mapped::default();
