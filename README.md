@@ -394,7 +394,7 @@ row is bold.
 | list foldr cons 500k | 21.3 ms | 10.6 ms | **4.3 ms** | 7.1 ms |
 | list zip/unzip 300k | 61.2 ms | 33.5 ms | 27.0 ms | **9.3 ms** |
 | list sortBy 100k | 69.8 ms | 43.7 ms | 25.3 ms | **22.9 ms** |
-| list search 1k×2000 | 56.2 ms | 10.8 ms | 15.4 ms | **10.1 ms** |
+| list search 1k×2000 | 56.2 ms | 10.8 ms | **5.3 ms** | 10.1 ms |
 | list take/drop 300k | 16.1 ms | 4.3 ms | **1.81 ms** | 2.75 ms |
 | list named fns 500k | 41.7 ms | 15.8 ms | 15.5 ms | **4.4 ms** |
 | list filterMap 500k | 32.9 ms | 7.8 ms | 7.7 ms | **4.2 ms** |
@@ -404,17 +404,17 @@ row is bold.
 | Dict String 100k | 81.1 ms | 76.9 ms | 85.5 ms | **59.9 ms** |
 | Set 50k | 120.0 ms | 91.1 ms | 50.9 ms | **42.3 ms** |
 | Array 200k | 84.0 ms | 80.0 ms | 52.9 ms | **39.5 ms** |
-| interpreter d12×300 | 1.84 ms | 1.75 ms | 1.08 ms | **0.95 ms** |
+| interpreter d12×300 | 1.84 ms | 1.75 ms | **0.92 ms** | 0.95 ms |
 | records 5k×200 | 113.4 ms | 19.5 ms | **10.9 ms** | 14.7 ms |
 | closures 300k | 53.9 ms | 51.7 ms | 57.5 ms | **26.9 ms** |
-| Maybe/Result 500k | 38.5 ms | **15.6 ms** | 41.3 ms | 27.8 ms |
+| Maybe/Result 500k | 38.5 ms | 15.6 ms | 7.5 ms | **3.5 ms** |
 | update loop 200k | 76.8 ms | 15.3 ms | **10.9 ms** | 11.9 ms |
 | Json 20k | 37.0 ms | 28.1 ms | 27.7 ms | **21.7 ms** |
 | queens 9 | 2.01 ms | 0.94 ms | 1.47 ms | **0.83 ms** |
 
 Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (1.93x as a
-geometric mean), its wasm-gc on 30 (2.68x) and its native code on all of them
-(3.29x).
+geometric mean), its wasm-gc on 31 (2.92x) and its native code on all of them
+(3.49x).
 A native figure is the time of the whole program less that of one that does
 nothing, both the least of a dozen runs and, for a program of a few
 milliseconds, of fifty with the two run turn about: against a floor taken
@@ -442,7 +442,7 @@ million elements it returns where elm's overflows. `list recursion` is that
 a tenth slower on wasm-gc.
 
 The last twelve rows are what a program does when it is not walking a list, and
-there the gap is narrower (1.7x on JavaScript, 1.9x on wasm-gc, 2.3x in native
+there the gap is narrower (1.7x on JavaScript, 2.2x on wasm-gc, 2.8x in native
 code). Records are where it is widest: a record update is an object spread on
 JavaScript, where elm copies the fields in a loop, and a struct copy on
 wasm-gc, which is most of `records` and of `update loop` (a model, a message,
@@ -506,9 +506,25 @@ kernels that call a function on every element (`map`, `filter`, `any`,
 those that compare (`member`, `maximum`) compare two Ints as the words they
 are: `list search` went from 19.9 ms to 10.3 and `list map` from 3.5 to 2.4.
 
-Native code still trails alm's own JavaScript on `Maybe/Result`, where it
-takes twice as long, and by a little on `Dict` and `list recursion`: a `Just`
-is a value of 56 bytes whatever it holds, made by the library.
+Then `Maybe` and `Result`. A chain like
+`half i |> Maybe.andThen half |> Maybe.map f |> Maybe.withDefault 0` made a
+`Just` at every stage for the next stage to take apart, through a call of the
+library for each. Outside JavaScript, each of those functions (and
+`Result.mapError`, `Maybe.map2`, `Tuple.mapBoth` and their like) is now written
+as the `case` it is; a `case` whose subject is another `case` moves into that
+one's branches, where what it asks about is there to see; and a small function
+that makes what it gives (`half`, a validator that gives `Ok` or `Err`, a
+function that gives a pair) is written out where a `case` takes its result
+apart. What is left of the chain is its tests and its arithmetic, and nothing
+is allocated: `Maybe/Result` went from 41.3 ms to 7.5 on wasm-gc and from
+27.8 ms to 3.5 in native code. An argument is still worked out when Elm would
+work it out, a crash included, and a branch is only written twice where it is
+small. On wasm-gc, `List.any` and `List.all` with the function written at the
+call are a loop there, as `map`, `filter` and the folds were: `list search`
+went from 15.4 ms to 5.3.
+
+Native code still trails alm's own JavaScript by a little on `Dict` and
+`list recursion`.
 
 Each figure comes from a process of its own, started with a heap that has held
 a couple of million objects. That last part is for elm's benefit: in a process
