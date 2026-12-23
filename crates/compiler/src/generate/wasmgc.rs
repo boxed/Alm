@@ -909,12 +909,15 @@ enum DSink {
     Val,
     Tail,
     Scalar(Rep),
+    /// Not a tail position: the body leaves an unboxed value of `Rep`, for
+    /// whatever takes it from the stack.
+    Arg(Rep),
 }
 
 /// The wasm result type a decision tree's merge block carries under `sink`.
 fn dsink_result(sink: DSink) -> ValType {
     match sink {
-        DSink::Scalar(rep) => rep_valtype(rep),
+        DSink::Scalar(rep) | DSink::Arg(rep) => rep_valtype(rep),
         DSink::Val | DSink::Tail => eqref(),
     }
 }
@@ -22859,6 +22862,93 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// An `if`, a `case` or a `let` whose value is wanted as the number it is:
+    /// each arm leaves it so, where emitted as a value each would make an
+    /// `Int` or a `Float` of its number for it to be read back out of at
+    /// once. Says whether `e` was one of the three, and so emitted.
+    /// (`emit_tail_scalar` is this for what a function returns.)
+    fn emit_arms_rep(
+        &mut self,
+        e: &TypedExpr,
+        rep: Rep,
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<bool, String> {
+        match &e.kind {
+            TypedKind::If(branches, otherwise) => self.emit_if_rep(branches, otherwise, rep, ctx, f)?,
+            TypedKind::Let(decls, body) => {
+                let mark = ctx.scope.len();
+                self.emit_decls_in_dep_order(decls, ctx, f)?;
+                self.emit_arg_rep(body, rep, ctx, f)?;
+                ctx.scope.truncate(mark);
+            }
+            TypedKind::Case(scrut, branches) => {
+                let s = self.emit_scrutinee(scrut, branches, ctx, f)?;
+                if case_opt() && branches.iter().all(|(p, _)| !pattern_has_list(p)) {
+                    let patterns: Vec<can::Pattern> = branches.iter().map(|(p, _)| p.clone()).collect();
+                    if let Some(tree) = crate::decision::compile(&patterns) {
+                        self.emit_decision(&tree, s, branches, Some(&scrut.tipe), DSink::Arg(rep), ctx, f)?;
+                        return Ok(true);
+                    }
+                }
+                self.emit_branches_rep(branches, s, Some(&scrut.tipe), rep, ctx, f)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn emit_if_rep(
+        &mut self,
+        branches: &[(TypedExpr, TypedExpr)],
+        otherwise: &TypedExpr,
+        rep: Rep,
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<(), String> {
+        match branches.split_first() {
+            None => self.emit_arg_rep(otherwise, rep, ctx, f),
+            Some(((cond, then), rest)) => {
+                self.emit_bool(cond, ctx, f)?;
+                f.instruction(&Instruction::If(BlockType::Result(rep_valtype(rep))));
+                self.emit_arg_rep(then, rep, ctx, f)?;
+                f.instruction(&Instruction::Else);
+                self.emit_if_rep(rest, otherwise, rep, ctx, f)?;
+                f.instruction(&Instruction::End);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_branches_rep(
+        &mut self,
+        branches: &[(can::Pattern, TypedExpr)],
+        s: u32,
+        scrut_ty: Option<&can::Type>,
+        rep: Rep,
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<(), String> {
+        match branches.split_first() {
+            None => {
+                f.instruction(&Instruction::Unreachable);
+                Ok(())
+            }
+            Some(((pat, body), rest)) => {
+                self.emit_test(pat, s, scrut_ty, ctx, f)?;
+                f.instruction(&Instruction::If(BlockType::Result(rep_valtype(rep))));
+                let mark = ctx.scope.len();
+                self.bind_pat(pat, s, scrut_ty, ctx, f)?;
+                self.emit_arg_rep(body, rep, ctx, f)?;
+                ctx.scope.truncate(mark);
+                f.instruction(&Instruction::Else);
+                self.emit_branches_rep(rest, s, scrut_ty, rep, ctx, f)?;
+                f.instruction(&Instruction::End);
+                Ok(())
+            }
+        }
+    }
+
     /// Box an on-stack unboxed value of `rep` into an eqref.
     fn box_rep(&self, rep: Rep, ctx: &FnCtx, f: &mut Function) {
         match rep {
@@ -22915,9 +23005,7 @@ impl<'a> Codegen<'a> {
                 self.emit_if_tail_scalar(branches, otherwise, rep, ctx, f)
             }
             TypedKind::Case(scrut, branches) => {
-                let s = ctx.bind("$scrut");
-                self.emit_expr(scrut, ctx, f)?;
-                f.instruction(&Instruction::LocalSet(s));
+                let s = self.emit_scrutinee(scrut, branches, ctx, f)?;
                 if case_opt()
                     && branches.iter().all(|(p, _)| !pattern_has_list(p))
                 {
@@ -23245,7 +23333,7 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::I64Const(0));
                 self.emit_i64(x, ctx, f)?;
                 f.instruction(&Instruction::I64Sub);
-                f.instruction(&Instruction::Call(self.box_int_idx));
+                self.emit_box_int_inline(ctx, f);
             }
             TypedKind::Binop(op, _, _, l, r) => self.emit_binop(op.as_str(), l, r, ctx, f)?,
             TypedKind::If(branches, otherwise) => self.emit_if(branches, otherwise, ctx, f)?,
@@ -23289,6 +23377,19 @@ impl<'a> Codegen<'a> {
                     self.emit_interned_closure(idx, arity, f);
                 }
             }
+            // `modBy 17 i` where it is wanted as a value (in a tuple, say):
+            // worked out as the numbers are, as where it is wanted as a number,
+            // and made an `Int` of once. The runtime's `modby` takes two `Int`s
+            // apart and makes a third, through three calls.
+            TypedKind::Call(func, args)
+                if args.len() == 2
+                    && matches!(&func.kind, TypedKind::Foreign(module, name)
+                        if module.as_str() == "Basics" && matches!(name.as_str(), "modBy" | "remainderBy"))
+                    && matches!(args[0].kind, TypedKind::Int(_) | TypedKind::Local(_)) =>
+            {
+                self.emit_i64(e, ctx, f)?;
+                self.emit_box_int_inline(ctx, f);
+            }
             TypedKind::Call(func, args) => self.emit_call(func, args, ctx, f)?,
             other => return Err(format!("wasmgc: unsupported expression {other:?}")),
         }
@@ -23297,6 +23398,9 @@ impl<'a> Codegen<'a> {
 
     /// Emit an `Int`-typed expression, leaving an unboxed `i64`.
     fn emit_i64(&mut self, e: &TypedExpr, ctx: &mut FnCtx, f: &mut Function) -> Result<(), String> {
+        if self.emit_arms_rep(e, Rep::I64, ctx, f)? {
+            return Ok(());
+        }
         // Literal operand: emit the raw i64, skipping a pointless box→unbox.
         if let TypedKind::Int(n) = &e.kind {
             f.instruction(&Instruction::I64Const(*n));
@@ -23586,6 +23690,9 @@ impl<'a> Codegen<'a> {
 
     /// Emit a `Float`-typed expression, leaving an unboxed `f64`.
     fn emit_f64(&mut self, e: &TypedExpr, ctx: &mut FnCtx, f: &mut Function) -> Result<(), String> {
+        if self.emit_arms_rep(e, Rep::F64, ctx, f)? {
+            return Ok(());
+        }
         // A specialized-function parameter is already held as a raw f64.
         if let TypedKind::Local(name) = &e.kind {
             if let Some(idx) = ctx.lookup(name.as_str()) {
@@ -24401,9 +24508,7 @@ impl<'a> Codegen<'a> {
         match &e.kind {
             TypedKind::If(branches, otherwise) => self.emit_if_tail(branches, otherwise, ctx, f),
             TypedKind::Case(scrut, branches) => {
-                let s = ctx.bind("$scrut");
-                self.emit_expr(scrut, ctx, f)?;
-                f.instruction(&Instruction::LocalSet(s));
+                let s = self.emit_scrutinee(scrut, branches, ctx, f)?;
                 if case_opt()
                     && branches.iter().all(|(p, _)| !pattern_has_list(p))
                 {
@@ -30222,9 +30327,7 @@ impl<'a> Codegen<'a> {
         ctx: &mut FnCtx,
         f: &mut Function,
     ) -> Result<(), String> {
-        let s = ctx.bind("$scrut");
-        self.emit_expr(scrut, ctx, f)?;
-        f.instruction(&Instruction::LocalSet(s));
+        let s = self.emit_scrutinee(scrut, branches, ctx, f)?;
         // `ALM_NO_CASE_OPT=1` forces the sequential path (jump tables + decision
         // trees off) — a safety switch and the benchmark baseline.
         if case_opt() {
@@ -30256,6 +30359,7 @@ impl<'a> Codegen<'a> {
             DSink::Val => self.emit_expr(body, ctx, f),
             DSink::Tail => self.emit_tail(body, ctx, f),
             DSink::Scalar(rep) => self.emit_tail_scalar(body, rep, ctx, f),
+            DSink::Arg(rep) => self.emit_arg_rep(body, rep, ctx, f),
         }
     }
 
@@ -30385,7 +30489,7 @@ impl<'a> Codegen<'a> {
             let nl = ctx.bind("$dt");
             match step {
                 Step::Arg(i) => self.load_ctor_arg(cur, *i, f),
-                Step::Elem(i) => self.load_arr(cur, *i, f),
+                Step::Elem(i) => self.load_item(cur, *i, ctx, f),
                 other => return Err(format!("wasmgc: decision path step {other:?} unsupported")),
             }
             f.instruction(&Instruction::LocalSet(nl));
@@ -30747,7 +30851,7 @@ impl<'a> Codegen<'a> {
                 for (i, ep) in elems.iter().enumerate() {
                     if non_trivial(ep) {
                         let sub = ctx.bind("$t");
-                        self.load_arr(s, i as u32, f);
+                        self.load_item(s, i as u32, ctx, f);
                         f.instruction(&Instruction::LocalSet(sub));
                         let ty = elem_tys.get(i).copied().flatten();
                         self.emit_test(ep, sub, ty, ctx, f)?;
@@ -30898,7 +31002,7 @@ impl<'a> Codegen<'a> {
                 elems.extend(rest.iter());
                 for (i, ep) in elems.iter().enumerate() {
                     let sub = ctx.bind("$bt");
-                    self.load_arr(s, i as u32, f);
+                    self.load_item(s, i as u32, ctx, f);
                     f.instruction(&Instruction::LocalSet(sub));
                     self.bind_pat(ep, sub, elem_tys.get(i).copied().flatten(), ctx, f)?;
                 }
@@ -31038,6 +31142,55 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Const(i as i32));
         f.instruction(&Instruction::ArrayGet(T_ARR));
     }
+
+    /// An item of the tuple in local `s`, for a pattern: read out of the
+    /// tuple, or, the tuple being one `emit_scrutinee` never made, the local
+    /// the item is in.
+    fn load_item(&self, s: u32, i: u32, ctx: &FnCtx, f: &mut Function) {
+        match ctx.apart.get(&s) {
+            Some(items) => {
+                f.instruction(&Instruction::LocalGet(items[i as usize]));
+            }
+            None => self.load_arr(s, i, f),
+        }
+    }
+
+    /// The subject of a `case`, in the local this gives.
+    ///
+    /// A pair or a triple written there, `case ( a, b ) of`, is made only to
+    /// be taken apart by the branches' patterns. Where every branch does take
+    /// it apart (none names the whole of it) it is not made: each item goes
+    /// to a local of its own, which is where `load_item` finds it, and the
+    /// local given holds nothing. `ALM_NO_FUSE` has it made as it was.
+    fn emit_scrutinee(
+        &mut self,
+        scrut: &TypedExpr,
+        branches: &[(can::Pattern, TypedExpr)],
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<u32, String> {
+        let s = ctx.bind("$scrut");
+        if let TypedKind::Tuple(first, second, third) = &scrut.kind {
+            let apart = crate::ir::fuse::enabled()
+                && branches
+                    .iter()
+                    .all(|(p, _)| matches!(p.value, can::Pattern_::Tuple(..) | can::Pattern_::Anything));
+            if apart {
+                let mut items = Vec::with_capacity(3);
+                for item in [&**first, &**second].into_iter().chain(third.iter().map(|third| &**third)) {
+                    self.emit_expr(item, ctx, f)?;
+                    let slot = ctx.bind("$item");
+                    f.instruction(&Instruction::LocalSet(slot));
+                    items.push(slot);
+                }
+                ctx.apart.insert(s, items);
+                return Ok(s);
+            }
+        }
+        self.emit_expr(scrut, ctx, f)?;
+        f.instruction(&Instruction::LocalSet(s));
+        Ok(s)
+    }
 }
 
 /// A recursive local function currently being emitted: inside its own lifted
@@ -31075,6 +31228,9 @@ struct FnCtx {
     /// no pool (non-specialized function) — scalar lets stay boxed.
     i64_pool_next: u32,
     f64_pool_next: u32,
+    /// The tuples that were never made (`emit_scrutinee`): the local each
+    /// would have been in, and the locals its items are in.
+    apart: HashMap<u32, Vec<u32>>,
 }
 
 impl FnCtx {
@@ -31089,6 +31245,7 @@ impl FnCtx {
             local_rep: HashMap::default(),
             i64_pool_next: u32::MAX,
             f64_pool_next: u32::MAX,
+            apart: HashMap::default(),
         }
     }
     fn lookup(&self, name: &str) -> Option<u32> {
@@ -31218,7 +31375,10 @@ fn count_bindings(e: &TypedExpr) -> u32 {
             // 1 for the scrutinee local, then per branch reserve enough for the
             // bound vars AND the extraction temporaries used by test/bind
             // (`pat_size` over-approximates both).
-            1 + count_bindings(scrut)
+            // 3 more for the items of a tuple that is not made (`emit_scrutinee`).
+            let items = if matches!(scrut.kind, Tuple(..)) { 3 } else { 0 };
+            1 + items
+                + count_bindings(scrut)
                 + branches
                     .iter()
                     .map(|(p, b)| 2 * pat_size(p) + count_bindings(b))
