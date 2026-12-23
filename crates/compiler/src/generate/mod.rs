@@ -331,9 +331,30 @@ fn write_preamble(out: &mut String) {
 /// top-level value nothing used was still worked out when the page loaded
 /// (so one that could not be, an unused `Debug.todo`, stopped the page where
 /// elm's bundle does not have it at all).
+///
+/// `ALM_KEEP_UNREACHED` publishes every definition of every module as before,
+/// `Elm.Module.name`, for something that is to call one from outside: the
+/// benchmarks call each workload's `bench` that way.
 fn write_tail(out: &mut String, all_exports: &[(Name, Vec<Name>)]) {
     let mut module_objects = String::new();
-    if let Some((module_name, exports)) = all_exports.last() {
+    if std::env::var_os("ALM_KEEP_UNREACHED").is_some() {
+        for (module_name, exports) in all_exports {
+            if !module_objects.is_empty() {
+                module_objects.push_str(", ");
+            }
+            let module_var = mangle_module(module_name);
+            let fields: Vec<String> = exports
+                .iter()
+                .map(|name| format!("'{}': _Platform_wrap({}${})", name, module_var, sanitize(name)))
+                .collect();
+            if exports.iter().any(|n| n.as_str() == "main") {
+                write!(module_objects, "'{}': _Platform_module({{ {} }}, {}$main)", module_name, fields.join(", "), module_var)
+            } else {
+                write!(module_objects, "'{}': {{ {} }}", module_name, fields.join(", "))
+            }
+            .unwrap();
+        }
+    } else if let Some((module_name, exports)) = all_exports.last() {
         let module_var = mangle_module(module_name);
         // elm publishes a module as `{init: …}` — the program's initializer
         // sits directly on the module object. alm has `main` there besides

@@ -9,7 +9,9 @@ for f in src/*.elm; do
     m=$(basename "$f" .elm)
     [ "$m" = "ElmBench" ] && continue   # elm-only harness, not an alm workload
     echo "building $m ..."
-    "$ALM" make "$f" --target=js           --output="build/$m.js"     >/dev/null
+    # A bundle publishes its `main` and nothing else; the runner calls `bench`,
+    # which this has it publish besides.
+    ALM_KEEP_UNREACHED=1 "$ALM" make "$f" --target=js --output="build/$m.js" >/dev/null
     "$ALM" make "$f" --target=wasm-gc      --output="build/$m.wasm"   >/dev/null
     # alm's native backend as it ships: the uniform boxed one. The unboxed,
     # monomorphized backend earlier figures were taken with was
