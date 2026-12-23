@@ -915,6 +915,19 @@ fn mutual_let_recursion_capture() {
     );
 }
 
+// A constructor with some of its arguments is a function of the rest, and
+// not the value with fewer.
+#[test]
+fn constructor_with_some_of_its_arguments() {
+    assert_str_prog(
+        "ctor_partial",
+        "module Test exposing (main)\n\n\
+         type Shape = Square Int Int | Box Int Int Int\n\n\
+         main : String\n\
+         main =\n    Debug.toString ( List.map (Square 2) [ 3, 4 ], Maybe.map (Box 1 2) (Just 3), (Box 1) 2 3 )\n",
+    );
+}
+
 // Maybe.map4 / map5 (all-Just and a Nothing short-circuit).
 #[test]
 fn maybe_map4_5() {

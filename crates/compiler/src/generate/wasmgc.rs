@@ -24304,6 +24304,17 @@ impl<'a> Codegen<'a> {
                 // (shouldn't be applied, but be safe)
                 return self.emit_expr(func, ctx, f);
             }
+            // `Square 2`, of a `Square Int Int`: not a value yet but a
+            // function of what is missing. The constructor as a function,
+            // given the arguments there are.
+            if args.len() < ctor.arity as usize {
+                self.emit_expr(func, ctx, f)?;
+                for a in args {
+                    self.emit_expr(a, ctx, f)?;
+                    f.instruction(&Instruction::Call(self.apply1_idx));
+                }
+                return Ok(());
+            }
             return self.emit_ctor(ctor.index, args, ctx, f);
         }
         if let TypedKind::Foreign(module, name) = &func.kind {
