@@ -31,7 +31,7 @@
 //! not there to see (a default that is a call, the second `Maybe` of a
 //! `map2`) is named by a `let` in front of the `case`.
 //!
-//! `ALM_NO_FUSE` turns it off.
+//! `ALM_NO_CASE_FUSE` turns it off.
 //!
 //! [`fuse`]: super::fuse
 

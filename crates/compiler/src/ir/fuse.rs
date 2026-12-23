@@ -26,7 +26,7 @@
 //!
 //! An outer branch may be written out more than once that way (the `0`
 //! above), so it is only done where each branch that is copied is small:
-//! see [`SMALL`]. `ALM_NO_FUSE` turns this and the expansion in lowering off.
+//! see [`SMALL`]. `ALM_NO_CASE_FUSE` turns this and the expansion in lowering off.
 
 use std::collections::HashMap;
 
@@ -42,8 +42,10 @@ const MAKER: usize = 40;
 /// How many calls are written out in one definition, at most.
 const OPENED: usize = 64;
 
+/// (Not `ALM_NO_FUSE`: that one is the wasm-gc code generator's, for the
+/// loops it makes of `List.map` and its like.)
 pub fn enabled() -> bool {
-    std::env::var_os("ALM_NO_FUSE").is_none()
+    std::env::var_os("ALM_NO_CASE_FUSE").is_none()
 }
 
 /// Fuse every `case` of a `case` in the program.

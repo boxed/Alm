@@ -31161,7 +31161,7 @@ impl<'a> Codegen<'a> {
     /// be taken apart by the branches' patterns. Where every branch does take
     /// it apart (none names the whole of it) it is not made: each item goes
     /// to a local of its own, which is where `load_item` finds it, and the
-    /// local given holds nothing. `ALM_NO_FUSE` has it made as it was.
+    /// local given holds nothing. `ALM_NO_CASE_FUSE` has it made as it was.
     fn emit_scrutinee(
         &mut self,
         scrut: &TypedExpr,
