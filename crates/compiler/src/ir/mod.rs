@@ -96,6 +96,72 @@ pub struct Program {
     pub main: Option<String>,
 }
 
+impl Program {
+    /// The program without what it never comes to: the functions and the
+    /// top-level values that `main` does not mention, nor anything `main`
+    /// mentions, and so on. What a program imports is mostly more than it
+    /// uses (a library is imported whole and used in part), and what is
+    /// dropped here is neither compiled nor linked, nor worked out when the
+    /// program starts.
+    ///
+    /// An effect manager's registration (`$manager$...`) is where the
+    /// runtime gets the manager's functions from, so it is a start too. A
+    /// program without a `main` is left as it is.
+    ///
+    /// A top-level value nothing mentions is not worked out, then, and one
+    /// that would crash does not: as in the JavaScript elm generates, which
+    /// leaves the same definitions out. `ALM_KEEP_UNREACHED` keeps all.
+    pub fn reached(mut self) -> Program {
+        let Some(main) = self.main.clone() else { return self };
+        if std::env::var_os("ALM_KEEP_UNREACHED").is_some() {
+            return self;
+        }
+        fn mentioned<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
+            match expr {
+                Expr::Closure { function, .. } | Expr::CallDirect { function, .. } => found.push(function),
+                Expr::GlobalValue(name) => found.push(name),
+                _ => {}
+            }
+            for child in expr.children() {
+                mentioned(child, found);
+            }
+        }
+        let (functions, values) = {
+            let bodies: std::collections::HashMap<&str, (bool, usize, &Expr)> = self
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(at, function)| (function.name.as_str(), (true, at, &function.body)))
+                .chain(
+                    self.values
+                        .iter()
+                        .enumerate()
+                        .map(|(at, value)| (value.name.as_str(), (false, at, &value.body))),
+                )
+                .collect();
+            let mut functions = vec![false; self.functions.len()];
+            let mut values = vec![false; self.values.len()];
+            let mut found: Vec<&str> = vec![main.as_str()];
+            found.extend(
+                self.values.iter().map(|value| value.name.as_str()).filter(|name| name.starts_with("$manager$")),
+            );
+            while let Some(name) = found.pop() {
+                let Some(&(function, at, body)) = bodies.get(name) else { continue };
+                let seen = if function { &mut functions[at] } else { &mut values[at] };
+                if !std::mem::replace(seen, true) {
+                    mentioned(body, &mut found);
+                }
+            }
+            (functions, values)
+        };
+        let mut keep = functions.into_iter();
+        self.functions.retain(|_| keep.next().unwrap());
+        let mut keep = values.into_iter();
+        self.values.retain(|_| keep.next().unwrap());
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Function {
     pub name: String,

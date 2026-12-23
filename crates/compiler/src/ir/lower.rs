@@ -226,6 +226,7 @@ pub fn lower_project_typed(modules: &[can::Module], types: &HashMap<Name, NodeTy
         values: lowerer.values,
         main,
     }
+    .reached()
 }
 
 fn group_defs(group: &can::DeclGroup) -> &[can::Def] {
