@@ -77,11 +77,10 @@ pub fn build(program: &Program, output: &Path, opt: OptLevel) -> Result<(), Stri
     build_keeping(program, output, opt, None)
 }
 
-/// `build`, with a directory that outlives the build for the files every
-/// program is linked with (see `link_inputs`).
-///
-/// A program of any size is generated, optimized and compiled as several
-/// objects at once: see `emit_units`.
+/// `build`, with a directory that outlives the build: for the files every
+/// program is linked with (see `link_inputs`), and for the objects of the
+/// program itself, each kept for as long as the code it was compiled from
+/// stays as it is (see `emit_units`).
 pub fn build_keeping(
     program: &Program,
     output: &Path,
@@ -99,22 +98,26 @@ pub fn build_keeping(
     // `output`. Remove it when the build ends, on success or error, so
     // repeated builds don't accumulate ~7MB apiece. ALM_DUMP_IR keeps it so the
     // dumped `program.ll` (and the rest) survive for inspection.
-    let _cleanup = BuildDirGuard {
-        dir: build_dir.clone(),
-        keep: std::env::var_os("ALM_DUMP_IR").is_some()
-            || std::env::var_os("ALM_DUMP_IR_PRE").is_some(),
-    };
+    let dumps = std::env::var_os("ALM_DUMP_IR").is_some() || std::env::var_os("ALM_DUMP_IR_PRE").is_some();
+    let _cleanup = BuildDirGuard { dir: build_dir.clone(), keep: dumps };
 
     // With the runtime's bitcode merged in (`ALM_MERGE_RUNTIME`) there is
     // one module, the program and the runtime, and it stays whole.
     let merge_runtime = std::env::var("ALM_MERGE_RUNTIME").is_ok();
     let plan = Plan::of(program, merge_runtime);
     stages.done("plan");
-    let objects = if plan.units > 1 {
-        emit_units(program, &plan, opt, &build_dir, &mut stages)?
+    let objects = if !plan.units.is_empty() {
+        // A build that is asked what it generated generates it.
+        let objects = if dumps { None } else { kept.and_then(|kept| Kept::at(kept, opt)) };
+        let emitted = emit_units(program, &plan, opt, &build_dir, objects.as_ref(), &mut stages)?;
+        if let Some(objects) = &objects {
+            objects.tidy(&emitted);
+            stages.done("tidy");
+        }
+        emitted
     } else {
         let context = Context::create();
-        let mut cg = Codegen::new(&context, 0, 1);
+        let mut cg = Codegen::new(&context, false);
         cg.emit_program(program, &plan);
         stages.done("emit");
         cg.module
@@ -394,15 +397,15 @@ fn host_machine(opt: OptLevel) -> Result<(inkwell::targets::TargetTriple, Target
     Ok((triple, machine))
 }
 
-/// How much of a program, by `weight`, an object has at least: below this,
-/// what a thread spends on setting itself up (a module of its own, with
-/// everything declared that the others define) is more than it saves.
-const UNIT_FLOOR: usize = 1_500;
-
-/// The most objects a program is divided in. How many depends on the program
-/// and on nothing else, so that it is built the same on any machine; how many
-/// are worked on at once is up to the machine (`job_threads`).
-const UNIT_MOST: usize = 8;
+/// About how much of a program, by `weight`, goes in one object. A program
+/// of less than two of these is one module.
+///
+/// It is small next to a program, and so there are many objects to one: that
+/// is what an object kept from the last build is worth (`emit_units`), since
+/// a change is then a small part of the program to compile again. A build
+/// from nothing pays for it with what each object costs to set up, a few
+/// milliseconds.
+const UNIT_WEIGHT: usize = 1_500;
 
 /// How much there is of an expression: the expressions it is made of, one
 /// by one. It is what a program is shared out between objects by, so all it
@@ -411,28 +414,76 @@ fn weight(expr: &Expr) -> usize {
     1 + expr.children().into_iter().map(weight).sum::<usize>()
 }
 
+/// Which of a function's parameters its second way in takes as doubles
+/// (`Codegen::emit_function`), if it has one: it does arithmetic on a
+/// parameter that is a Float.
+fn doubles_of(function: &Function) -> Option<Vec<bool>> {
+    let doubles: Vec<bool> = function
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            i >= function.captures && function.floats.contains(name) && used_as_float(&function.body, name)
+        })
+        .collect();
+    doubles.contains(&true).then_some(doubles)
+}
+
+/// One of the objects of a program: a run of its functions, and of the
+/// functions that work out its top-level values.
+struct Unit {
+    /// The name of the first thing in it, which no other object has.
+    name: String,
+    functions: std::ops::Range<usize>,
+    values: std::ops::Range<usize>,
+    weight: usize,
+}
+
 /// Which object each part of a program goes in: every function, and the
 /// function that works out each top-level value. The parts are taken in the
-/// order the program has them, a run of them to each object, the runs about
-/// the same `weight`.
+/// order the program has them, a run of them to each object.
 ///
 /// It is decided here, before any code is generated, because each object is
 /// generated by the thread that goes on to optimize and compile it
 /// (`emit_units`): that thread has to know what is its own.
-struct Plan {
-    units: usize,
+///
+/// Where one run ends and the next begins is up to what is there, and not to
+/// how much came before it: after a top-level definition (and the lambdas
+/// and local functions lifted out of it, which precede it and carry its
+/// name) whose name hashes to less than its weight, out of a number that
+/// makes that once in `UNIT_WEIGHT` or so. So a change to one definition
+/// moves the ends of its own object at most, and every other object is what
+/// it was the last time: which is what lets them be kept. (Runs of equal
+/// weight, which this used to make, all move when any one function grows.)
+struct Plan<'a> {
+    /// None for a program that is one module.
+    units: Vec<Unit>,
     /// The `weight` of the whole program.
     weight: usize,
-    /// The object of each of `Program::functions`.
-    functions: Vec<usize>,
-    /// The object of the initializer of each of `Program::values`.
-    values: Vec<usize>,
+    /// `doubles_of` each of `Program::functions` (`ALM_NO_FLOAT_ENTRY`:
+    /// none has any).
+    doubles: Vec<Option<Vec<bool>>>,
+    /// Where in `Program::functions` the function of a name is.
+    index: HashMap<&'a str, usize>,
 }
 
-impl Plan {
+impl<'a> Plan<'a> {
     /// `whole`: the program is to be one object whatever its size.
-    /// `ALM_NATIVE_UNITS` sets the number of objects (`1`: one).
-    fn of(program: &Program, whole: bool) -> Plan {
+    /// `ALM_NATIVE_UNITS=n` asks for about `n` objects (`1`: one module).
+    fn of(program: &'a Program, whole: bool) -> Plan<'a> {
+        let float_entry = std::env::var_os("ALM_NO_FLOAT_ENTRY").is_none();
+        let doubles = program
+            .functions
+            .iter()
+            .map(|function| if float_entry { doubles_of(function) } else { None })
+            .collect();
+        let index = program
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(at, function)| (function.name.as_str(), at))
+            .collect();
+        let functions = program.functions.len();
         let weights: Vec<usize> = program
             .functions
             .iter()
@@ -440,28 +491,222 @@ impl Plan {
             .chain(program.values.iter().map(|value| weight(&value.body)))
             .collect();
         let total: usize = weights.iter().sum();
-        let units = std::env::var("ALM_NATIVE_UNITS")
+        let mut plan = Plan { units: Vec::new(), weight: total, doubles, index };
+        let wanted = std::env::var("ALM_NATIVE_UNITS")
             .ok()
             .and_then(|text| text.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| (total / UNIT_FLOOR).clamp(1, UNIT_MOST))
-            .min(weights.len().max(1));
-        let units = if whole { 1 } else { units };
-        let share = total / units + 1;
-        let (mut unit, mut filled) = (0, 0);
-        let mut owner: Vec<usize> = weights
-            .iter()
-            .map(|weight| {
-                if filled >= share && unit + 1 < units {
-                    unit += 1;
-                    filled = 0;
+            .filter(|&n| n > 0);
+        let target = match wanted {
+            Some(n) => (total / n).max(1),
+            None => UNIT_WEIGHT,
+        };
+        if whole || wanted == Some(1) || total < 2 * target {
+            return plan;
+        }
+
+        // The definitions, each with what was lifted out of it: a function's
+        // lambdas and local functions come before it, and their names are its
+        // name and more.
+        let lifted_from = |name: &str, root: &str| {
+            name.len() > root.len() && name.starts_with(root) && name.as_bytes()[root.len()] == b'$'
+        };
+        let mut groups: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+        let mut end = functions;
+        while end > 0 {
+            let root = program.functions[end - 1].name.as_str();
+            let mut start = end - 1;
+            while start > 0 && lifted_from(&program.functions[start - 1].name, root) {
+                start -= 1;
+            }
+            groups.push((start..end, root));
+            end = start;
+        }
+        groups.reverse();
+        groups.extend(
+            program.values.iter().enumerate().map(|(at, value)| (functions + at..functions + at + 1, value.name.as_str())),
+        );
+
+        let (least, most) = (target / 2, target * 2);
+        let cut = |plan: &mut Plan<'a>, items: std::ops::Range<usize>, weight: usize| {
+            let name = match items.start < functions {
+                true => program.functions[items.start].name.clone(),
+                false => program.values[items.start - functions].name.clone(),
+            };
+            plan.units.push(Unit {
+                name,
+                functions: items.start.min(functions)..items.end.min(functions),
+                values: items.start.max(functions) - functions..items.end.max(functions) - functions,
+                weight,
+            });
+        };
+        let (mut start, mut filled) = (0, 0);
+        for (items, root) in groups {
+            let weight: usize = weights[items.clone()].iter().sum();
+            filled += weight;
+            let chosen = crate::cache::hash_str(root) % ((target - least).max(1) as u64) < weight as u64;
+            if filled >= most || (filled >= least && chosen) {
+                cut(&mut plan, start..items.end, filled);
+                (start, filled) = (items.end, 0);
+            }
+        }
+        if start < weights.len() {
+            cut(&mut plan, start..weights.len(), filled);
+        }
+        if plan.units.len() < 2 {
+            plan.units.clear();
+        }
+        plan
+    }
+}
+
+/// The functions and the top-level values an expression names, of this
+/// program's: what a module that holds the expression has to declare, and
+/// what its object is compiled against.
+#[derive(Default)]
+struct Mentions<'a> {
+    functions: std::collections::BTreeSet<&'a str>,
+    values: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> Mentions<'a> {
+    fn of(program: &'a Program, unit: &Unit) -> Mentions<'a> {
+        let mut mentions = Mentions::default();
+        for function in &program.functions[unit.functions.clone()] {
+            mentions.add(&function.body);
+        }
+        for value in &program.values[unit.values.clone()] {
+            mentions.add(&value.body);
+        }
+        mentions
+    }
+
+    fn add(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Closure { function, .. } | Expr::CallDirect { function, .. } => {
+                self.functions.insert(function);
+            }
+            Expr::GlobalValue(name) => {
+                self.values.insert(name);
+            }
+            _ => {}
+        }
+        for child in expr.children() {
+            self.add(child);
+        }
+    }
+}
+
+/// Where the objects of a project's programs are kept from one build to the
+/// next, each under a number that is all it was compiled from (`Kept::key`).
+struct Kept {
+    dir: PathBuf,
+    /// What every object here depends on: this compiler, the level of
+    /// optimization, the machine, and every switch in the environment.
+    base: u64,
+}
+
+/// How much of what `Kept` holds that the build did not use is left there:
+/// what the last few changes replaced, for when one of them is undone, or
+/// another program of the project is built.
+const KEPT_UNUSED: u64 = 64 << 20;
+
+impl Kept {
+    fn at(kept: &Path, opt: OptLevel) -> Option<Kept> {
+        let dir = kept.join(env!("ALM_LINK_INPUTS_ID")).join("objects");
+        std::fs::create_dir_all(&dir).ok()?;
+        let cpu = TargetMachine::get_host_cpu_name();
+        let features = TargetMachine::get_host_cpu_features();
+        let level = match opt {
+            OptLevel::Debug => "debug",
+            OptLevel::Release => "release",
+        };
+        let base = crate::cache::fingerprint(&[
+            ("target", "native object"),
+            ("level", level),
+            ("cpu", &cpu.to_string_lossy()),
+            ("features", &features.to_string_lossy()),
+        ]);
+        Some(Kept { dir, base })
+    }
+
+    /// The number of an object: of everything its module is generated from.
+    /// That is what the object owns, as the lowered program has it (written
+    /// out the way `{:?}` writes it, which leaves nothing out), and of each
+    /// function of another object that it names, what a call is compiled
+    /// against: how many parameters it has and which of them its second way
+    /// in takes as doubles. Nothing else of the program gets into the
+    /// module: `Codegen::emit_share` declares what is listed here and no
+    /// more, so there is nothing else it could ask about.
+    ///
+    /// Two numbers of 64 bits, since an object taken for another is a wrong
+    /// program and nothing would say so.
+    fn key(&self, program: &Program, plan: &Plan, unit: &Unit, mentions: &Mentions) -> String {
+        use std::fmt::Write;
+        use std::hash::Hasher;
+        struct Feed(std::hash::DefaultHasher, std::hash::DefaultHasher);
+        impl Write for Feed {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                self.1.write(text.as_bytes());
+                Ok(())
+            }
+        }
+        let mut feed = Feed(std::hash::DefaultHasher::new(), std::hash::DefaultHasher::new());
+        feed.1.write_u8(1);
+        let _ = write!(feed, "{:016x} {}\0", self.base, unit.name);
+        for function in &program.functions[unit.functions.clone()] {
+            let _ = write!(feed, "{:?}\0", function);
+        }
+        for value in &program.values[unit.values.clone()] {
+            let _ = write!(feed, "{:?}\0", value);
+        }
+        for name in &mentions.functions {
+            let at = plan.index[name];
+            if !unit.functions.contains(&at) {
+                let _ = write!(feed, "{name} {} {:?}\0", program.functions[at].params.len(), plan.doubles[at]);
+            }
+        }
+        format!("{:016x}{:016x}", feed.0.finish(), feed.1.finish())
+    }
+
+    /// The build is over and these are the objects it used: they are the
+    /// newest here now, and of the others the oldest go, down to
+    /// `KEPT_UNUSED` bytes of them. So does what a build that never
+    /// finished left half written.
+    fn tidy(&self, used: &[PathBuf]) {
+        let now = std::time::SystemTime::now();
+        let stale = |path: &Path, modified: std::time::SystemTime| {
+            path.extension().is_some_and(|extension| extension == "tmp")
+                && now.duration_since(modified).is_ok_and(|age| age.as_secs() > 3600)
+        };
+        for path in used {
+            if let Ok(file) = std::fs::File::options().write(true).open(path) {
+                let _ = file.set_modified(now);
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
+        let mut unused: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let found = entry.metadata().ok()?;
+                let modified = found.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if stale(&path, modified) {
+                    let _ = std::fs::remove_file(&path);
+                    return None;
                 }
-                filled += weight;
-                unit
+                (!used.contains(&path)).then(|| (modified, found.len(), path))
             })
             .collect();
-        let values = owner.split_off(program.functions.len());
-        Plan { units: unit + 1, weight: total, functions: owner, values }
+        unused.sort();
+        let mut left: u64 = unused.iter().map(|(_, size, _)| size).sum();
+        for (_, size, path) in unused {
+            if left <= KEPT_UNUSED {
+                break;
+            }
+            let _ = std::fs::remove_file(path);
+            left -= size;
+        }
     }
 }
 
@@ -522,6 +767,15 @@ fn optimize(module: &Module, context: &Context, machine: &TargetMachine, opt: Op
 /// array of its fields' names, is one array whichever objects mention it
 /// (`Codegen::shape`).
 ///
+/// With somewhere to keep them (`kept`), an object is compiled once for as
+/// long as what it is compiled from stays the same: before a thread
+/// generates a share it works out the share's number (`Kept::key`), and an
+/// object by that number is the share's object. After a change to a program
+/// that is so for all but the one or two shares the change is in. One more
+/// object, the root, is made every time and is next to nothing: the
+/// top-level values, and the two functions the runtime starts a program by,
+/// which call on every share for its constants and its values.
+///
 /// What is given up is what the optimizer does between two functions that
 /// are now in different objects, which is to put one inside the other. For
 /// what this generator writes that is very little: the 34 programs of
@@ -529,40 +783,37 @@ fn optimize(module: &Module, context: &Context, machine: &TargetMachine, opt: Op
 /// functions that are written to be inlined, the generator's own helpers
 /// (`Codegen::helper`), are in every object.
 ///
-/// (A module used to be generated whole, written out as bitcode and read
-/// back by each thread, which took out of it what was not its own: reading
-/// it was half of what a thread did in a `--dev` build, and every thread
-/// held the whole program.)
-///
 /// `ALM_DUMP_IR` leaves each optimized module beside its object, as
 /// `program.<n>.ll`; `ALM_DUMP_IR_PRE` each as it was generated, as
-/// `program.<n>.pre.ll`.
+/// `program.<n>.pre.ll`. (Nothing is kept or taken from what is kept then.)
 fn emit_units(
     program: &Program,
     plan: &Plan,
     opt: OptLevel,
     build_dir: &Path,
+    kept: Option<&Kept>,
     stages: &mut Stages,
 ) -> Result<Vec<PathBuf>, String> {
-    let units = plan.units;
-    let objects: Vec<PathBuf> =
-        (0..units).map(|unit| build_dir.join(format!("program.{unit}.o"))).collect();
-    let objects_ref = &objects;
-    // Each thread takes the next share nobody has taken.
+    // One job for each share, the largest first, and one for the root.
+    let units = plan.units.len();
+    let mut jobs: Vec<usize> = (0..units).collect();
+    jobs.sort_by_key(|&unit| std::cmp::Reverse(plan.units[unit].weight));
+    jobs.push(units);
+    let jobs = &jobs;
+    // Each thread takes the next job nobody has taken.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let next = &next;
-    let threads = crate::project::job_threads(units);
-    let emitted: Vec<Result<Vec<Spent>, String>> = std::thread::scope(|scope| {
+    let threads = crate::project::job_threads(jobs.len());
+    let emitted: Vec<Result<Vec<(usize, PathBuf, Spent)>, String>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(move || {
-                    let mut spent = Vec::new();
+                    let mut done = Vec::new();
                     loop {
-                        let unit = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if unit >= units {
-                            return Ok(spent);
-                        }
-                        spent.push(emit_unit(program, plan, unit, opt, &objects_ref[unit])?);
+                        let job = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&unit) = jobs.get(job) else { return Ok(done) };
+                        let (object, spent) = emit_unit(program, plan, unit, opt, build_dir, kept)?;
+                        done.push((unit, object, spent));
                     }
                 })
             })
@@ -574,33 +825,50 @@ fn emit_units(
     });
     let mut spent = Spent::default();
     let mut longest: f64 = 0.0;
+    let mut compiled = 0;
+    let mut objects: Vec<(usize, PathBuf)> = Vec::new();
     for result in emitted {
-        for unit in result? {
-            longest = longest.max(unit.emit + unit.optimize + unit.object);
-            spent.emit += unit.emit;
-            spent.optimize += unit.optimize;
-            spent.object += unit.object;
+        for (unit, object, took) in result? {
+            objects.push((unit, object));
+            longest = longest.max(took.emit + took.optimize + took.object);
+            compiled += usize::from(!took.kept);
+            spent.emit += took.emit;
+            spent.optimize += took.optimize;
+            spent.object += took.object;
         }
     }
+    // In an order that is the same every time, for the linker.
+    objects.sort();
+    let objects: Vec<PathBuf> = objects.into_iter().map(|(_, object)| object).collect();
     stages.done("units");
     stages.notes.push(format!(
-        "{units} units (of a weight of {}) on {threads} threads, of whose time: emit {:.0} ms, optimize {:.0} ms, object {:.0} ms; the longest unit {longest:.0} ms",
-        plan.weight, spent.emit, spent.optimize, spent.object
+        "{} units (of a weight of {}), {compiled} of them compiled, on {threads} threads, of whose time: emit {:.0} ms, optimize {:.0} ms, object {:.0} ms; the longest unit {longest:.0} ms",
+        units + 1, plan.weight, spent.emit, spent.optimize, spent.object
     ));
     Ok(objects)
 }
 
 /// What a thread spent on a share of the program, in milliseconds:
-/// generating it, optimizing, and writing the object.
+/// generating it (or finding that it need not be), optimizing, and writing
+/// the object; and whether the object was there already.
 #[derive(Default)]
 struct Spent {
     emit: f64,
     optimize: f64,
     object: f64,
+    kept: bool,
 }
 
-/// One share of `emit_units`: the object for what `plan` gives to `unit`.
-fn emit_unit(program: &Program, plan: &Plan, unit: usize, opt: OptLevel, object: &Path) -> Result<Spent, String> {
+/// One job of `emit_units`: the object of the share `unit` of the plan, or,
+/// past the last of them, the root's. Where the object is.
+fn emit_unit(
+    program: &Program,
+    plan: &Plan,
+    unit: usize,
+    opt: OptLevel,
+    build_dir: &Path,
+    kept: Option<&Kept>,
+) -> Result<(PathBuf, Spent), String> {
     let mut since = std::time::Instant::now();
     let mut lap = || {
         let now = std::time::Instant::now();
@@ -609,9 +877,34 @@ fn emit_unit(program: &Program, plan: &Plan, unit: usize, opt: OptLevel, object:
         took
     };
     let mut spent = Spent::default();
+    let share = plan.units.get(unit).map(|share| (share, Mentions::of(program, share)));
+    let named = match unit < plan.units.len() {
+        true => format!("program.{unit}.o"),
+        false => "program.root.o".to_string(),
+    };
+    // Where the object is to be in the end, and where it is written: one
+    // that is kept is moved into place whole, since another build of the
+    // project may be reading what is kept, or writing the same object.
+    let (object, written) = match (&share, kept) {
+        (Some((share, mentions)), Some(kept)) => {
+            let key = kept.key(program, plan, share, mentions);
+            let object = kept.dir.join(format!("{key}.o"));
+            if object.is_file() {
+                spent.emit = lap();
+                spent.kept = true;
+                return Ok((object, spent));
+            }
+            let written = kept.dir.join(format!("{key}.{}.tmp", std::process::id()));
+            (object, written)
+        }
+        _ => (build_dir.join(&named), build_dir.join(&named)),
+    };
     let context = Context::create();
-    let mut cg = Codegen::new(&context, unit, plan.units);
-    cg.emit_program(program, plan);
+    let mut cg = Codegen::new(&context, true);
+    match &share {
+        Some((share, mentions)) => cg.emit_share(program, plan, share, mentions),
+        None => cg.emit_root(program, plan),
+    }
     let module = &cg.module;
     module
         .verify()
@@ -620,29 +913,36 @@ fn emit_unit(program: &Program, plan: &Plan, unit: usize, opt: OptLevel, object:
     module.set_triple(&triple);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     if std::env::var_os("ALM_DUMP_IR_PRE").is_some() {
-        let _ = module.print_to_file(object.with_extension("pre.ll"));
+        let _ = module.print_to_file(build_dir.join(&named).with_extension("pre.ll"));
     }
     spent.emit = lap();
     optimize(module, &context, &machine, opt)?;
     spent.optimize = lap();
     if std::env::var_os("ALM_DUMP_IR").is_some() {
-        let _ = module.print_to_file(object.with_extension("ll"));
+        let _ = module.print_to_file(build_dir.join(&named).with_extension("ll"));
     }
     machine
-        .write_to_file(module, FileType::Object, object)
+        .write_to_file(module, FileType::Object, &written)
         .map_err(|e| e.to_string())?;
+    if written != object {
+        if let Err(e) = std::fs::rename(&written, &object) {
+            let _ = std::fs::remove_file(&written);
+            return Err(format!("could not keep {}: {}", object.display(), e));
+        }
+    }
     spent.object = lap();
-    Ok(spent)
+    Ok((object, spent))
 }
 
 /// The name of the function that makes the constants of one of a program's
-/// objects (`Codegen::emit_constants`).
-fn constants_of(unit: usize, units: usize) -> String {
-    if units > 1 {
-        format!("init.constants.of.{unit}")
-    } else {
-        "init.constants".to_string()
-    }
+/// objects (`Codegen::emit_constants`), which is the object's alone.
+fn constants_of(unit: &Unit) -> String {
+    format!("init.constants.of.{}", unit.name)
+}
+
+/// The name of the function that works out a top-level value.
+fn init_of(value: &str) -> String {
+    format!("init.{value}")
 }
 
 /// Removes the transient build dir when the build ends (success or error),
@@ -808,10 +1108,9 @@ struct Aside<'ctx> {
 struct Codegen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
-    /// Which of the program's objects this is the module of, and how many
-    /// there are (`Plan`): one, for a program that is a single module.
-    unit: usize,
-    units: usize,
+    /// Whether this is the module of one of several objects of the program
+    /// (`Plan`), and not of a program that is a single module.
+    shared: bool,
     builder: Builder<'ctx>,
     /// A second builder kept at the current function's entry block, so all
     /// `alloca`s land there and never grow the stack inside a tail loop.
@@ -844,10 +1143,8 @@ struct Codegen<'ctx> {
     inline_apply: bool,
     inline_cursor: bool,
     /// The functions that are entered on doubles (`emit_function`), with
-    /// which of their parameters are, and whether any is to be
-    /// (`ALM_NO_FLOAT_ENTRY`).
+    /// which of their parameters are (`doubles_of`).
     workers: HashMap<String, (FunctionValue<'ctx>, Vec<bool>)>,
-    float_entry: bool,
     /// The parameters of the loop being emitted that are Int words every
     /// time round (`steady_ints`), and whether any loop is to have such
     /// (`ALM_NO_STEADY_INTS`).
@@ -895,14 +1192,13 @@ struct Codegen<'ctx> {
 }
 
 impl<'ctx> Codegen<'ctx> {
-    fn new(ctx: &'ctx Context, unit: usize, units: usize) -> Self {
+    fn new(ctx: &'ctx Context, shared: bool) -> Self {
         let module = ctx.create_module("alm");
         let ptr_t = ctx.ptr_type(AddressSpace::default());
         let mut cg = Codegen {
             ctx,
             module,
-            unit,
-            units,
+            shared,
             builder: ctx.create_builder(),
             entry_builder: ctx.create_builder(),
             ptr_t,
@@ -923,7 +1219,6 @@ impl<'ctx> Codegen<'ctx> {
             inline_apply: std::env::var_os("ALM_NO_INLINE_APPLY").is_none(),
             inline_cursor: std::env::var_os("ALM_NO_INLINE_CURSOR").is_none(),
             workers: HashMap::new(),
-            float_entry: std::env::var_os("ALM_NO_FLOAT_ENTRY").is_none(),
             steady: HashSet::new(),
             steady_loops: std::env::var_os("ALM_NO_STEADY_INTS").is_none(),
             shapes: HashMap::new(),
@@ -1060,7 +1355,7 @@ impl<'ctx> Codegen<'ctx> {
     /// defines it and the others declare it, and it is seen that far and no
     /// further.
     fn among_units(&self, value: GlobalValue<'ctx>) {
-        if self.units > 1 {
+        if self.shared {
             value.set_linkage(Linkage::External);
             value.set_visibility(inkwell::GlobalVisibility::Hidden);
         } else {
@@ -1068,99 +1363,135 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// The module of the program, or of this object's share of it (`plan`):
-    /// everything the program has is declared, and what is this object's is
-    /// defined. The first object has what there is one of besides: the
-    /// top-level values and the two functions the runtime starts a program
-    /// by.
-    fn emit_program(&mut self, program: &Program, plan: &Plan) {
-        let shared = self.units > 1;
-        for f in &program.functions {
-            self.arities.insert(f.name.clone(), f.params.len());
-        }
-
-        // Forward-declare every user function so calls can reference them.
+    /// A function of the program's, declared: itself, and its second way in
+    /// if it has one (`doubles`). Whether it is defined here too is for
+    /// `emit_function` to say.
+    fn declare_function(&mut self, f: &Function, doubles: Option<&Vec<bool>>) {
+        self.arities.insert(f.name.clone(), f.params.len());
         // Values are i64 words.
-        for f in &program.functions {
-            let params = vec![self.i64_t.into(); f.params.len()];
-            let fn_type = self.i64_t.fn_type(&params, false);
-            let fv = self
-                .module
-                .add_function(&f.name, fn_type, Some(Linkage::External));
-            if shared {
-                fv.as_global_value().set_visibility(inkwell::GlobalVisibility::Hidden);
-            }
-            self.functions.insert(f.name.clone(), fv);
+        let params = vec![self.i64_t.into(); f.params.len()];
+        let fn_type = self.i64_t.fn_type(&params, false);
+        let fv = self.module.add_function(&f.name, fn_type, Some(Linkage::External));
+        if self.shared {
+            fv.as_global_value().set_visibility(inkwell::GlobalVisibility::Hidden);
         }
-        // And for a function that does arithmetic on a parameter that is a
+        self.functions.insert(f.name.clone(), fv);
+        // For a function that does arithmetic on a parameter that is a
         // Float, a second way in, that takes it as a double.
-        for f in &program.functions {
-            let doubles: Vec<bool> = f
-                .params
+        if let Some(doubles) = doubles {
+            let params: Vec<inkwell::types::BasicMetadataTypeEnum> = doubles
                 .iter()
-                .enumerate()
-                .map(|(i, name)| {
-                    i >= f.captures && f.floats.contains(name) && used_as_float(&f.body, name)
-                })
+                .map(|double| if *double { self.f64_t.into() } else { self.i64_t.into() })
                 .collect();
-            if self.float_entry && doubles.contains(&true) {
-                let params: Vec<inkwell::types::BasicMetadataTypeEnum> = doubles
-                    .iter()
-                    .map(|double| if *double { self.f64_t.into() } else { self.i64_t.into() })
-                    .collect();
-                let fv = self.module.add_function(
-                    &format!("{}$$double", f.name),
-                    self.i64_t.fn_type(&params, false),
-                    None,
-                );
-                self.among_units(fv.as_global_value());
-                self.workers.insert(f.name.clone(), (fv, doubles));
-            }
-        }
-
-        // Declare the globals holding zero-argument top-level values.
-        for value in &program.values {
-            let g = self.module.add_global(self.i64_t, None, &value.name);
-            if self.unit == 0 {
-                g.set_initializer(&self.i64_t.const_zero());
-            }
-            self.among_units(g);
-            self.globals.insert(value.name.clone(), g);
-        }
-
-        for (f, unit) in program.functions.iter().zip(&plan.functions) {
-            if *unit == self.unit {
-                self.emit_function(f);
-            }
-        }
-
-        // Each global value initializes in its own function, which the
-        // first object calls, whichever object has it.
-        let mut init_fns = Vec::new();
-        for (i, value) in program.values.iter().enumerate() {
-            let mine = plan.values[i] == self.unit;
-            if !mine && self.unit != 0 {
-                continue;
-            }
-            let fv = self.module.add_function(&format!("init.{}", i), self.i64_t.fn_type(&[], false), None);
+            let fv = self.module.add_function(
+                &format!("{}$$double", f.name),
+                self.i64_t.fn_type(&params, false),
+                None,
+            );
             self.among_units(fv.as_global_value());
-            if mine {
-                self.emit_body(fv, &value.body, &[], 0, false, &[], None);
-            }
-            init_fns.push((fv, value.name.clone()));
+            self.workers.insert(f.name.clone(), (fv, doubles.clone()));
         }
+    }
 
-        let constants = self.module.add_function(
-            &constants_of(self.unit, self.units),
-            self.ctx.void_type().fn_type(&[], false),
-            None,
-        );
-        self.among_units(constants.as_global_value());
-        if self.unit == 0 {
-            self.emit_init(constants, &init_fns);
-            self.emit_main(program.main.as_deref());
+    /// The global a top-level value is kept in, declared, and if `here`
+    /// defined: nothing, until the program starts.
+    fn declare_value(&mut self, name: &str, here: bool) {
+        let g = self.module.add_global(self.i64_t, None, name);
+        if here {
+            g.set_initializer(&self.i64_t.const_zero());
         }
+        self.among_units(g);
+        self.globals.insert(name.to_string(), g);
+    }
+
+    /// The function that works out a top-level value, declared, and if
+    /// there is a `body` defined.
+    fn init_function(&mut self, value: &str, body: Option<&Expr>) -> FunctionValue<'ctx> {
+        let fv = self.module.add_function(&init_of(value), self.i64_t.fn_type(&[], false), None);
+        self.among_units(fv.as_global_value());
+        if let Some(body) = body {
+            self.emit_body(fv, body, &[], 0, false, &[], None);
+        }
+        fv
+    }
+
+    /// The function that makes the constants of an object, declared.
+    fn constants_function(&mut self, name: &str) -> FunctionValue<'ctx> {
+        let fv = self.module.add_function(name, self.ctx.void_type().fn_type(&[], false), None);
+        self.among_units(fv.as_global_value());
+        fv
+    }
+
+    /// The module of a program that is one module: all of it.
+    fn emit_program(&mut self, program: &Program, plan: &Plan) {
+        // Forward-declare every user function so calls can reference them.
+        for (f, doubles) in program.functions.iter().zip(&plan.doubles) {
+            self.declare_function(f, doubles.as_ref());
+        }
+        for value in &program.values {
+            self.declare_value(&value.name, true);
+        }
+        for f in &program.functions {
+            self.emit_function(f);
+        }
+        // Each global value initializes in its own function.
+        let inits: Vec<(FunctionValue<'ctx>, String)> = program
+            .values
+            .iter()
+            .map(|value| (self.init_function(&value.name, Some(&value.body)), value.name.clone()))
+            .collect();
+        let constants = self.constants_function("init.constants");
+        self.emit_init(&[constants], &inits);
+        self.emit_main(program.main.as_deref());
         self.emit_constants(constants);
+    }
+
+    /// The module of one object of a program that is several (`share`):
+    /// its functions, the functions that work out its values, and its
+    /// constants. Of the rest of the program it declares what it mentions
+    /// (`mentions`) and nothing else: the object's number, by which it is
+    /// kept and found again, was made from just that (`Kept::key`), and what
+    /// is not declared here cannot be asked about by mistake.
+    fn emit_share(&mut self, program: &Program, plan: &Plan, share: &Unit, mentions: &Mentions) {
+        for at in share.functions.clone() {
+            self.declare_function(&program.functions[at], plan.doubles[at].as_ref());
+        }
+        for name in &mentions.functions {
+            let at = plan.index[name];
+            if !share.functions.contains(&at) {
+                self.declare_function(&program.functions[at], plan.doubles[at].as_ref());
+            }
+        }
+        for name in &mentions.values {
+            self.declare_value(name, false);
+        }
+        for f in &program.functions[share.functions.clone()] {
+            self.emit_function(f);
+        }
+        for value in &program.values[share.values.clone()] {
+            self.init_function(&value.name, Some(&value.body));
+        }
+        let constants = self.constants_function(&constants_of(share));
+        self.emit_constants(constants);
+    }
+
+    /// The module of the root object of a program that is several: the
+    /// top-level values, and the two functions the runtime starts a program
+    /// by, which have every other object make its constants and then work
+    /// out each value in turn.
+    fn emit_root(&mut self, program: &Program, plan: &Plan) {
+        for value in &program.values {
+            self.declare_value(&value.name, true);
+        }
+        let constants: Vec<FunctionValue<'ctx>> =
+            plan.units.iter().map(|unit| self.constants_function(&constants_of(unit))).collect();
+        let inits: Vec<(FunctionValue<'ctx>, String)> = program
+            .values
+            .iter()
+            .map(|value| (self.init_function(&value.name, None), value.name.clone()))
+            .collect();
+        self.emit_init(&constants, &inits);
+        self.emit_main(program.main.as_deref());
     }
 
     /// `init.constants` makes every value of which the program has one: each
@@ -1254,7 +1585,7 @@ impl<'ctx> Codegen<'ctx> {
     /// `alm_init` makes the program's constants (`emit_constants`), every
     /// object's, then runs each global value's initializer in order and
     /// stores the result into its global.
-    fn emit_init(&mut self, constants: FunctionValue<'ctx>, inits: &[(FunctionValue<'ctx>, String)]) {
+    fn emit_init(&mut self, constants: &[FunctionValue<'ctx>], inits: &[(FunctionValue<'ctx>, String)]) {
         let fv = self.module.add_function(
             "alm_init",
             self.ctx.void_type().fn_type(&[], false),
@@ -1262,15 +1593,8 @@ impl<'ctx> Codegen<'ctx> {
         );
         let block = self.ctx.append_basic_block(fv, "entry");
         self.builder.position_at_end(block);
-        self.builder.build_call(constants, &[], "").unwrap();
-        for unit in 1..self.units {
-            let theirs = self.module.add_function(
-                &constants_of(unit, self.units),
-                self.ctx.void_type().fn_type(&[], false),
-                None,
-            );
-            self.among_units(theirs.as_global_value());
-            self.builder.build_call(theirs, &[], "").unwrap();
+        for constants in constants {
+            self.builder.build_call(*constants, &[], "").unwrap();
         }
         for (init_fn, global_name) in inits {
             let value = self
@@ -1676,7 +2000,7 @@ impl<'ctx> Codegen<'ctx> {
     /// string before it compares them, so in a program of several objects
     /// each name is one string between them, like a shape (`shape`).
     fn field_name(&mut self, text: &str) -> PointerValue<'ctx> {
-        if self.units == 1 {
+        if !self.shared {
             return self.cstring(text);
         }
         if let Some(name) = self.field_names.get(text) {
@@ -3264,7 +3588,7 @@ impl<'ctx> Codegen<'ctx> {
         // The array is the shape: every object of the program that mentions
         // the shape has to mean the same one. Each defines it, by a name
         // that says which it is, and the linker keeps one of those.
-        let global = if self.units > 1 {
+        let global = if self.shared {
             let global = self.module.add_global(array.get_type(), None, &format!("alm.shape.{}", names.join(".")));
             global.set_linkage(Linkage::LinkOnceODR);
             global.set_visibility(inkwell::GlobalVisibility::Hidden);

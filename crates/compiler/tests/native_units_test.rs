@@ -117,9 +117,14 @@ heavier a b =
     a.mass * area a.shape > b.mass * area b.shape || a.name < b.name
 
 
+blend : Float -> Float -> Float
+blend a b =
+    a * 2 + b / 4
+
+
 total : List Body -> Float
 total bodies =
-    List.foldl (\b sum -> sum + b.mass * (area b.shape + b.at.x - b.at.y)) 0 bodies
+    List.foldl (\b sum -> sum + blend b.mass (area b.shape + b.at.x - b.at.y)) 0 bodies
 
 
 steps : Int -> List Body -> List Body
@@ -184,7 +189,8 @@ fn a_program_in_any_number_of_objects_is_the_same_program() {
     assert!(js.lines().count() == 8, "unexpected JS output:\n{js}");
 
     let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
-    for units in ["1", "2", "5", "8"] {
+    // The last of these is every definition in an object of its own.
+    for units in ["1", "2", "5", "8", "1000"] {
         std::env::set_var("ALM_NATIVE_UNITS", units);
         for (level, opt) in [
             ("release", generate::native::OptLevel::Release),
@@ -197,7 +203,69 @@ fn a_program_in_any_number_of_objects_is_the_same_program() {
             assert_eq!(native, js, "in {units} objects ({level}), native and JS disagree");
         }
     }
+    objects_are_kept_while_what_they_were_compiled_from_stays(&dir);
     std::env::remove_var("ALM_NATIVE_UNITS");
+}
+
+/// A build that is given somewhere to keep its objects compiles an object
+/// once for as long as the code it holds, and what that code is compiled
+/// against, stays as it is. With every definition in an object of its own,
+/// so that whatever one object takes from another has to be right:
+/// - a function's body changes, and one object is compiled;
+/// - which of a function's parameters it takes as doubles changes, and the
+///   objects of its callers are compiled too (a caller left as it was would
+///   hand it a double where it now reads a value, and nothing would say so);
+/// - the program is put back as it was, and nothing is compiled.
+/// Each time the program prints what the JavaScript back end's prints.
+fn objects_are_kept_while_what_they_were_compiled_from_stays(dir: &std::path::Path) {
+    std::env::set_var("ALM_NATIVE_UNITS", "1000");
+    let blend = "    a * 2 + b / 4\n";
+    assert!(SOURCE.contains(blend));
+    let versions = [
+        ("as it was", SOURCE.to_string(), None),
+        ("a body changed", SOURCE.replace(blend, "    a * 3 + b / 4\n"), Some(1..=1)),
+        // `b` is handed on as a value and no longer a double here...
+        ("a parameter no longer a double", SOURCE.replace(blend, "    a * 3 + toFloat (round b)\n"), Some(2..=40)),
+        // ... and now it is `a` that is.
+        ("another parameter a double", SOURCE.replace(blend, "    toFloat (round a) + b * 3\n"), Some(2..=40)),
+        ("as it was again", SOURCE.to_string(), Some(0..=0)),
+    ];
+    let kept = dir.join("kept");
+    let _ = std::fs::remove_dir_all(&kept);
+    std::fs::create_dir_all(&kept).expect("create kept");
+    let objects = || -> usize {
+        let Ok(ids) = std::fs::read_dir(&kept) else { return 0 };
+        ids.flatten()
+            .filter_map(|id| std::fs::read_dir(id.path().join("objects")).ok())
+            .flat_map(|found| found.flatten())
+            .filter(|object| object.path().extension().is_some_and(|extension| extension == "o"))
+            .count()
+    };
+    for (what, source, compiled) in versions {
+        let entry = dir.join("Test.elm");
+        std::fs::write(&entry, &source).expect("write fixture");
+        let checked = project::check_project(&entry).unwrap_or_else(|errors| {
+            panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+        });
+        let bundle = dir.join("bundle.js");
+        std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("write bundle");
+        let js = run(Command::new("node").arg("-e").arg(format!(
+            "process.stdout.write(require({:?}).Elm.Test.main)",
+            bundle.display()
+        )));
+        let program = ir::lower::lower_project_typed(&checked.modules, &checked.node_types);
+        let before = objects();
+        let binary = dir.join("test-kept");
+        generate::native::build_keeping(&program, &binary, generate::native::OptLevel::Release, Some(&kept))
+            .unwrap_or_else(|e| panic!("native build ({what}) failed: {e}"));
+        let native = run(Command::new("timeout").arg("30").arg(&binary));
+        assert_eq!(native, js, "{what}: native and JS disagree");
+        let new = objects() - before;
+        match compiled {
+            None => assert!(new > 10, "{what}: {new} objects for a program of more definitions than that"),
+            Some(expected) => assert!(expected.contains(&new), "{what}: {new} objects compiled, expected {expected:?}"),
+        }
+    }
 }
 
 fn run(command: &mut Command) -> String {

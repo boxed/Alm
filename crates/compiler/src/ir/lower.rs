@@ -426,6 +426,12 @@ impl Lowerer<'_> {
     fn top_level_def(&mut self, def: &can::Def) {
         let name = global_name(&self.module.clone(), &def.name.value);
         self.current_global = name.clone();
+        // What is numbered is numbered within the definition: a lambda's
+        // name starts with the definition's, and a temporary is a local. So
+        // a change to one definition leaves every other as it was, name for
+        // name, which is what lets a native build keep the objects of the
+        // code that did not change (`generate::native`'s `Plan`).
+        self.counter = 0;
         match def_function(def) {
             None => {
                 let body = self.expr(&def.body, &TailCtx::No, false);
