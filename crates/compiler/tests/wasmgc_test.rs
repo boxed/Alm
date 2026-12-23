@@ -6728,3 +6728,11 @@ fn maker_arguments_are_all_worked_out() {
     );
     assert_str_prog("maker_neither", &program("Debug.toString ( first 1 (count 0), Maybe.map2 (+) (half 3) (half 4) )"));
 }
+
+// `List.any` and `List.all` are a loop written at the call where the function
+// is: the same answers as the kernel that calls a closure for each element.
+#[test]
+fn any_and_all_as_loops() {
+    let out = str_prog("any_all", include_str!("fixtures/AnyAll.elm"), true);
+    assert!(out.starts_with("[False,True,True,True,False]\n[True,False,False,False,True]\n(False,True)\n"), "{out}");
+}

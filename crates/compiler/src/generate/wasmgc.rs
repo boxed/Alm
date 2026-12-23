@@ -24462,6 +24462,8 @@ impl<'a> Codegen<'a> {
                 match name.as_str() {
                     "map" if self.try_fuse_map(args, ctx, f)? => return Ok(()),
                     "filter" if self.try_fuse_filter(args, ctx, f)? => return Ok(()),
+                    "any" if self.try_fuse_search(args, false, ctx, f)? => return Ok(()),
+                    "all" if self.try_fuse_search(args, true, ctx, f)? => return Ok(()),
                     "foldl" if self.try_fuse_fold(args, false, ctx, f)? => return Ok(()),
                     "foldr" if self.try_fuse_fold(args, true, ctx, f)? => return Ok(()),
                     _ => {}
@@ -25954,6 +25956,158 @@ impl<'a> Codegen<'a> {
         self.emit_expr(&args[1], ctx, f)?; // xs
         f.instruction(&Instruction::Call(lidx));
         Ok(true)
+    }
+
+    /// `List.any f xs` and `List.all f xs`, where `f` is a function whose
+    /// body can be written into the loop (`resolve_fusable`): the loop, with
+    /// no closure made and no call for each element. The kernel calls the
+    /// closure through `apply1` for every one.
+    fn try_fuse_search(
+        &mut self,
+        args: &[TypedExpr],
+        all: bool,
+        ctx: &mut FnCtx,
+        f: &mut Function,
+    ) -> Result<bool, String> {
+        let callee = match self.resolve_fusable(&args[0], 1, ctx) {
+            Some(c) => c,
+            None => return Ok(false),
+        };
+        // As `try_fuse_filter`: not a list of `Char`s, not columns, and not a
+        // function that takes its element apart.
+        if list_scalar(&args[1].tipe) == Some(Scalar::I32)
+            || list_soa(&args[1].tipe).is_some()
+            || matches!(&callee, Callee::Inline { elem_fields: Some(_), .. })
+        {
+            return Ok(false);
+        }
+        let sc = list_scalar(&args[1].tipe);
+        if matches!(callee, Callee::Direct(_)) && sc.is_some() {
+            return Ok(false);
+        }
+        let cap_slots = callee_cap_slots(&callee, ctx);
+        let lidx = self.build_fused_search(&callee, sc, all)?;
+        for slot in &cap_slots {
+            f.instruction(&Instruction::LocalGet(*slot));
+        }
+        self.emit_expr(&args[1], ctx, f)?; // xs
+        f.instruction(&Instruction::Call(lidx));
+        Ok(true)
+    }
+
+    /// The function `try_fuse_search` calls: what the callee captures, then
+    /// the list, to a `Bool`. It goes through the list a chunk at a time, as
+    /// the kernel does, and stops at the first element that settles it.
+    fn build_fused_search(&mut self, callee: &Callee, sc: Option<Scalar>, all: bool) -> Result<u32, String> {
+        let (ncap, eb) = callee_dims(callee);
+        let arity = ncap + 1;
+        self.fn_type(arity);
+        let lidx = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((arity, Function::new([])));
+        let arr = sc.map(|s| s.arr()).unwrap_or(T_ARR);
+        let elem_ty = sc.map(|s| s.val()).unwrap_or_else(eqref);
+        let elem_rep = match sc {
+            Some(Scalar::F64) => Some(Rep::F64),
+            Some(Scalar::I64) => Some(Rep::I64),
+            _ => None,
+        };
+        let mut lf = Function::new([
+            (eb + 1, eqref()),   // body-binding pool + scratch_eqref
+            (1, ValType::I64),   // scratch_i64
+            (3, ValType::I32),   // len, start, i
+            (1, elem_ty),        // element (raw scalar, or eqref for a boxed list)
+            (1, ref_to(arr)),    // data
+        ]);
+        // The list, and then each chunk of it in turn.
+        let xs = ncap;
+        let scratch_e = arity + eb;
+        let scratch_i = arity + eb + 1;
+        let l_len = arity + eb + 2;
+        let l_start = arity + eb + 3;
+        let l_i = arity + eb + 4;
+        let elem = arity + eb + 5;
+        let l_data = arity + eb + 6;
+
+        let mut lctx = FnCtx::new();
+        lctx.next_local = arity;
+        lctx.scratch_eqref = scratch_e;
+        lctx.scratch_i64 = scratch_i;
+        if let Some(r) = elem_rep {
+            lctx.local_rep.insert(elem, r);
+        }
+        if let Callee::Inline { pnames, caps, .. } = callee {
+            for (i, name) in caps.iter().enumerate() {
+                lctx.scope.push((name.clone(), i as u32));
+            }
+            if let Some(n) = &pnames[0] {
+                lctx.scope.push((n.clone(), elem));
+            }
+        }
+
+        lf.instruction(&Instruction::Block(BlockType::Empty)); // out of chunks
+        lf.instruction(&Instruction::Loop(BlockType::Empty));
+        lf.instruction(&Instruction::LocalGet(xs));
+        lf.instruction(&Instruction::RefIsNull);
+        lf.instruction(&Instruction::BrIf(1));
+        match sc { Some(s) => list_len_s(s, &mut lf, xs), None => list_len(&mut lf, xs) }
+        lf.instruction(&Instruction::LocalTee(l_len));
+        lf.instruction(&Instruction::I32Eqz);
+        lf.instruction(&Instruction::BrIf(1));
+        match sc { Some(s) => list_data_s(s, &mut lf, xs), None => list_data(&mut lf, xs) }
+        lf.instruction(&Instruction::LocalSet(l_data));
+        match sc { Some(s) => list_start_s(s, &mut lf, xs), None => list_start(&mut lf, xs) }
+        lf.instruction(&Instruction::LocalSet(l_start));
+        lf.instruction(&Instruction::I32Const(0));
+        lf.instruction(&Instruction::LocalSet(l_i));
+        lf.instruction(&Instruction::Block(BlockType::Empty)); // out of elements
+        lf.instruction(&Instruction::Loop(BlockType::Empty));
+        lf.instruction(&Instruction::LocalGet(l_i));
+        lf.instruction(&Instruction::LocalGet(l_len));
+        lf.instruction(&Instruction::I32GeS);
+        lf.instruction(&Instruction::BrIf(1));
+        // element = data[start + i]
+        lf.instruction(&Instruction::LocalGet(l_data));
+        lf.instruction(&Instruction::LocalGet(l_start));
+        lf.instruction(&Instruction::LocalGet(l_i));
+        lf.instruction(&Instruction::I32Add);
+        lf.instruction(&Instruction::ArrayGet(arr));
+        lf.instruction(&Instruction::LocalSet(elem));
+        match callee {
+            Callee::Inline { body, .. } => self.emit_expr(body, &mut lctx, &mut lf)?,
+            Callee::Direct(idx) => {
+                lf.instruction(&Instruction::LocalGet(elem));
+                lf.instruction(&Instruction::Call(*idx));
+            }
+        }
+        lf.instruction(&Instruction::RefCastNonNull(HeapType::Abstract {
+            shared: false,
+            ty: AbstractHeapType::I31,
+        }));
+        lf.instruction(&Instruction::I31GetS);
+        // `any` is settled by a yes, `all` by a no.
+        if all {
+            lf.instruction(&Instruction::I32Eqz);
+        }
+        lf.instruction(&Instruction::If(BlockType::Empty));
+        lf.instruction(&Instruction::I32Const(if all { 0 } else { 1 }));
+        lf.instruction(&Instruction::RefI31);
+        lf.instruction(&Instruction::Return);
+        lf.instruction(&Instruction::End);
+        bump(&mut lf, l_i, 1);
+        lf.instruction(&Instruction::Br(0));
+        lf.instruction(&Instruction::End); // loop over elements
+        lf.instruction(&Instruction::End); // block
+        match sc { Some(s) => list_next_s(s, &mut lf, xs), None => list_next(&mut lf, xs) }
+        lf.instruction(&Instruction::LocalSet(xs));
+        lf.instruction(&Instruction::Br(0));
+        lf.instruction(&Instruction::End); // loop over chunks
+        lf.instruction(&Instruction::End); // block
+        lf.instruction(&Instruction::I32Const(if all { 1 } else { 0 }));
+        lf.instruction(&Instruction::RefI31);
+        lf.instruction(&Instruction::End); // function
+        let slot = (lidx - self.lifted_base) as usize;
+        self.lifted[slot] = (arity, lf);
+        Ok(lidx)
     }
 
     fn build_fused_filter(&mut self, callee: &Callee, sc: Option<Scalar>) -> Result<u32, String> {
