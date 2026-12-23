@@ -103,7 +103,7 @@ impl Fuse {
         let (params, body) = parts(def);
         // A value is worked out once, where the module starts, and there a
         // `case` in the middle of an expression is not a statement.
-        if params.is_empty() || shadows(params, body) {
+        if params.is_empty() {
             return None;
         }
         let mut pass = Pass {
@@ -115,8 +115,17 @@ impl Fuse {
             opened: 0,
             scalar,
         };
+        // Most definitions are done with here: nothing in them for the pass,
+        // and not a maker either.
+        let concerned = pass.concerns(body);
+        if !concerned && !(makes(body) && within(body, MAKER)) {
+            return None;
+        }
+        if shadows(params, body) {
+            return None;
+        }
         let mut changed = None;
-        if pass.concerns(body) {
+        if concerned {
             let mut new = def.clone();
             let body = match &mut new.body.value {
                 can::Expr_::Lambda(_, body) if new.args.is_empty() => &mut **body,

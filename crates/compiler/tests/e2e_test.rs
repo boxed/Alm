@@ -800,6 +800,34 @@ fn hoisted_statements_keep_the_order_things_are_worked_out_in() {
     assert_eq!(out.lines().last().unwrap(), "((123,(1,2),[1,1,3]),({ p = 1, q = 1 },True,True),(3,{ p = 5, q = 6 },2))");
 }
 
+// `modBy` by a number written at the call is arithmetic, in one of three
+// shapes. Each gives what the call gave (but for the sign of a zero), and
+// nothing on the right of `&&` is worked out ahead of the left.
+#[test]
+fn mod_by_a_number_written_there_is_arithmetic() {
+    let source = include_str!("fixtures/ModBy.elm");
+    let javascript = common::compile_via_project("Test", source);
+    let line = |name: &str| {
+        let start = format!("var $Test${name} = ");
+        javascript.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("{name} is there"))
+    };
+    assert!(!javascript.lines().any(|l| l.starts_with("var $Test$") && l.contains("$Basics$modBy")));
+    assert!(line("small").contains(">> 31) & 7)"), "{}", line("small"));
+    assert!(line("large").contains("< 0 ? "), "{}", line("large"));
+    assert!(line("lazily").contains(" % 2) + 2) % 2)"), "{}", line("lazily"));
+    let js_path = common::write_js("e2e", &javascript);
+    let out = common::run_node(
+        &format!("console.log(require({:?}).Elm['Test']['main']);", js_path.to_str().unwrap()),
+        &javascript,
+    );
+    let logged: Vec<&str> = out.lines().collect();
+    assert_eq!(logged[..logged.len() - 1], ["left: False", "left: True", "right: 3", "first: 4", "second: 12"]);
+    assert_eq!(
+        out.lines().last().unwrap(),
+        r#"["[6,0,6,0,1,6,0,1,4]","[2147483646,0,2147483646,0,1,2147483646,0,1,463873244]","([False,True,False],False,True)","([5,1,3,1],6,943450445)","(Infinity,Infinity)"]"#
+    );
+}
+
 // `Maybe.map` and the like are written out as the `case` they are where that
 // lets something be seen: a function written there, or a result taken apart at
 // once. A call that neither applies to stays a call. What the call would have

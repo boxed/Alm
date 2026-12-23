@@ -2715,13 +2715,38 @@ impl Generator {
                 }
                 // `modBy 10 n`, the modulus a number above zero written there:
                 // the arithmetic, with nothing to ask about the modulus and no
-                // call. `%` takes its sign from `n`, so a modulus is added and
-                // the remainder taken again, which no branch is needed for.
-                // (Where `%` gives a zero that is negative, `modBy 2 -4`, this
-                // gives the zero an Int has; the call gave the negative one.)
+                // call. `%` takes its sign from `n`, so the modulus is added
+                // to a remainder below zero: `r + ((r >> 31) & 10)`, the
+                // remainder in a variable in front. (By a test instead, where
+                // the engine is likely to hold the remainder as a Float and
+                // would have to make an Int of it for the shift: a modulus
+                // near 32 bits, or a product taken the remainder of.)
+                //
+                // Where no statement can go in front, the modulus is added to
+                // every remainder and the remainder taken again: a second
+                // division, and in a loop that carries the result round, one
+                // the next turn waits for.
+                //
+                // (Where `%` gives a zero that is negative, `modBy 2 -4`, all
+                // three give the zero an Int has; the call gave the negative
+                // one.)
                 if let (VarForeign(home, name), [modulus, n]) = (&func.value, args.as_slice()) {
                     if home.as_str() == "Basics" && name.as_str() == "modBy" {
                         if let Int(m) = modulus.value {
+                            if m > 0 && m < (1 << 31) && self.hoist {
+                                let temp = self.fresh_temp();
+                                let value = self.expr(n);
+                                let mut statement = Mapped::raw(format!("let {} = (", temp));
+                                statement.push(value);
+                                statement.push_str(&format!(" % {m}); "));
+                                self.pre.push(statement);
+                                let mut out = Mapped::raw(match m < (1 << 30) && !has_product(n) {
+                                    true => format!("({temp} + (({temp} >> 31) & {m}))"),
+                                    false => format!("({temp} < 0 ? {temp} + {m} : {temp} + 0)"),
+                                });
+                                out.mark(expr.region);
+                                return out;
+                            }
                             if m > 0 && m < (1 << 31) {
                                 let mut out = Mapped::raw("(((");
                                 out.push(self.expr(n));
@@ -2960,8 +2985,14 @@ impl Generator {
             let r = both.next().unwrap();
             (both.next().unwrap(), r)
         } else if short {
-            // Nothing here puts a statement in front (`wants_stmts` said so).
-            (self.expr(left), self.expr(right))
+            // The right is only worked out if the left says so: nothing in
+            // it may put a statement in front. (`wants_stmts` said nothing
+            // has to.)
+            let l = self.expr(left);
+            let was = std::mem::replace(&mut self.hoist, false);
+            let r = self.expr(right);
+            self.hoist = was;
+            (l, r)
         } else {
             let mut both = self.operands(&[left, right]).into_iter();
             (both.next().unwrap(), both.next().unwrap())
@@ -3122,6 +3153,20 @@ fn compact_branches(branches: &[(can::Pattern, can::Expr)]) -> bool {
                 names.is_empty() || !disturbs(body, &names, false)
             }
         })
+}
+
+/// Whether arithmetic multiplies: what is most likely to take an Int past the
+/// 32 bits a JavaScript engine keeps one in.
+fn has_product(expr: &can::Expr) -> bool {
+    match &expr.value {
+        can::Expr_::Binop(op, _, _, left, right) => match op.as_str() {
+            "*" | "^" => true,
+            "+" | "-" => has_product(left) || has_product(right),
+            _ => false,
+        },
+        can::Expr_::Negate(inner) => has_product(inner),
+        _ => false,
+    }
 }
 
 /// Whether `expr` gives one of `names` to something else, or reads one in a
