@@ -123,9 +123,13 @@ describe m =
         r#"describe (Just 0) ++ "|" ++ describe (Just 7) ++ "|" ++ describe Nothing"#,
     );
     let (js, out) = compile_and_run("repeated", &src);
-    // Outer tag switched once (Just / Nothing), inner literal switched inside.
-    assert!(js.contains("case 'Just':") && js.contains("case 'Nothing':"), "expected an outer tag switch:\n{js}");
-    assert!(js.contains("case 0:"), "expected an inner literal switch:\n{js}");
+    // The outer tag is asked for once, and the inner literal inside. Each
+    // has two answers, so each is an `if`; `Nothing` is what is left when it
+    // is not `Just`, and is not asked for.
+    let describe = js.lines().find(|l| l.starts_with("var $Main$describe = ")).expect("describe is there");
+    assert_eq!(describe.matches(".$ === 'Just'").count(), 1, "expected the tag asked for once:\n{describe}");
+    assert!(!describe.contains("'Nothing'") && !describe.contains("Missing case branch"), "{describe}");
+    assert!(describe.contains(" === 0)"), "expected the literal asked for inside:\n{describe}");
     assert_eq!(out, "just zero|just 7|nothing");
 }
 

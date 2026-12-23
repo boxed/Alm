@@ -1721,8 +1721,11 @@ impl Generator {
             }
             // A `case` whose branches assign: each one leaves by a `break`
             // out of the whole of it, since what follows a branch in the
-            // JavaScript may be another branch.
-            Case(..) if matches!(tail, Tail::Assign { exit: None, .. }) => {
+            // JavaScript may be another branch. Not when the `case` is `if`s
+            // and nothing else: there a branch is followed by nothing.
+            Case(_, branches)
+                if matches!(tail, Tail::Assign { exit: None, .. }) && !only_ifs(branches) =>
+            {
                 let Tail::Assign { target, .. } = tail else { unreachable!() };
                 let label = self.fresh_temp();
                 let inner = Tail::Assign { target: target.clone(), exit: Some(label.clone()) };
@@ -2035,6 +2038,14 @@ impl Generator {
             return None;
         }
         let kind = kind?;
+        // Every constructor of the type has a branch: the last one is what is
+        // left when the others have been asked for, and is not asked for.
+        let all_there = catch_all.is_none()
+            && matches!(
+                &cases[0].1.value,
+                can::Pattern_::Ctor(_, _, ctor, _) if ctor.num_ctors as usize == cases.len()
+            );
+        let last = if all_there { cases.pop() } else { None };
 
         // `switch` on the discriminant expression.
         let disc_expr = match kind {
@@ -2042,9 +2053,17 @@ impl Generator {
             Kind::Int | Kind::Str => temp.to_string(),
             Kind::Chr => format!("{}.s", temp),
         };
-        let mut out = Mapped::raw(format!("switch ({}) {{ ", disc_expr));
+        // One question with two answers is an `if`.
+        let two = cases.len() == 1 && last.is_some();
+        let mut out = match two {
+            true => Mapped::default(),
+            false => Mapped::raw(format!("switch ({}) {{ ", disc_expr)),
+        };
         for (label, pattern, branch) in cases {
-            out.push_str(&format!("case {}: {{ ", label));
+            match two {
+                true => out.push_str(&format!("if ({} === {}) {{ ", disc_expr, label)),
+                false => out.push_str(&format!("case {}: {{ ", label)),
+            }
             let mut tests = Vec::new();
             let mut bindings = Vec::new();
             pattern_tests(pattern, temp, &mut tests, &mut bindings);
@@ -2056,8 +2075,8 @@ impl Generator {
             out.push(self.stmts(branch, tail));
             out.push_str(" } ");
         }
-        out.push_str("default: { ");
-        match catch_all {
+        out.push_str(if two { "else { " } else { "default: { " });
+        match catch_all.or(last.map(|(_, pattern, branch)| (pattern, branch))) {
             Some((pattern, branch)) => {
                 let mut tests = Vec::new();
                 let mut bindings = Vec::new();
@@ -2071,7 +2090,7 @@ impl Generator {
                 "throw new Error('Missing case branch (compiler bug: exhaustiveness checking should have caught this)');",
             ),
         }
-        out.push_str(" } }");
+        out.push_str(if two { " }" } else { " } }" });
         Some(out)
     }
 
@@ -2341,20 +2360,35 @@ impl Generator {
                     Some((Test::Int(_), _)) | Some((Test::Str(_), _)) => d.clone(),
                     _ => format!("{}.$", d), // ctor tag, or list '::' / '[]'
                 };
-                out.push_str(&format!("switch ({}) {{ ", disc));
-                for (test, sub) in edges {
-                    out.push_str(&format!("case {}: {{ ", test_label(test)));
+                // With no default the edges are every constructor there is
+                // (`decision::Tree`): the last of them is what is left, and
+                // is not asked for. And one question with two answers is an
+                // `if`.
+                let (asked, rest): (&[(Test, Tree)], Option<&Tree>) = match (default, edges.split_last()) {
+                    (Some(d), _) => (edges, Some(&**d)),
+                    (None, Some((last, before))) => (before, Some(&last.1)),
+                    (None, None) => (edges, None),
+                };
+                let two = asked.len() == 1 && rest.is_some();
+                if !two {
+                    out.push_str(&format!("switch ({}) {{ ", disc));
+                }
+                for (test, sub) in asked {
+                    match two {
+                        true => out.push_str(&format!("if ({} === {}) {{ ", disc, test_label(test))),
+                        false => out.push_str(&format!("case {}: {{ ", test_label(test))),
+                    }
                     out.push(self.emit_dtree(sub, read, branches, tail, labels));
                     out.push_str(" } ");
                 }
-                out.push_str("default: { ");
-                match default {
+                out.push_str(if two { "else { " } else { "default: { " });
+                match rest {
                     Some(d) => out.push(self.emit_dtree(d, read, branches, tail, labels)),
                     None => out.push_str(
                         "throw new Error('Missing case branch (compiler bug: exhaustiveness checking should have caught this)');",
                     ),
                 }
-                out.push_str(" } }");
+                out.push_str(if two { " }" } else { " } }" });
                 out
             }
         }
@@ -2863,6 +2897,39 @@ enum Tail {
 fn hoist_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ALM_NO_JS_HOIST").is_err())
+}
+
+/// Whether a `case` with these branches comes out as `if`s with a branch in
+/// each arm: every question it asks has two answers, and no branch is reached
+/// from two places (which would make it a block that the others jump to).
+fn only_ifs(branches: &[(can::Pattern, can::Expr)]) -> bool {
+    use crate::decision::{Test, Tree};
+    fn two_way(tree: &Tree) -> bool {
+        match tree {
+            Tree::Leaf { .. } | Tree::Fail => true,
+            Tree::Switch { edges, default, .. } => {
+                let is_bool = matches!(
+                    edges.first(),
+                    Some((Test::Ctor { home, name, .. }, _))
+                        if home.as_str() == "Basics" && matches!(name.as_str(), "True" | "False")
+                );
+                (is_bool || edges.len() + default.is_some() as usize == 2)
+                    && edges.iter().all(|(_, sub)| two_way(sub))
+                    && default.as_deref().is_none_or(two_way)
+            }
+        }
+    }
+    if !case_opt_enabled() {
+        return false;
+    }
+    let patterns: Vec<can::Pattern> = branches.iter().map(|(p, _)| p.clone()).collect();
+    match crate::decision::compile(&patterns) {
+        Some(tree) => {
+            two_way(&tree)
+                && crate::decision::leaf_counts(&tree, branches.len()).iter().all(|&n| n <= 1)
+        }
+        None => false,
+    }
 }
 
 /// A variable the compiler made (`fresh_temp`). No name of a program's starts
