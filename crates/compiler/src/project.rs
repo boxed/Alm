@@ -800,6 +800,9 @@ pub fn compile_project_wasmgc_with(
     // regresses wasm-gc (defeats the scalar-unboxing ABI); opt in with
     // ALM_INLINE=1. See crate::ir::inline.
     crate::ir::inline::inline(&mut program);
+    // `Maybe.map` and its like as the `case` each is, and a `case` on a `case`
+    // as one (see crate::ir::combinators).
+    crate::ir::combinators::rewrite(&mut program);
     // `x :: f rest` in tail position becomes a loop (see crate::ir::modulo_cons).
     crate::ir::modulo_cons::rewrite(&mut program, &crate::generate::wasmgc::builds_from_buffer);
     // Ports: name -> outgoing? (outgoing = `payload -> Cmd msg`). For outgoing

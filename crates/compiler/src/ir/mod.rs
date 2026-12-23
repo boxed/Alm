@@ -21,6 +21,7 @@
 //! like the JS backend's runtime conventions. Threading inferred types
 //! through (for unboxing and monomorphization) is a later, separate step.
 
+pub mod combinators;
 pub mod fuse;
 pub mod inline;
 pub mod modulo_cons;
