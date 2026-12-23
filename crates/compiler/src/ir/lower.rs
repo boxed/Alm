@@ -103,6 +103,7 @@ pub fn lower_project_typed(modules: &[can::Module], types: &HashMap<Name, NodeTy
         int_nodes: HashSet::new(),
         float_args: HashMap::new(),
         int_args: HashMap::new(),
+        fuse: super::fuse::enabled(),
     };
 
     for module in modules {
@@ -221,12 +222,14 @@ pub fn lower_project_typed(modules: &[can::Module], types: &HashMap<Name, NodeTy
         })
     });
 
-    Program {
+    let mut program = Program {
         functions: lowerer.functions,
         values: lowerer.values,
         main,
     }
-    .reached()
+    .reached();
+    super::fuse::fuse(&mut program);
+    program
 }
 
 fn group_defs(group: &can::DeclGroup) -> &[can::Def] {
@@ -336,6 +339,9 @@ struct Lowerer<'t> {
     float_args: HashMap<Region, Vec<bool>>,
     /// And which are Ints, if any is.
     int_args: HashMap<Region, Vec<bool>>,
+    /// Whether a call of `Maybe.map` and its like is written as the `case`
+    /// it is (`combinator`), for `fuse` to join to the next.
+    fuse: bool,
 }
 
 /// A list held as a cursor: the locals that hold the chunk it is in, the
@@ -1184,6 +1190,14 @@ impl Lowerer<'_> {
                 let module = module.clone();
                 self.known_call(&module, name, args)
             }
+            // `Maybe.map f m` and its like, with all their arguments: the
+            // `case` each is, which says what it does with `m` where the call
+            // of a function of the runtime's said nothing.
+            VarForeign(module, name)
+                if self.fuse && combinator_arity(module.as_str(), name.as_str()) == Some(args.len()) =>
+            {
+                self.combinator(module.as_str(), name.as_str(), args)
+            }
             // A built-in kernel function called saturated: emit a direct
             // call to its exported symbol instead of the closure/apply path.
             VarForeign(module, name)
@@ -1244,6 +1258,319 @@ impl Lowerer<'_> {
                     args: rest.to_vec(),
                 }
             }
+        }
+    }
+
+    // COMBINATORS
+
+    /// `Maybe.map f m`, and the other functions `combinator_arity` knows, as
+    /// what elm/core defines each to be: a `case` on `m`, with `f` called
+    /// (or, a lambda, written out) in a branch of it.
+    ///
+    /// What the arguments are is worked out in the order they are written,
+    /// and all of it, as for any call: a default that is not a name or a
+    /// literal is named before the `case`, and so is a function that has to
+    /// be worked out.
+    fn combinator(&mut self, module: &str, name: &str, args: &[can::Expr]) -> Expr {
+        let ctors = if module == "Maybe" { [JUST, NOTHING] } else { [OK, ERR] };
+        let result = module == "Result";
+        let mut lets: Vec<(String, Expr)> = Vec::new();
+        let body = match (module, name) {
+            (_, "withDefault") => {
+                let default = self.expr(&args[0], &TailCtx::No, false);
+                let default = self.named(default, &mut lets);
+                let subject = self.expr(&args[1], &TailCtx::No, false);
+                self.either(subject, ctors, |_, arg, _| arg, |_, _, _| default)
+            }
+            (_, "map") => {
+                let f = self.callee(&args[0], 1, &mut lets);
+                let subject = self.expr(&args[1], &TailCtx::No, false);
+                self.either(
+                    subject,
+                    ctors,
+                    |this, arg, _| ctor(ctors[0], vec![this.apply(f, vec![arg])]),
+                    |_, _, whole| if result { whole } else { ctor(NOTHING, Vec::new()) },
+                )
+            }
+            (_, "andThen") => {
+                let f = self.callee(&args[0], 1, &mut lets);
+                let subject = self.expr(&args[1], &TailCtx::No, false);
+                self.either(
+                    subject,
+                    ctors,
+                    |this, arg, _| this.apply(f, vec![arg]),
+                    |_, _, whole| if result { whole } else { ctor(NOTHING, Vec::new()) },
+                )
+            }
+            ("Result", "mapError") => {
+                let f = self.callee(&args[0], 1, &mut lets);
+                let subject = self.expr(&args[1], &TailCtx::No, false);
+                self.either(
+                    subject,
+                    ctors,
+                    |_, _, whole| whole,
+                    |this, arg, _| ctor(ERR, vec![this.apply(f, vec![arg])]),
+                )
+            }
+            ("Result", "toMaybe") => {
+                let subject = self.expr(&args[0], &TailCtx::No, false);
+                self.either(
+                    subject,
+                    ctors,
+                    |_, arg, _| ctor(JUST, vec![arg]),
+                    |_, _, _| ctor(NOTHING, Vec::new()),
+                )
+            }
+            ("Result", "fromMaybe") => {
+                let error = self.expr(&args[0], &TailCtx::No, false);
+                let error = self.named(error, &mut lets);
+                let subject = self.expr(&args[1], &TailCtx::No, false);
+                self.either(
+                    subject,
+                    [JUST, NOTHING],
+                    |_, arg, _| ctor(OK, vec![arg]),
+                    |_, _, _| ctor(ERR, vec![error]),
+                )
+            }
+            (_, "map2" | "map3" | "map4" | "map5") => {
+                let f = self.callee(&args[0], args.len() - 1, &mut lets);
+                let mut subjects = self.exprs(&args[1..]);
+                // A later one is worked out whatever an earlier one is, so
+                // it cannot wait in a branch unless it gives nothing away by
+                // not being worked out.
+                if !subjects[1..].iter().all(super::fuse::total) {
+                    subjects = subjects.into_iter().map(|subject| self.named(subject, &mut lets)).collect();
+                }
+                self.every(subjects.into_iter(), Vec::new(), f, ctors, result)
+            }
+            ("Tuple", "pair") => Expr::Tuple(self.exprs(args)),
+            ("Tuple", "first" | "second") => {
+                let subject = self.expr(&args[0], &TailCtx::No, false);
+                let at = if name == "first" { 0 } else { 1 };
+                self.whole(subject, |_, pair| item(&pair, at))
+            }
+            ("Tuple", "mapFirst" | "mapSecond") => {
+                let f = self.callee(&args[0], 1, &mut lets);
+                let subject = self.expr(&args[1], &TailCtx::No, false);
+                let at = if name == "mapFirst" { 0 } else { 1 };
+                self.whole(subject, |this, pair| {
+                    let mapped = this.apply(f, vec![item(&pair, at)]);
+                    let kept = item(&pair, 1 - at);
+                    Expr::Tuple(if at == 0 { vec![mapped, kept] } else { vec![kept, mapped] })
+                })
+            }
+            ("Tuple", "mapBoth") => {
+                let f = self.callee(&args[0], 1, &mut lets);
+                let g = self.callee(&args[1], 1, &mut lets);
+                let subject = self.expr(&args[2], &TailCtx::No, false);
+                self.whole(subject, |this, pair| {
+                    let first = this.apply(f, vec![item(&pair, 0)]);
+                    let second = this.apply(g, vec![item(&pair, 1)]);
+                    Expr::Tuple(vec![first, second])
+                })
+            }
+            _ => unreachable!("combinator_arity knows {module}.{name}"),
+        };
+        let_all(lets, body)
+    }
+
+    /// `value` as something that can be written where it is wanted: itself
+    /// when working it out is nothing, and otherwise a local that one of
+    /// `lets` names it by.
+    fn named(&mut self, value: Expr, lets: &mut Vec<(String, Expr)>) -> Expr {
+        match value {
+            Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Chr(_)
+            | Expr::Str(_)
+            | Expr::Unit
+            | Expr::Local(_) => value,
+            Expr::Ctor { ref args, .. } | Expr::Closure { captures: ref args, .. } if args.is_empty() => value,
+            other => {
+                let temp = self.fresh_temp();
+                lets.push((temp.clone(), other));
+                Expr::Local(temp)
+            }
+        }
+    }
+
+    /// How the function `f` is called with `n` arguments. Whatever of it has
+    /// to be worked out first (the function, if it is not one that is known;
+    /// the arguments it has been given already) is named by `lets`.
+    fn callee<'a>(&mut self, f: &'a can::Expr, n: usize, lets: &mut Vec<(String, Expr)>) -> Callee<'a> {
+        use can::Expr_::*;
+        match &f.value {
+            Lambda(params, body) if params.len() == n => return Callee::Lambda(params, body),
+            VarCtor(_, _, ctor) if ctor.arity as usize == n => {
+                return Callee::Ctor(ctor.name.clone().into(), ctor.index);
+            }
+            VarTopLevel(_) | VarForeign(..) => {
+                if let Some(known) = self.known_function(f, n) {
+                    return known;
+                }
+            }
+            // `Maybe.andThen (parse options)`: the call `parse options x`.
+            Call(g, given) => {
+                if let Some(known) = self.known_function(g, given.len() + n) {
+                    let given: Vec<Expr> = given
+                        .iter()
+                        .map(|arg| {
+                            let arg = self.expr(arg, &TailCtx::No, false);
+                            self.named(arg, lets)
+                        })
+                        .collect();
+                    return match known {
+                        Callee::Direct(function, _) => Callee::Direct(function, given),
+                        Callee::Builtin(symbol, _) => Callee::Builtin(symbol, given),
+                        Callee::Prim(op) => Callee::PrimOf(op, given),
+                        other => other,
+                    };
+                }
+            }
+            _ => {}
+        }
+        let value = self.expr(f, &TailCtx::No, false);
+        Callee::Value(self.named(value, lets))
+    }
+
+    /// The function `f` names, if a call of it with `n` arguments is a call
+    /// of a function that is known.
+    fn known_function<'a>(&mut self, f: &can::Expr, n: usize) -> Option<Callee<'a>> {
+        let (module, name) = match &f.value {
+            can::Expr_::VarTopLevel(name) => (self.module.clone(), name),
+            can::Expr_::VarForeign(module, name) => (module.clone(), name),
+            _ => return None,
+        };
+        if let Some(&arity) = self.arities.get(&(module.clone(), name.clone())) {
+            return (arity == n && n > 0).then(|| Callee::Direct(global_name(&module, name), Vec::new()));
+        }
+        if !matches!(f.value, can::Expr_::VarForeign(..)) {
+            return None;
+        }
+        if n == 2 && module.as_str() == "Basics" {
+            let op = match name.as_str() {
+                "add" => Some(PrimOp::Add),
+                "sub" => Some(PrimOp::Sub),
+                "mul" => Some(PrimOp::Mul),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return Some(Callee::Prim(op));
+            }
+        }
+        if direct_builtin(&module, name) == Some(n) {
+            return Some(Callee::Builtin(format!("rtb${}${}", module, name), Vec::new()));
+        }
+        if kernel_arity(&module, name) == Some(n) {
+            return Some(Callee::Builtin(format!("rtk{}", foreign_symbol(&module, name)), Vec::new()));
+        }
+        None
+    }
+
+    /// The call of `callee` with `args`, which are all it takes.
+    fn apply(&mut self, callee: Callee, mut args: Vec<Expr>) -> Expr {
+        match callee {
+            // The lambda's body, with its parameters as names for the
+            // arguments: no function is made, and none is called.
+            Callee::Lambda(params, body) => {
+                let mut lets: Vec<(String, Expr)> = Vec::new();
+                for (param, arg) in params.iter().zip(args) {
+                    match &param.value {
+                        can::Pattern_::Var(name) => lets.push((name.to_string(), arg)),
+                        can::Pattern_::Anything => {}
+                        _ => {
+                            let temp = self.fresh_temp();
+                            lets.push((temp.clone(), arg));
+                            // A parameter's pattern is one that cannot fail.
+                            let mut tests = Vec::new();
+                            self.pattern_tests(param, &Expr::Local(temp), &mut tests, &mut lets);
+                        }
+                    }
+                }
+                let body = self.expr(body, &TailCtx::No, false);
+                let_all(lets, body)
+            }
+            Callee::Direct(function, mut given) => {
+                given.append(&mut args);
+                Expr::CallDirect { function, args: given }
+            }
+            Callee::Builtin(symbol, mut given) => {
+                given.append(&mut args);
+                Expr::CallBuiltin { symbol, args: given }
+            }
+            Callee::Prim(op) => Expr::Prim { op, args, float: false, int: false },
+            Callee::PrimOf(op, mut given) => {
+                given.append(&mut args);
+                Expr::Prim { op, args: given, float: false, int: false }
+            }
+            Callee::Ctor(name, index) => Expr::Ctor { name, index, args },
+            Callee::Value(function) => Expr::CallClosure { function: Box::new(function), args },
+        }
+    }
+
+    /// `case subject of A x -> first; B y -> second`, for the two
+    /// constructors of a `Maybe` or a `Result`. Each branch is made from the
+    /// argument of its constructor and from the subject itself, as it is
+    /// named in the `case`.
+    fn either(
+        &mut self,
+        subject: Expr,
+        ctors: [(&str, u32); 2],
+        first: impl FnOnce(&mut Self, Expr, Expr) -> Expr,
+        second: impl FnOnce(&mut Self, Expr, Expr) -> Expr,
+    ) -> Expr {
+        let temp = self.fresh_temp();
+        let whole = Expr::Local(temp.clone());
+        let arg = Expr::GetField { of: Box::new(whole.clone()), step: Step::CtorArg(0) };
+        let test = |(name, index): (&str, u32)| {
+            vec![(whole.clone(), Test::IsCtor { name: name.into(), index })]
+        };
+        let branches = vec![
+            Branch { tests: test(ctors[0]), bindings: Vec::new(), body: first(self, arg.clone(), whole.clone()) },
+            Branch { tests: test(ctors[1]), bindings: Vec::new(), body: second(self, arg, whole.clone()) },
+            Branch {
+                tests: Vec::new(),
+                bindings: Vec::new(),
+                body: Expr::Crash("a Maybe or a Result that is neither of the two it can be".to_string()),
+            },
+        ];
+        Expr::Case { scrutinee: Box::new(subject), temp, branches }
+    }
+
+    /// `f a b ...` in the first constructor if every one of `subjects` is of
+    /// the first, `a`, `b` and so on being what they hold; and otherwise the
+    /// first of them that is not (a `Result`), or `Nothing`.
+    fn every(
+        &mut self,
+        mut subjects: std::vec::IntoIter<Expr>,
+        mut held: Vec<Expr>,
+        f: Callee,
+        ctors: [(&str, u32); 2],
+        result: bool,
+    ) -> Expr {
+        match subjects.next() {
+            None => ctor(ctors[0], vec![self.apply(f, held)]),
+            Some(subject) => self.either(
+                subject,
+                ctors,
+                |this, arg, _| {
+                    held.push(arg);
+                    this.every(subjects, held, f, ctors, result)
+                },
+                |_, _, whole| if result { whole } else { ctor(NOTHING, Vec::new()) },
+            ),
+        }
+    }
+
+    /// `body`, made from a name for `subject`.
+    fn whole(&mut self, subject: Expr, body: impl FnOnce(&mut Self, Expr) -> Expr) -> Expr {
+        let temp = self.fresh_temp();
+        let body = body(self, Expr::Local(temp.clone()));
+        Expr::Case {
+            scrutinee: Box::new(subject),
+            temp,
+            branches: vec![Branch { tests: Vec::new(), bindings: Vec::new(), body }],
         }
     }
 
@@ -1864,6 +2191,56 @@ fn kernel_arity(module: &Name, name: &Name) -> Option<usize> {
     let at = KERNEL_ARITIES.binary_search_by(|(known, _)| (*known).cmp(symbol.as_str())).ok()?;
     let arity = KERNEL_ARITIES[at].1;
     (1..=5).contains(&arity).then_some(arity)
+}
+
+/// How a function handed to a combinator is called where the combinator
+/// calls it: with every argument it takes.
+enum Callee<'a> {
+    /// A lambda, written where it is used: its parameters, and its body.
+    Lambda(&'a [can::Pattern], &'a can::Expr),
+    /// A function of the program's, and the arguments it has been given
+    /// already.
+    Direct(String, Vec<Expr>),
+    /// One of the runtime's, likewise.
+    Builtin(String, Vec<Expr>),
+    /// An operator the backends write out.
+    Prim(PrimOp),
+    PrimOf(PrimOp, Vec<Expr>),
+    Ctor(super::Name, u32),
+    /// Any other function: a value, called as one.
+    Value(Expr),
+}
+
+const JUST: (&str, u32) = ("Just", 0);
+const NOTHING: (&str, u32) = ("Nothing", 1);
+const OK: (&str, u32) = ("Ok", 0);
+const ERR: (&str, u32) = ("Err", 1);
+
+fn ctor((name, index): (&str, u32), args: Vec<Expr>) -> Expr {
+    Expr::Ctor { name: name.into(), index, args }
+}
+
+/// An item of the pair `pair`.
+fn item(pair: &Expr, at: u32) -> Expr {
+    Expr::GetField { of: Box::new(pair.clone()), step: Step::TupleField(at) }
+}
+
+/// The functions of elm/core that `Lowerer::combinator` writes as the
+/// `case` each is, and how many arguments each takes.
+fn combinator_arity(module: &str, name: &str) -> Option<usize> {
+    Some(match (module, name) {
+        ("Maybe" | "Result", "map" | "andThen" | "withDefault") => 2,
+        ("Maybe" | "Result", "map2") => 3,
+        ("Maybe" | "Result", "map3") => 4,
+        ("Maybe" | "Result", "map4") => 5,
+        ("Maybe" | "Result", "map5") => 6,
+        ("Result", "mapError" | "fromMaybe") => 2,
+        ("Result", "toMaybe") => 1,
+        ("Tuple", "first" | "second") => 1,
+        ("Tuple", "pair" | "mapFirst" | "mapSecond") => 2,
+        ("Tuple", "mapBoth") => 3,
+        _ => return None,
+    })
 }
 
 fn direct_builtin(module: &Name, name: &Name) -> Option<usize> {

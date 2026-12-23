@@ -6605,3 +6605,78 @@ main =
 "#,
     );
 }
+
+/// What a `main : String` module does when it crashes, on every back end:
+/// crash. Nothing is said of the message.
+fn assert_all_crash(test_name: &str, source: &str) {
+    let dir = common::test_dir("alm-wasmgc", test_name);
+    let entry = dir.join("Test.elm");
+    std::fs::write(&entry, source).expect("write fixture");
+    let checked = project::check_project(&entry).unwrap_or_else(|errors| {
+        panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let bundle = dir.join("bundle.js");
+    std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("write bundle");
+    let js = Command::new("node")
+        .arg("-e")
+        .arg(format!("process.stdout.write(require({:?}).Elm.Test.main)", bundle.display()))
+        .output()
+        .expect("spawn node");
+    assert!(!js.status.success(), "the JavaScript did not crash: {}", String::from_utf8_lossy(&js.stdout));
+
+    let wasm = dir.join("app.wasm");
+    project::compile_project_wasmgc(&entry, &wasm, false).unwrap_or_else(|e| {
+        panic!("wasmgc build failed:\n{}", e.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let runner = dir.join("run_str.cjs");
+    std::fs::write(&runner, format!("{HOST_ENV}{STR_RUNNER_TAIL}")).expect("write runner");
+    let wasm_out = Command::new("node").arg(&runner).arg(&wasm).output().expect("spawn node");
+    assert!(!wasm_out.status.success(), "the wasm did not crash: {}", String::from_utf8_lossy(&wasm_out.stdout));
+
+    let bin = dir.join("native_app");
+    project::compile_project_native(&entry, &bin, generate::native::OptLevel::Release).unwrap_or_else(|e| {
+        panic!("native build failed:\n{}", e.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let native = Command::new("timeout").arg("30").arg(&bin).output().expect("run native binary");
+    assert!(!native.status.success(), "the native program did not crash: {}", String::from_utf8_lossy(&native.stdout));
+}
+
+// `Maybe.map`, `Result.andThen`, `Tuple.mapBoth` and their like, which the
+// native and the WasmGC back ends write as the `case` each is and join to the
+// next (`ir::fuse`): chains of them, the functions they are given (a lambda,
+// one that captures, a function with some of its arguments, an operator, a
+// constructor, a function nobody knows), and what is left of a value that was
+// never made when a branch wants the whole of it.
+#[test]
+fn combinators_as_cases() {
+    let out = str_prog("combinators", include_str!("fixtures/Combinators.elm"), true);
+    assert!(out.starts_with("[1,0,0,2,0,3,4]\n[7,7,2,20,98,7,7]\n"), "{out}");
+    assert!(out.contains("\nErr (Circle 16)\n"), "{out}");
+}
+
+// An argument is worked out even where the `case` has no use for it: the
+// second `Maybe` of a `map2` whose first is `Nothing`, a default that is not
+// wanted, and what an `Err` held when the `Err` is dropped.
+#[test]
+fn combinator_arguments_are_all_worked_out() {
+    let program = |main: &str| {
+        format!(
+            "module Test exposing (main)\n\n\
+             half : Int -> Maybe Int\n\
+             half x =\n    if modBy 2 x == 0 then\n        Just (x // 2)\n\n    else\n        Nothing\n\n\
+             boom : Int -> Maybe Int\n\
+             boom x =\n    if x > 0 then\n        Debug.todo \"boom\"\n\n    else\n        Nothing\n\n\
+             count : Int -> Int\n\
+             count x =\n    if x > 0 then\n        Debug.todo \"count\"\n\n    else\n        x\n\n\
+             main : String\n\
+             main =\n    {main}\n"
+        )
+    };
+    assert_all_crash("map2_second", &program("Debug.toString (Maybe.map2 (+) (half 3) (boom 1))"));
+    assert_all_crash("map3_third", &program("Debug.toString (Maybe.map3 (\\a b c -> a + b + c) (half 2) (half 3) (boom 1))"));
+    assert_all_crash("default_unused", &program("String.fromInt (Maybe.withDefault (count 1) (half 2))"));
+    assert_all_crash("err_dropped", &program("String.fromInt (Result.withDefault 0 (Result.mapError count (Err 1)))"));
+    assert_all_crash("function_first", &program("Debug.toString (Maybe.map (if count 1 > 0 then negate else abs) (half 3))"));
+    // And where nothing crashes, nothing has changed.
+    assert_str_prog("map2_neither", &program("Debug.toString (Maybe.map2 (+) (half 3) (boom 0))"));
+}
