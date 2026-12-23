@@ -23385,7 +23385,8 @@ impl<'a> Codegen<'a> {
                 if args.len() == 2
                     && matches!(&func.kind, TypedKind::Foreign(module, name)
                         if module.as_str() == "Basics" && matches!(name.as_str(), "modBy" | "remainderBy"))
-                    && matches!(args[0].kind, TypedKind::Int(_) | TypedKind::Local(_)) =>
+                    && matches!(args[0].kind, TypedKind::Int(_) | TypedKind::Local(_))
+                    && self.held_as_number(&args[1], ctx) =>
             {
                 self.emit_i64(e, ctx, f)?;
                 self.emit_box_int_inline(ctx, f);
@@ -23394,6 +23395,25 @@ impl<'a> Codegen<'a> {
             other => return Err(format!("wasmgc: unsupported expression {other:?}")),
         }
         Ok(())
+    }
+
+    /// Whether an `Int` is there as the number it is, with nothing to take
+    /// apart: a literal, a local held as one, or arithmetic on those. Where
+    /// it is not, working on it as a number means taking an `Int` apart
+    /// first, which is as much code as the call it would save.
+    fn held_as_number(&self, e: &TypedExpr, ctx: &FnCtx) -> bool {
+        match &e.kind {
+            TypedKind::Int(_) => true,
+            TypedKind::Local(name) => {
+                ctx.lookup(name.as_str()).is_some_and(|slot| ctx.rep_of_local(slot) == Rep::I64)
+            }
+            TypedKind::Binop(op, _, _, left, right) => {
+                matches!(op.as_str(), "+" | "-" | "*" | "//")
+                    && self.held_as_number(left, ctx)
+                    && self.held_as_number(right, ctx)
+            }
+            _ => false,
+        }
     }
 
     /// Emit an `Int`-typed expression, leaving an unboxed `i64`.
@@ -30738,6 +30758,12 @@ impl<'a> Codegen<'a> {
                     Ok(())
                 }
             },
+            // The last of the constructors, with nothing to fall back on: the
+            // value is of one of them (the type checker saw to that) and is
+            // of none of the others, so it is not asked.
+            Some(((crate::decision::Test::Ctor { .. }, sub), [])) if default.is_none() => {
+                self.emit_dtree(sub, s, branches, scrut_ty, sink, shared, labels, ctx, f)
+            }
             Some(((test, sub), rest)) => {
                 let pat = test_pattern(test);
                 self.emit_test(&pat, dv, None, ctx, f)?;
@@ -30964,6 +30990,11 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 0 });
                 f.instruction(&Instruction::I32Const(ctor.index as i32));
                 f.instruction(&Instruction::I32Eq);
+                // Nothing to ask of what it holds: which constructor it is
+                // is the answer.
+                if !args.iter().any(non_trivial) {
+                    return Ok(());
+                }
                 f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
                 f.instruction(&Instruction::I32Const(1));
                 for (i, ap) in args.iter().enumerate() {
