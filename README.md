@@ -217,27 +217,58 @@ rather than by the type spelled out, which is most of how that came down from
 1133 ms.
 
 The native target has no elm counterpart to measure against. Two libraries,
-each with a `main` that pulls in every module:
+each as the source of a project whose `main` pulls in every module; the
+incremental build is after a change to one function in one of the library's
+modules:
 
 | native | full | incremental | no-op |
 |---|---|---|---|
-| terezka/elm-charts | 336 ms | 311 ms | 6 ms |
-| terezka/elm-charts `--dev` | 147 ms | 120 ms | 6 ms |
-| ianmackenzie/elm-geometry | 613 ms | 586 ms | 6 ms |
-| ianmackenzie/elm-geometry `--dev` | 193 ms | 164 ms | 6 ms |
+| terezka/elm-charts | 352 ms | 79 ms | 6 ms |
+| terezka/elm-charts `--dev` | 148 ms | 68 ms | 6 ms |
+| ianmackenzie/elm-geometry | 554 ms | 87 ms | 6 ms |
+| ianmackenzie/elm-geometry `--dev` | 191 ms | 73 ms | 6 ms |
 
-Nearly all of a native build is LLVM and the linker. The program is shared out
-between up to eight objects, about the same amount of it to each, and each is
-generated, optimized and turned into machine code by itself, on a thread of its
-own where there is one (`ALM_NATIVE_UNITS=n` to choose how many, `1` for the
-whole program as a single object; `ALM_JOBS` for the threads). How many objects
-depends on the program and not on the machine, so a program compiles to the
-same code wherever it is built. A function is optimized without sight of the
-functions in the other objects: cutting each of the benchmarks under
-[Runtime](#runtime) in four costs them 0.2% in instructions executed. `--dev`
-skips the optimizer.
+Nearly all of a native build is LLVM and the linker. The program is cut into
+objects of a few dozen functions each (46 for elm-charts, 93 for elm-geometry),
+and each is generated, optimized and turned into machine code by itself, on up
+to eight threads (`ALM_JOBS`). `--dev` skips the optimizer.
 
-These builds took 487 and 778 ms before the work on how fast native programs
+An object is compiled once for as long as what it was compiled from stays the
+same. It is kept in `.alm-stuff` under a hash of exactly that: the code of its
+own functions, and of each function elsewhere that it calls, how many
+arguments it takes and which of them as unboxed Floats, which is all a call is
+compiled against. For that to be worth anything a change has to leave the
+other objects as they were, so:
+
+- Where one object ends and the next begins is decided by the names of the
+  definitions there, and not by how much of the program came before: a
+  function that grows moves the ends of its own object at most. (The objects
+  used to be eight equal shares, and all of them shifted.)
+- A lambda and a temporary are numbered within the definition they are in, not
+  through the program, so a new one renames nothing outside it.
+- What starts the program, and so depends on all of it, is an object of its
+  own, compiled every time and next to nothing.
+
+After a change to one function that is two objects to compile, the function's
+and the one that starts the program; a change that only moves lines compiles
+the second alone, and one undone compiles nothing, since the objects it
+replaced are still there (up to 64 MB of those that the last build did not
+use). The incremental builds above were 311, 120, 586 and 164 ms when every
+object was compiled each time. What is left is the front end, some 20 ms of
+compiling, and the linker, which is half of it: 35 ms to link the runtime
+library with a program of any size. It is run as `cc` would run it but
+without `cc`, which took another 12 ms to work that out each time
+(`ALM_LINK_WITH_CC` for the old way).
+
+A function is optimized without sight of the functions in the other objects.
+That costs the benchmarks under [Runtime](#runtime) nothing that can be
+measured: with every definition in an object of its own they execute 0.2% more
+instructions than as one module. `ALM_NATIVE_UNITS=n` cuts a program into
+about `n` objects, `1` for a single module. How a program is cut depends on
+the program and not on the machine, so it compiles to the same code wherever
+it is built.
+
+The full builds took 487 and 778 ms before the work on how fast native programs
 run, and 1291 and 2693 ms after it: arithmetic, a field read or an allocation
 done where it stands is more for LLVM to optimize than a call to the library.
 Besides the threads, this is what brought that back:

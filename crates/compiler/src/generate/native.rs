@@ -293,11 +293,159 @@ fn link(
     if cfg!(not(target_os = "macos")) {
         args.extend([Path::new("-lm"), Path::new("-lpthread"), Path::new("-ldl")]);
     }
-    args.extend([Path::new("-o"), output]);
     stages.done("write inputs");
-    let linked = run_linker("cc", &args);
+    let linked = match kept.and_then(|kept| DirectLinker::known(kept, &args, output)) {
+        Some(direct) => direct.run().or_else(|_| {
+            // Whatever went wrong, `cc` is who says what, and who is asked
+            // again the next time.
+            direct.forget();
+            run_cc(&args, output)
+        }),
+        None => run_cc(&args, output),
+    };
     stages.done("link");
     linked
+}
+
+fn run_cc(inputs: &[&Path], output: &Path) -> Result<(), String> {
+    let mut args = inputs.to_vec();
+    args.extend([Path::new("-o"), output]);
+    run_linker("cc", &args)
+}
+
+/// The linker, run as `cc` would run it but without `cc`.
+///
+/// `cc` links nothing itself: it works out where the linker and the system's
+/// libraries are and runs the linker, and that takes it 12 ms of the 45 a
+/// program takes to link, every time, to arrive at the same answer. So the
+/// answer is kept with the rest of what a project keeps (`link_inputs`): `cc`
+/// is asked what it would run (`-###`) and that is run from then on, for as
+/// long as nothing it was worked out from has changed (`stamp`). Should the
+/// linker fail run this way, `cc` is run as before, and asked again next
+/// time.
+///
+/// Only where `cc` is known to answer in this form, which is on macOS; and
+/// `ALM_LINK_WITH_CC` has `cc` run every time.
+struct DirectLinker {
+    file: PathBuf,
+    command: Vec<std::ffi::OsString>,
+}
+
+impl DirectLinker {
+    const INPUTS: &'static str = "@inputs";
+    const OUTPUT: &'static str = "@output";
+
+    fn known(kept: &Path, inputs: &[&Path], output: &Path) -> Option<DirectLinker> {
+        if !cfg!(target_os = "macos") || std::env::var_os("ALM_LINK_WITH_CC").is_some() {
+            return None;
+        }
+        let file = kept.join(env!("ALM_LINK_INPUTS_ID")).join("linker");
+        let template = DirectLinker::read(&file).or_else(|| {
+            let template = DirectLinker::ask(inputs, output)?;
+            let stamp = DirectLinker::stamp(&template[0]);
+            // Whole or not at all: another build may be reading it.
+            let written = file.with_extension(format!("{}.tmp", std::process::id()));
+            std::fs::write(&written, format!("{stamp}\n{}\n", template.join("\n"))).ok()?;
+            std::fs::rename(&written, &file).ok()?;
+            Some(template)
+        })?;
+        let mut command: Vec<std::ffi::OsString> = Vec::with_capacity(template.len() + inputs.len());
+        for arg in template {
+            match arg.as_str() {
+                DirectLinker::INPUTS => command.extend(inputs.iter().map(|input| input.as_os_str().to_owned())),
+                DirectLinker::OUTPUT => command.push(output.as_os_str().to_owned()),
+                _ => command.push(arg.into()),
+            }
+        }
+        Some(DirectLinker { file, command })
+    }
+
+    /// What was kept, if it is still what `cc` would say.
+    fn read(file: &Path) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(file).ok()?;
+        let mut lines = text.lines();
+        let stamp = lines.next()?;
+        let template: Vec<String> = lines.map(str::to_string).collect();
+        (template.len() > 2 && stamp == DirectLinker::stamp(&template[0])).then_some(template)
+    }
+
+    /// Everything `cc` goes by, as far as can be told without running it:
+    /// which `cc` it is, which Xcode is selected, the variables that point
+    /// it elsewhere, and the linker itself, which is replaced when the
+    /// tools are.
+    fn stamp(linker: &str) -> String {
+        let cc = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path).map(|dir| dir.join("cc")).find(|cc| cc.is_file())
+        });
+        let variables: Vec<Option<std::ffi::OsString>> =
+            ["DEVELOPER_DIR", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "TOOLCHAINS"]
+                .iter()
+                .map(std::env::var_os)
+                .collect();
+        let selected = std::fs::read_link("/var/db/xcode_select_link").ok();
+        let found = std::fs::metadata(linker).ok().map(|found| (found.len(), found.modified().ok()));
+        format!("{cc:?} {selected:?} {variables:?} {found:?}").replace('\n', " ")
+    }
+
+    /// Ask `cc` what it would run to link these, and put `INPUTS` and
+    /// `OUTPUT` where they are in it. None unless it is the linker, with
+    /// the inputs side by side and in order.
+    fn ask(inputs: &[&Path], output: &Path) -> Option<Vec<String>> {
+        let asked = Command::new("cc").arg("-###").args(inputs).arg("-o").arg(output).output().ok()?;
+        if !asked.status.success() {
+            return None;
+        }
+        let said = String::from_utf8(asked.stderr).ok()?;
+        let line = said.lines().rev().find(|line| line.trim_start().starts_with('"'))?;
+        // Each argument is in double quotes, with a backslash before a
+        // quote or a backslash in it.
+        let mut args: Vec<String> = Vec::new();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c != '"' {
+                continue;
+            }
+            let mut arg = String::new();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => arg.push(chars.next()?),
+                    c => arg.push(c),
+                }
+            }
+            args.push(arg);
+        }
+        if Path::new(args.first()?).file_name()? != "ld" || args.iter().any(|arg| arg.contains('\n')) {
+            return None;
+        }
+        let inputs: Vec<&str> = inputs.iter().map(|input| input.to_str()).collect::<Option<_>>()?;
+        let first = args.iter().position(|arg| arg == inputs[0])?;
+        if args.get(first..first + inputs.len())? != inputs {
+            return None;
+        }
+        args.splice(first..first + inputs.len(), [DirectLinker::INPUTS.to_string()]);
+        let at = args.iter().position(|arg| arg == "-o")? + 1;
+        if args.get(at)? != output.to_str()? {
+            return None;
+        }
+        args[at] = DirectLinker::OUTPUT.to_string();
+        Some(args)
+    }
+
+    fn run(&self) -> Result<(), String> {
+        let done = Command::new(&self.command[0])
+            .args(&self.command[1..])
+            .output()
+            .map_err(|e| format!("could not run the linker: {e}"))?;
+        match done.status.success() {
+            true => Ok(()),
+            false => Err(format!("linking failed:\n{}", String::from_utf8_lossy(&done.stderr))),
+        }
+    }
+
+    fn forget(&self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
 }
 
 /// What every native program is linked with, and the name each goes by:
@@ -402,10 +550,13 @@ fn host_machine(opt: OptLevel) -> Result<(inkwell::targets::TargetTriple, Target
 ///
 /// It is small next to a program, and so there are many objects to one: that
 /// is what an object kept from the last build is worth (`emit_units`), since
-/// a change is then a small part of the program to compile again. A build
-/// from nothing pays for it with what each object costs to set up, a few
-/// milliseconds.
-const UNIT_WEIGHT: usize = 1_500;
+/// what a change has compiled again is the object it is in, at some 70
+/// microseconds to a unit of weight with the optimizer on. A build from
+/// nothing pays for it with what each object costs to set up: elm-geometry,
+/// 58,000 in weight, took 417 ms in objects of 1,500, 428 ms in objects of
+/// 750 and 447 ms in objects of 400, and its largest object 172, 86 and
+/// 57 ms.
+const UNIT_WEIGHT: usize = 750;
 
 /// How much there is of an expression: the expressions it is made of, one
 /// by one. It is what a program is shared out between objects by, so all it
@@ -448,15 +599,12 @@ struct Unit {
 /// (`emit_units`): that thread has to know what is its own.
 ///
 /// Where one run ends and the next begins is up to what is there, and not to
-/// how much came before it: after a top-level definition (and the lambdas
-/// and local functions lifted out of it, which precede it and carry its
-/// name) whose name hashes to less than its weight, out of a number that
-/// makes that once in `UNIT_WEIGHT` or so. So a change to one definition
+/// how much came before it: see `Plan::share`. So a change to one definition
 /// moves the ends of its own object at most, and every other object is what
 /// it was the last time: which is what lets them be kept. (Runs of equal
 /// weight, which this used to make, all move when any one function grows.)
 struct Plan<'a> {
-    /// None for a program that is one module.
+    /// None of them for a program that is one module.
     units: Vec<Unit>,
     /// The `weight` of the whole program.
     weight: usize,
@@ -510,7 +658,7 @@ impl<'a> Plan<'a> {
         let lifted_from = |name: &str, root: &str| {
             name.len() > root.len() && name.starts_with(root) && name.as_bytes()[root.len()] == b'$'
         };
-        let mut groups: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
         let mut end = functions;
         while end > 0 {
             let root = program.functions[end - 1].name.as_str();
@@ -518,16 +666,24 @@ impl<'a> Plan<'a> {
             while start > 0 && lifted_from(&program.functions[start - 1].name, root) {
                 start -= 1;
             }
-            groups.push((start..end, root));
+            groups.push(Group::of(start..end, root, &weights));
             end = start;
         }
         groups.reverse();
         groups.extend(
-            program.values.iter().enumerate().map(|(at, value)| (functions + at..functions + at + 1, value.name.as_str())),
+            program
+                .values
+                .iter()
+                .enumerate()
+                .map(|(at, value)| Group::of(functions + at..functions + at + 1, &value.name, &weights)),
         );
 
-        let (least, most) = (target / 2, target * 2);
-        let cut = |plan: &mut Plan<'a>, items: std::ops::Range<usize>, weight: usize| {
+        let mut runs = Vec::new();
+        Plan::share(&groups, target, 0, &mut runs);
+        if runs.len() < 2 {
+            return plan;
+        }
+        for (items, weight) in runs {
             let name = match items.start < functions {
                 true => program.functions[items.start].name.clone(),
                 false => program.values[items.start - functions].name.clone(),
@@ -538,24 +694,85 @@ impl<'a> Plan<'a> {
                 values: items.start.max(functions) - functions..items.end.max(functions) - functions,
                 weight,
             });
-        };
-        let (mut start, mut filled) = (0, 0);
-        for (items, root) in groups {
-            let weight: usize = weights[items.clone()].iter().sum();
-            filled += weight;
-            let chosen = crate::cache::hash_str(root) % ((target - least).max(1) as u64) < weight as u64;
-            if filled >= most || (filled >= least && chosen) {
-                cut(&mut plan, start..items.end, filled);
-                (start, filled) = (items.end, 0);
-            }
-        }
-        if start < weights.len() {
-            cut(&mut plan, start..weights.len(), filled);
-        }
-        if plan.units.len() < 2 {
-            plan.units.clear();
         }
         plan
+    }
+
+    /// `groups`, in runs of about `target`: which items of the program each
+    /// is (functions first, then values), and its weight.
+    ///
+    /// A run ends after a definition whose name says so: one that hashes to
+    /// less than the definition's weight, out of `target`, which is one
+    /// definition in a `target` of weight or so. A run that would be very
+    /// short goes on to the next such definition. Nothing in that looks
+    /// back further than the run, so after a change the runs are the same
+    /// as before from the first end that both have.
+    ///
+    /// A run that comes out long, more than two of `target`, is shared out
+    /// the same way within itself, by definitions twice as likely to end a
+    /// run (`level`), and so on: what a change moves then is inside that
+    /// run. Only a run no definition would end, after four rounds of that,
+    /// is cut by weight.
+    fn share(groups: &[Group], target: usize, level: u32, runs: &mut Vec<(std::ops::Range<usize>, usize)>) {
+        let (Some(first), Some(last)) = (groups.first(), groups.last()) else { return };
+        let (least, most) = (target / 4, target * 2);
+        let total: usize = groups.iter().map(|group| group.weight).sum();
+        if total <= most || groups.len() == 1 {
+            runs.push((first.items.start..last.items.end, total));
+            return;
+        }
+        let by_weight = level > 4;
+        let mut ends = Vec::new();
+        let mut filled = 0;
+        for (at, group) in groups.iter().enumerate() {
+            filled += group.weight;
+            let ended = match by_weight {
+                true => filled >= target,
+                false => filled >= least && group.hash % (target as u64) < (group.weight as u64) << level,
+            };
+            if ended {
+                ends.push(at + 1);
+                filled = 0;
+            }
+        }
+        // What is left after the last end is a run too, or, of very little,
+        // part of the last.
+        if filled > 0 {
+            if filled < least && !ends.is_empty() {
+                ends.pop();
+            }
+            ends.push(groups.len());
+        }
+        let mut start = 0;
+        for end in ends {
+            match by_weight {
+                true => {
+                    let run = &groups[start..end];
+                    runs.push((
+                        run[0].items.start..run[run.len() - 1].items.end,
+                        run.iter().map(|group| group.weight).sum(),
+                    ));
+                }
+                false => Plan::share(&groups[start..end], target, level + 1, runs),
+            }
+            start = end;
+        }
+    }
+}
+
+/// A top-level definition with what was lifted out of it, for `Plan::share`:
+/// which items of the program it is, how much there is of it, and what its
+/// name hashes to.
+struct Group {
+    items: std::ops::Range<usize>,
+    weight: usize,
+    hash: u64,
+}
+
+impl Group {
+    fn of(items: std::ops::Range<usize>, root: &str, weights: &[usize]) -> Group {
+        let weight = weights[items.clone()].iter().sum();
+        Group { items, weight, hash: crate::cache::hash_str(root) }
     }
 }
 
@@ -669,21 +886,26 @@ impl Kept {
         format!("{:016x}{:016x}", feed.0.finish(), feed.1.finish())
     }
 
-    /// The build is over and these are the objects it used: they are the
-    /// newest here now, and of the others the oldest go, down to
-    /// `KEPT_UNUSED` bytes of them. So does what a build that never
-    /// finished left half written.
+    /// Whether an object is here; and if it is, it is from now on among the
+    /// newest here, which keeps it from being cleared away (`tidy`) by a
+    /// build of another of the project's programs that is going on.
+    fn has(&self, object: &Path) -> bool {
+        std::fs::File::options()
+            .write(true)
+            .open(object)
+            .is_ok_and(|file| file.set_modified(std::time::SystemTime::now()).is_ok())
+    }
+
+    /// The build is over and these are the objects it used. Of the others
+    /// the oldest go, down to `KEPT_UNUSED` bytes of them, and so does what
+    /// a build that never finished left half written.
     fn tidy(&self, used: &[PathBuf]) {
         let now = std::time::SystemTime::now();
         let stale = |path: &Path, modified: std::time::SystemTime| {
             path.extension().is_some_and(|extension| extension == "tmp")
                 && now.duration_since(modified).is_ok_and(|age| age.as_secs() > 3600)
         };
-        for path in used {
-            if let Ok(file) = std::fs::File::options().write(true).open(path) {
-                let _ = file.set_modified(now);
-            }
-        }
+        let used: std::collections::HashSet<&PathBuf> = used.iter().collect();
         let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
         let mut unused: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
             .flatten()
@@ -786,6 +1008,7 @@ fn optimize(module: &Module, context: &Context, machine: &TargetMachine, opt: Op
 /// `ALM_DUMP_IR` leaves each optimized module beside its object, as
 /// `program.<n>.ll`; `ALM_DUMP_IR_PRE` each as it was generated, as
 /// `program.<n>.pre.ll`. (Nothing is kept or taken from what is kept then.)
+/// With `ALM_TIMING`, `ALM_TIMING_UNITS` lists the weight of every share.
 fn emit_units(
     program: &Program,
     plan: &Plan,
@@ -841,6 +1064,11 @@ fn emit_units(
     objects.sort();
     let objects: Vec<PathBuf> = objects.into_iter().map(|(_, object)| object).collect();
     stages.done("units");
+    if std::env::var_os("ALM_TIMING_UNITS").is_some() {
+        let mut weights: Vec<usize> = plan.units.iter().map(|unit| unit.weight).collect();
+        weights.sort();
+        stages.notes.push(format!("unit weights: {weights:?}"));
+    }
     stages.notes.push(format!(
         "{} units (of a weight of {}), {compiled} of them compiled, on {threads} threads, of whose time: emit {:.0} ms, optimize {:.0} ms, object {:.0} ms; the longest unit {longest:.0} ms",
         units + 1, plan.weight, spent.emit, spent.optimize, spent.object
@@ -889,7 +1117,7 @@ fn emit_unit(
         (Some((share, mentions)), Some(kept)) => {
             let key = kept.key(program, plan, share, mentions);
             let object = kept.dir.join(format!("{key}.o"));
-            if object.is_file() {
+            if kept.has(&object) {
                 spent.emit = lap();
                 spent.kept = true;
                 return Ok((object, spent));
