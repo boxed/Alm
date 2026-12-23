@@ -776,3 +776,26 @@ fn concat_of_a_long_list() {
     );
     assert_eq!(out, "800001,45000150003");
 }
+
+// A `case` or a `let` in the middle of an expression is written as statements
+// in front of the statement it is in. What was written before it is still
+// worked out before it, which `Debug.log` shows.
+#[test]
+fn hoisted_statements_keep_the_order_things_are_worked_out_in() {
+    let source = include_str!("fixtures/HoistOrder.elm");
+    let javascript = common::compile_single("Test.elm", source);
+    // No function is made and called on the spot for any of them.
+    let order = javascript.lines().find(|l| l.starts_with("var $Test$order = ")).expect("order is there");
+    assert!(!order.contains("(function () {"), "{order}");
+    let js_path = common::write_js("e2e", &javascript);
+    let out = common::run_node(
+        &format!("console.log(require({:?}).Elm['Test']['main']);", js_path.to_str().unwrap()),
+        &javascript,
+    );
+    let logged: Vec<&str> = out.lines().map(|l| l.split(':').next().unwrap()).collect();
+    assert_eq!(
+        logged[..logged.len() - 1],
+        ["a", "m", "x", "c", "t1", "k", "l1", "l2", "l3", "p", "q", "left", "right", "left2", "s1", "s2", "s3", "u1", "u2", "c1", "c2", "c3"]
+    );
+    assert_eq!(out.lines().last().unwrap(), "((123,(1,2),[1,1,3]),({ p = 1, q = 1 },True,True),(3,{ p = 5, q = 6 },2))");
+}

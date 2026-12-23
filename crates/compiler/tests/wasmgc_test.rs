@@ -6736,3 +6736,14 @@ fn any_and_all_as_loops() {
     let out = str_prog("any_all", include_str!("fixtures/AnyAll.elm"), true);
     assert!(out.starts_with("[False,True,True,True,False]\n[True,False,False,False,True]\n(False,True)\n"), "{out}");
 }
+
+// A `case` or a `let` in the middle of an expression. The JavaScript back end
+// writes them as statements ahead of the statement they are in (it has no
+// expression for them), so this is its test: what is worked out, and only
+// when it is wanted, is the same as on the other two.
+#[test]
+fn case_and_let_inside_an_expression() {
+    let out = str_prog("hoisted", include_str!("fixtures/Hoisted.elm"), true);
+    assert!(out.starts_with("[[531,503,413,1161],[131,103,13,761]]\n[1,-3,7,3]\n"), "{out}");
+    assert!(out.ends_with("\n[4,20,110]\n(13,[2,4,33,8,10,66,14])\n[24,2]\n[11,-2,-2]\n(5,127,[3,10,1,6])"), "{out}");
+}

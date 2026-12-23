@@ -129,6 +129,9 @@ fn gen_bundle(
         src_idx: None,
         cursors: HashMap::new(),
         cursor_fn: None,
+        pre: Vec::new(),
+        hoist: false,
+        depth: 0,
     };
 
     write_preamble(&mut gen.out);
@@ -180,6 +183,9 @@ fn write_preamble(out: &mut String) {
         src_idx: None,
         cursors: HashMap::new(),
         cursor_fn: None,
+        pre: Vec::new(),
+        hoist: false,
+        depth: 0,
     };
     gen.out.push_str("(function () {\n'use strict';\n\n");
     gen.out.push_str(&runtime_source());
@@ -422,6 +428,9 @@ pub fn module_chunk(module: &can::Module) -> (String, Vec<Name>) {
         src_idx: None,
         cursors: HashMap::new(),
         cursor_fn: None,
+        pre: Vec::new(),
+        hoist: false,
+        depth: 0,
     };
     let exports = gen.emit_module(module, None);
     (gen.out, exports)
@@ -927,6 +936,19 @@ struct Generator {
     cursors: HashMap<Name, CursorVar>,
     /// The function being emitted, when some of its parameters are cursors.
     cursor_fn: Option<CursorFn>,
+    /// Statements the expression being emitted needs run before the statement
+    /// it is part of: a `case` or a `let` in the middle of an expression,
+    /// which JavaScript has no expression for. See `lifted`.
+    pre: Vec<Mapped>,
+    /// Whether the expression being emitted may add to `pre`. Only the places
+    /// that put `pre` in front of what they emit turn it on (`lifted`), so an
+    /// expression emitted from anywhere else falls back to a function called
+    /// where it is written.
+    hoist: bool,
+    /// How many functions deep the code being emitted is. At 0, the top of a
+    /// module, a statement would declare its temporaries for the whole
+    /// bundle, and nothing is hoisted.
+    depth: usize,
 }
 
 /// A local that holds a list, kept as a cursor: the chunk in the JS variable
@@ -1029,6 +1051,115 @@ impl Generator {
     fn fresh_temp(&mut self) -> String {
         self.temp_counter += 1;
         format!("_v{}", self.temp_counter)
+    }
+
+    /// `expr` for a place that statements can go in front of: the statements
+    /// it needs run first, and the expression for its value after them. A
+    /// `case` in the middle of it is such a statement, leaving its value in a
+    /// variable, where it used to be a function made and called on the spot.
+    fn lifted(&mut self, expr: &can::Expr) -> (Mapped, Mapped) {
+        let outer = std::mem::take(&mut self.pre);
+        let was = std::mem::replace(&mut self.hoist, self.depth > 0 && hoist_enabled());
+        let value = self.expr(expr);
+        self.hoist = was;
+        let mut pre = Mapped::default();
+        for statement in std::mem::replace(&mut self.pre, outer) {
+            pre.push(statement);
+        }
+        (pre, value)
+    }
+
+    /// Whether `expr` is better emitted as statements that assign its value
+    /// than as an expression: a `let`, a `case`, or an `if` with one inside.
+    fn wants_block(&self, expr: &can::Expr) -> bool {
+        self.depth > 0
+            && hoist_enabled()
+            && match &expr.value {
+                can::Expr_::Let(..) | can::Expr_::Case(..) => true,
+                can::Expr_::If(..) => wants_stmts(expr),
+                _ => false,
+            }
+    }
+
+    /// The statements that leave the value of `expr` in `target`, a variable
+    /// declared already. They are one statement, and what they declare is
+    /// theirs alone.
+    fn assigned(&mut self, expr: &can::Expr, target: &str) -> Mapped {
+        let outer = std::mem::take(&mut self.pre);
+        let was = std::mem::replace(&mut self.hoist, false);
+        let tail = Tail::Assign { target: target.to_string(), exit: None };
+        // A `let` declares names of the program's, which need a block of
+        // their own. A `case` makes one, and an `if` has one for each branch.
+        let braces = matches!(expr.value, can::Expr_::Let(..));
+        let mut out = Mapped::raw(if braces { "{ " } else { "" });
+        out.push(self.stmts(expr, &tail));
+        if braces {
+            out.push_str(" }");
+        }
+        self.hoist = was;
+        self.pre = outer;
+        out
+    }
+
+    /// `let name = expr; `, with the statements the expression needs.
+    fn bind(&mut self, name: &str, expr: &can::Expr, out: &mut Mapped) {
+        if self.wants_block(expr) {
+            out.push_str(&format!("let {}; ", name));
+            out.push(self.assigned(expr, name));
+            out.push_str(" ");
+        } else {
+            let (pre, value) = self.lifted(expr);
+            out.push(pre);
+            out.push_str(&format!("let {} = ", name));
+            out.push(value);
+            out.push_str("; ");
+        }
+    }
+
+    /// Expressions that are all worked out, in this order, where they are
+    /// written. If one of them puts statements in front (`pre`), those run
+    /// before any of the earlier ones would have, so an earlier one that does
+    /// more than name a value is given a variable ahead of them: nothing is
+    /// worked out in another order than it was written in.
+    fn operands(&mut self, exprs: &[&can::Expr]) -> Vec<Mapped> {
+        let mut out: Vec<Mapped> = Vec::with_capacity(exprs.len());
+        let mut settled: Vec<bool> = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            let mark = self.pre.len();
+            let value = self.expr(expr);
+            if self.pre.len() > mark {
+                let mut at = mark;
+                for (earlier, settled) in out.iter_mut().zip(settled.iter_mut()) {
+                    if *settled {
+                        continue;
+                    }
+                    let temp = self.fresh_temp();
+                    let mut statement = Mapped::raw(format!("let {} = ", temp));
+                    statement.push(std::mem::replace(earlier, Mapped::raw(temp)));
+                    statement.push_str("; ");
+                    self.pre.insert(at, statement);
+                    at += 1;
+                    *settled = true;
+                }
+            }
+            // (A variable of the compiler's own is one it never assigns again.)
+            settled.push(self.inert(expr) || is_temp(&value.text));
+            out.push(value);
+        }
+        out
+    }
+
+    /// An expression that does nothing when it is worked out but name a
+    /// value: when that happens makes no difference to anything.
+    fn inert(&self, expr: &can::Expr) -> bool {
+        use can::Expr_::*;
+        match &expr.value {
+            VarLocal(_) | VarForeign(..) | VarCtor(..) | Chr(_) | Str(_) | Int(_) | Float(_)
+            | Accessor(_) | Unit | Lambda(..) | Shader(_) => true,
+            VarTopLevel(name) => !self.cyclic_values.contains(name),
+            Access(record, _) => self.inert(record),
+            _ => false,
+        }
     }
 
     /// Advance the lazy `(line, col)` cursor over any output appended since the
@@ -1473,6 +1604,10 @@ impl Generator {
         }
 
         // Build the body as a Mapped so sub-expression positions survive.
+        // Its statements are its own: nothing in it is hoisted out of it.
+        let outer_pre = std::mem::take(&mut self.pre);
+        let outer_hoist = std::mem::replace(&mut self.hoist, false);
+        self.depth += 1;
         let mut body_js = Mapped::default();
         body_js.push_str(&before_loop);
         if looping {
@@ -1495,6 +1630,9 @@ impl Generator {
             body_js.push_str(&prelude);
             body_js.push(self.stmts(body, &Tail::Return));
         }
+        self.depth -= 1;
+        self.hoist = outer_hoist;
+        self.pre = outer_pre;
         self.cursors = outer_cursors;
         self.cursor_fn = outer_fn;
 
@@ -1551,9 +1689,18 @@ impl Generator {
         match &expr.value {
             If(branches, otherwise) => {
                 let mut out = Mapped::default();
-                for (condition, branch) in branches {
+                let mut open = 0;
+                for (i, (condition, branch)) in branches.iter().enumerate() {
+                    let (pre, condition) = self.lifted(condition);
+                    // What a later condition needs run first runs only if the
+                    // conditions before it were false: inside their `else`.
+                    if i > 0 && !pre.text.is_empty() {
+                        out.push_str("{ ");
+                        open += 1;
+                    }
+                    out.push(pre);
                     out.push_str("if (");
-                    out.push(self.expr(condition));
+                    out.push(condition);
                     out.push_str(") { ");
                     out.push(self.stmts(branch, tail));
                     out.push_str(" } else ");
@@ -1561,6 +1708,7 @@ impl Generator {
                 out.push_str("{ ");
                 out.push(self.stmts(otherwise, tail));
                 out.push_str(" }");
+                out.push_str(&" }".repeat(open));
                 out
             }
             Let(decls, body) => {
@@ -1569,6 +1717,18 @@ impl Generator {
                     self.let_decl_stmts(decl, &mut out);
                 }
                 out.push(self.stmts(body, tail));
+                out
+            }
+            // A `case` whose branches assign: each one leaves by a `break`
+            // out of the whole of it, since what follows a branch in the
+            // JavaScript may be another branch.
+            Case(..) if matches!(tail, Tail::Assign { exit: None, .. }) => {
+                let Tail::Assign { target, .. } = tail else { unreachable!() };
+                let label = self.fresh_temp();
+                let inner = Tail::Assign { target: target.clone(), exit: Some(label.clone()) };
+                let mut out = Mapped::raw(format!("{}: {{ ", label));
+                out.push(self.stmts(expr, &inner));
+                out.push_str(" }");
                 out
             }
             Case(scrutinee, branches) => {
@@ -1597,9 +1757,8 @@ impl Generator {
                     Some(path) => (path, Mapped::default()),
                     None => {
                         let temp = self.fresh_temp();
-                        let mut out = Mapped::raw(format!("let {} = ", temp));
-                        out.push(self.expr(scrutinee));
-                        out.push_str("; ");
+                        let mut out = Mapped::default();
+                        self.bind(&temp, scrutinee, &mut out);
                         (temp, out)
                     }
                 };
@@ -1656,8 +1815,9 @@ impl Generator {
                     && matches!(tail, Tail::Loop { name, self_kind, params, .. }
                         if has_self_tail_call(name, *self_kind, params.len(), right)) =>
             {
-                let mut out = Mapped::raw("if (");
-                out.push(self.expr(left));
+                let (mut out, left) = self.lifted(left);
+                out.push_str("if (");
+                out.push(left);
                 if op.as_str() == "||" {
                     out.push_str(") { return true; } else { ");
                     out.push(self.stmts(right, tail));
@@ -1676,12 +1836,20 @@ impl Generator {
                     if let Some((heads, call_args)) = found {
                         // The elements go on the end of the list being built,
                         // in the order they would have been worked out in.
-                        let mut out = Mapped::raw(format!("{}.push(", onto));
+                        let outer = std::mem::take(&mut self.pre);
+                        let was = std::mem::replace(&mut self.hoist, self.depth > 0 && hoist_enabled());
+                        let heads = self.operands(&heads);
+                        self.hoist = was;
+                        let mut out = Mapped::default();
+                        for statement in std::mem::replace(&mut self.pre, outer) {
+                            out.push(statement);
+                        }
+                        out.push_str(&format!("{}.push(", onto));
                         for (i, head) in heads.into_iter().enumerate() {
                             if i > 0 {
                                 out.push_str(", ");
                             }
-                            out.push(self.expr(head));
+                            out.push(head);
                         }
                         out.push_str("); ");
                         out.push(self.jump(call_args, params));
@@ -1698,14 +1866,28 @@ impl Generator {
     /// function that has been building a list on its way round the loop (see
     /// `cons_onto_self`), that list goes in front of it.
     fn give_back(&mut self, expr: &can::Expr, tail: &Tail) -> Mapped {
-        let mut out = Mapped::raw("return ");
+        let (mut out, value) = self.lifted(expr);
         match tail {
+            // The value goes to a variable, and if a `case` is being left,
+            // out of it.
+            Tail::Assign { target, exit } => {
+                out.push_str(&format!("{} = ", target));
+                out.push(value);
+                out.push_str(";");
+                if let Some(label) = exit {
+                    out.push_str(&format!(" break {};", label));
+                }
+                return out;
+            }
             Tail::Loop { onto: Some(onto), .. } => {
-                out.push_str(&format!("_List_fromArrayOnto({}, ", onto));
-                out.push(self.expr(expr));
+                out.push_str(&format!("return _List_fromArrayOnto({}, ", onto));
+                out.push(value);
                 out.push_str(")");
             }
-            _ => out.push(self.expr(expr)),
+            _ => {
+                out.push_str("return ");
+                out.push(value);
+            }
         }
         out.push_str(";");
         out
@@ -1747,16 +1929,12 @@ impl Generator {
                         }
                     }
                     let temp = self.fresh_temp();
-                    out.push_str(&format!("let {} = ", temp));
-                    out.push(self.expr(arg));
-                    out.push_str("; ");
+                    self.bind(&temp, arg, &mut out);
                     write!(assign, "{} = {}; ", param, temp).unwrap();
                 }
                 (LoopParam::Plain(param), Some(_)) => {
                     let temp = self.fresh_temp();
-                    out.push_str(&format!("let {} = ", temp));
-                    out.push(self.expr(arg));
-                    out.push_str("; ");
+                    self.bind(&temp, arg, &mut out);
                     write!(assign, "{} = {}; ", param, temp).unwrap();
                 }
                 // The cursor the parameter already is.
@@ -1778,9 +1956,7 @@ impl Generator {
                 // and the index it starts at.
                 (LoopParam::Cursor(n, o), None) => {
                     let temp = self.fresh_temp();
-                    out.push_str(&format!("let {} = ", temp));
-                    out.push(self.expr(arg));
-                    out.push_str("; ");
+                    self.bind(&temp, arg, &mut out);
                     write!(assign, "{} = {}; {} = {}.o; ", n, temp, o, temp)
                         .unwrap();
                 }
@@ -2217,7 +2393,9 @@ impl Generator {
             return None;
         }
         let mut out = Mapped::raw(format!("{}(", worker));
-        for (i, arg) in args.iter().enumerate() {
+        // (A cursor argument is a local, and is read below as its cursor.)
+        let values = self.operands(&args.iter().collect::<Vec<_>>());
+        for (i, (arg, value)) in args.iter().zip(values).enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -2231,7 +2409,7 @@ impl Generator {
                         }
                     }
                 }
-                _ => out.push(self.expr(arg)),
+                _ => out.push(value),
             }
         }
         out.push_str(")");
@@ -2253,9 +2431,7 @@ impl Generator {
                     Some(path) => path,
                     None => {
                         let temp = self.fresh_temp();
-                        out.push_str(&format!("let {} = ", temp));
-                        out.push(self.expr(value));
-                        out.push_str("; ");
+                        self.bind(&temp, value, out);
                         temp
                     }
                 };
@@ -2270,6 +2446,20 @@ impl Generator {
 
     fn let_def(&mut self, def: &can::Def, out: &mut Mapped) {
         let name = sanitize(&def.name.value);
+        if def.args.is_empty() && !matches!(def.body.value, can::Expr_::Lambda(..)) {
+            // The statements of the value assign to the name. If the value
+            // has the same name for something of its own (alm lets it, where
+            // elm calls it shadowing), they would assign to that: they get a
+            // variable no program can name.
+            if self.wants_block(&def.body) && rebinds(&def.body, &def.name.value) {
+                let temp = self.fresh_temp();
+                self.bind(&temp, &def.body, out);
+                out.push_str(&format!("let {} = {}; ", name, temp));
+            } else {
+                self.bind(&name, &def.body, out);
+            }
+            return;
+        }
         let worker_name = format!("{}$c", name);
         let (worker, value) = self.def_parts(def, SelfRef::Local, &worker_name);
         if let Some(worker) = worker {
@@ -2320,11 +2510,12 @@ impl Generator {
                     Mapped::raw("_List_Nil")
                 } else {
                     let mut out = Mapped::raw("_List_fromArray([");
-                    for (i, e) in items.iter().enumerate() {
+                    let items = self.operands(&items.iter().collect::<Vec<_>>());
+                    for (i, item) in items.into_iter().enumerate() {
                         if i > 0 {
                             out.push_str(", ");
                         }
-                        out.push(self.expr(e));
+                        out.push(item);
                     }
                     out.push_str("])");
                     out
@@ -2370,8 +2561,10 @@ impl Generator {
                         }
                     }
                 }
-                let func_js = self.expr(func);
-                let arg_js: Vec<Mapped> = args.iter().map(|a| self.expr(a)).collect();
+                let mut all: Vec<&can::Expr> = vec![&**func];
+                all.extend(args.iter());
+                let mut arg_js = self.operands(&all);
+                let func_js = arg_js.remove(0);
                 let mut out = Mapped::default();
                 if arg_js.len() == 1 {
                     let mut arg_iter = arg_js.into_iter();
@@ -2390,7 +2583,20 @@ impl Generator {
                 }
                 out
             }
+            // A `let`, a `case`, or an `if` with one of them in it, where
+            // statements can go in front: they leave the value in a variable.
+            Let(..) | Case(..) | If(..) if self.hoist && self.wants_block(expr) => {
+                let temp = self.fresh_temp();
+                let mut statement = Mapped::raw(format!("let {}; ", temp));
+                statement.push(self.assigned(expr, &temp));
+                statement.push_str(" ");
+                self.pre.push(statement);
+                Mapped::raw(temp)
+            }
             If(branches, otherwise) => {
+                // Only one branch is worked out, so nothing in a branch may
+                // put a statement in front of the whole.
+                let was = std::mem::replace(&mut self.hoist, false);
                 let mut out = Mapped::default();
                 for (condition, branch) in branches {
                     out.push_str("(");
@@ -2401,12 +2607,21 @@ impl Generator {
                 }
                 out.push(self.expr(otherwise));
                 out.push_str(&")".repeat(branches.len()));
+                self.hoist = was;
                 out
             }
+            // A function made and called where it stands, with the statements
+            // in it.
             Let(..) | Case(..) => {
+                let outer = std::mem::take(&mut self.pre);
+                let was = std::mem::replace(&mut self.hoist, false);
+                self.depth += 1;
                 let mut out = Mapped::raw("(function () { ");
                 out.push(self.stmts(expr, &Tail::Return));
                 out.push_str(" })()");
+                self.depth -= 1;
+                self.hoist = was;
+                self.pre = outer;
                 out
             }
             Accessor(field) => Mapped::raw(format!("function ($) {{ return $.{}; }}", field)),
@@ -2421,23 +2636,27 @@ impl Generator {
             // record was made with (which is the order `Debug.toString`
             // prints them in).
             Update(record, fields) => {
+                let mut all: Vec<&can::Expr> = vec![&**record];
+                all.extend(fields.iter().map(|(_, value)| value));
+                let mut values = self.operands(&all).into_iter();
                 let mut out = Mapped::raw("{ ...");
-                out.push(self.expr(record));
-                for (field, value) in fields.iter() {
+                out.push(values.next().unwrap());
+                for ((field, _), value) in fields.iter().zip(values) {
                     out.push_str(&format!(", {}: ", field.value));
-                    out.push(self.expr(value));
+                    out.push(value);
                 }
                 out.push_str(" }");
                 out
             }
             Record(fields) => {
+                let values = self.operands(&fields.iter().map(|(_, value)| value).collect::<Vec<_>>());
                 let mut out = Mapped::raw("{ ");
-                for (i, (field, value)) in fields.iter().enumerate() {
+                for (i, ((field, _), value)) in fields.iter().zip(values).enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
                     out.push_str(&format!("{}: ", field.value));
-                    out.push(self.expr(value));
+                    out.push(value);
                 }
                 out.push_str(" }");
                 out
@@ -2465,12 +2684,15 @@ impl Generator {
                     None => Mapped::raw("{ $: '#2', a: "),
                     Some(_) => Mapped::raw("{ $: '#3', a: "),
                 };
-                out.push(self.expr(a));
+                let mut all: Vec<&can::Expr> = vec![&**a, &**b];
+                all.extend(rest.first());
+                let mut items = self.operands(&all).into_iter();
+                out.push(items.next().unwrap());
                 out.push_str(", b: ");
-                out.push(self.expr(b));
-                if let Some(c) = rest.first() {
+                out.push(items.next().unwrap());
+                if let Some(c) = items.next() {
                     out.push_str(", c: ");
-                    out.push(self.expr(c));
+                    out.push(c);
                 }
                 out.push_str(" }");
                 out
@@ -2511,8 +2733,47 @@ impl Generator {
         right: &can::Expr,
         region: Region,
     ) -> Mapped {
-        let l = self.expr(left);
-        let r = self.expr(right);
+        // `a && b` works `b` out only if `a` is true. If `b` needs statements
+        // run first, the whole of it is statements: `a` to a variable, and
+        // `b` to the same one inside an `if`.
+        let short = matches!(op.as_str(), "&&" | "||");
+        if short && self.hoist && wants_stmts(right) {
+            let temp = self.fresh_temp();
+            let l = self.expr(left);
+            let mut statement = Mapped::raw(format!("let {} = ", temp));
+            statement.push(l);
+            statement.push_str(&format!("; if ({}{}) ", if op.as_str() == "||" { "!" } else { "" }, temp));
+            if matches!(right.value, can::Expr_::Let(..)) && self.wants_block(right) {
+                // (A block already.)
+                statement.push(self.assigned(right, &temp));
+                statement.push_str(" ");
+            } else if self.wants_block(right) {
+                statement.push_str("{ ");
+                statement.push(self.assigned(right, &temp));
+                statement.push_str(" } ");
+            } else {
+                let (pre, r) = self.lifted(right);
+                statement.push_str("{ ");
+                statement.push(pre);
+                statement.push_str(&format!("{} = ", temp));
+                statement.push(r);
+                statement.push_str("; } ");
+            }
+            self.pre.push(statement);
+            return Mapped::raw(temp);
+        }
+        // `a |> f` is `f(a)`, and JavaScript works `f` out first.
+        let (l, r) = if op.as_str() == "|>" {
+            let mut both = self.operands(&[right, left]).into_iter();
+            let r = both.next().unwrap();
+            (both.next().unwrap(), r)
+        } else if short {
+            // Nothing here puts a statement in front (`wants_stmts` said so).
+            (self.expr(left), self.expr(right))
+        } else {
+            let mut both = self.operands(&[left, right]).into_iter();
+            (both.next().unwrap(), both.next().unwrap())
+        };
         // `pre l mid r suf` — the shape almost every operator takes.
         let bin = |pre: &str, mid: &str, suf: &str, l: Mapped, r: Mapped| {
             let mut m = Mapped::raw(pre);
@@ -2591,6 +2852,82 @@ enum Tail {
         /// `x :: f rest` goes round the loop.
         onto: Option<String>,
     },
+    /// The value goes to the variable `target`. Inside a `case`, `exit` is
+    /// the label of the block to leave once it has.
+    Assign { target: String, exit: Option<String> },
+}
+
+/// Whether a `case` or a `let` in the middle of an expression is written as
+/// statements in front of the statement it is in. `ALM_NO_JS_HOIST=1` makes
+/// each a function called where it is written, as elm does.
+fn hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ALM_NO_JS_HOIST").is_err())
+}
+
+/// A variable the compiler made (`fresh_temp`). No name of a program's starts
+/// with an underscore.
+fn is_temp(js: &str) -> bool {
+    js.strip_prefix("_v").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `expr` gives `name` to something, outside the functions it makes: a
+/// `let`, or a variable of a pattern.
+fn rebinds(expr: &can::Expr, name: &Name) -> bool {
+    use can::Expr_::*;
+    fn pattern(p: &can::Pattern, name: &Name) -> bool {
+        let mut bindings = Vec::new();
+        destructure(p, "", &mut bindings);
+        bindings.iter().any(|(bound, _)| bound == name.as_str())
+    }
+    match &expr.value {
+        VarLocal(_) | VarTopLevel(_) | VarForeign(..) | VarCtor(..) | Chr(_) | Str(_) | Int(_)
+        | Float(_) | Lambda(..) | Accessor(_) | Unit | Shader(_) => false,
+        List(items) => items.iter().any(|e| rebinds(e, name)),
+        Negate(inner) | Access(inner, _) => rebinds(inner, name),
+        Binop(_, _, _, left, right) => rebinds(left, name) || rebinds(right, name),
+        Call(func, args) => rebinds(func, name) || args.iter().any(|e| rebinds(e, name)),
+        If(branches, otherwise) => {
+            branches.iter().any(|(c, b)| rebinds(c, name) || rebinds(b, name)) || rebinds(otherwise, name)
+        }
+        Let(decls, body) => {
+            decls.iter().any(|decl| match decl {
+                can::LetDecl::Def(def) => def.name.value == *name || rebinds(&def.body, name),
+                can::LetDecl::Recursive(defs) => {
+                    defs.iter().any(|def| def.name.value == *name || rebinds(&def.body, name))
+                }
+                can::LetDecl::Destruct(p, value) => pattern(p, name) || rebinds(value, name),
+            }) || rebinds(body, name)
+        }
+        Case(scrutinee, branches) => {
+            rebinds(scrutinee, name)
+                || branches.iter().any(|(p, branch)| pattern(p, name) || rebinds(branch, name))
+        }
+        Update(record, fields) => rebinds(record, name) || fields.iter().any(|(_, v)| rebinds(v, name)),
+        Record(fields) => fields.iter().any(|(_, v)| rebinds(v, name)),
+        Tuple(a, b, rest) => rebinds(a, name) || rebinds(b, name) || rest.iter().any(|e| rebinds(e, name)),
+    }
+}
+
+/// Whether working `expr` out takes a statement: there is a `case` or a `let`
+/// in it somewhere, outside the functions it makes.
+fn wants_stmts(expr: &can::Expr) -> bool {
+    use can::Expr_::*;
+    match &expr.value {
+        Let(..) | Case(..) => true,
+        VarLocal(_) | VarTopLevel(_) | VarForeign(..) | VarCtor(..) | Chr(_) | Str(_) | Int(_)
+        | Float(_) | Lambda(..) | Accessor(_) | Unit | Shader(_) => false,
+        List(items) => items.iter().any(wants_stmts),
+        Negate(inner) | Access(inner, _) => wants_stmts(inner),
+        Binop(_, _, _, left, right) => wants_stmts(left) || wants_stmts(right),
+        Call(func, args) => wants_stmts(func) || args.iter().any(wants_stmts),
+        If(branches, otherwise) => {
+            branches.iter().any(|(c, b)| wants_stmts(c) || wants_stmts(b)) || wants_stmts(otherwise)
+        }
+        Update(record, fields) => wants_stmts(record) || fields.iter().any(|(_, v)| wants_stmts(v)),
+        Record(fields) => fields.iter().any(|(_, v)| wants_stmts(v)),
+        Tuple(a, b, rest) => wants_stmts(a) || wants_stmts(b) || rest.iter().any(wants_stmts),
+    }
 }
 
 /// Does the body contain a call to itself in tail position?
