@@ -752,14 +752,22 @@ impl<'a> Plan<'a> {
     /// back further than the run, so after a change the runs are the same
     /// as before from the first end that both have.
     ///
-    /// A run that comes out long, more than two of `target`, is shared out
-    /// the same way within itself, by definitions twice as likely to end a
-    /// run (`level`), and so on: what a change moves then is inside that
-    /// run. Only a run no definition would end, after four rounds of that,
-    /// is cut by weight.
+    /// A run that comes out long, more than a quarter over `target`, is
+    /// shared out the same way within itself, by definitions twice as likely
+    /// to end a run (`level`), and so on: what a change moves then is inside
+    /// that run. Only a run no definition would end, after four rounds of
+    /// that, is cut by weight.
+    ///
+    /// How long is long decides what a change costs at worst, since the
+    /// object it lands in is compiled again whole. It was two of `target`:
+    /// a change in an object that size took the compiler a fifth to a
+    /// quarter more work than it does now (1454 to 1223 million instructions
+    /// in elm-charts, 1784 to 1335 in elm-geometry), for a third more
+    /// objects and 3% and 0.2% more work building everything. Lower still
+    /// (`target` itself) did nothing more for those changes.
     fn share(groups: &[Group], target: usize, level: u32, runs: &mut Vec<(std::ops::Range<usize>, usize)>) {
         let (Some(first), Some(last)) = (groups.first(), groups.last()) else { return };
-        let (least, most) = (target / 4, target * 2);
+        let (least, most) = (target / 4, target + target / 4);
         let total: usize = groups.iter().map(|group| group.weight).sum();
         if total <= most || groups.len() == 1 {
             runs.push((first.items.start..last.items.end, total));

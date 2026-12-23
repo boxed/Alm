@@ -237,7 +237,7 @@ with a `main` that imports the libraries and uses nothing of them build in 93
 and 107 ms, where they took 352 and 554 (`ALM_KEEP_UNREACHED` for everything).
 
 Nearly all of a native build is LLVM and the linker. The program is cut into
-objects of a few dozen functions each (32 for elm-charts, 89 for elm-geometry),
+objects of a few dozen functions each (42 for elm-charts, 121 for elm-geometry),
 and each is generated, optimized and turned into machine code by itself, on up
 to eight threads (`ALM_JOBS`). `--dev` skips the optimizer.
 
@@ -252,6 +252,10 @@ other objects as they were, so:
   definitions there, and not by how much of the program came before: a
   function that grows moves the ends of its own object at most. (The objects
   used to be eight equal shares, and all of them shifted.)
+- No object is much larger than the rest, since the one a change lands in is
+  compiled again whole: one that comes out more than a quarter over the size
+  aimed for is cut again by the same rule. It was twice that size, and a
+  change in such an object took the compiler a fifth to a quarter more work.
 - A lambda and a temporary are numbered within the definition they are in, not
   through the program, so a new one renames nothing outside it.
 - What starts the program, and so depends on all of it, is an object of its
