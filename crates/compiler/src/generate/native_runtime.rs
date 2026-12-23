@@ -8971,13 +8971,34 @@ unsafe fn json_parse(bytes: &[u8]) -> Result<u64, String> {
 }
 
 // KERNEL VALUE TABLE — the globals the generated code imports.
+//
+// Each has a function beside it that makes its value, `rtg$Maybe$map` for
+// the global `$Maybe$map`, and nothing but generated code calls those: an
+// object calls the one of each global it reads, as the program starts and
+// before any of its code runs (`Codegen::emit_constants`). So a program has
+// the kernel functions it names and the linker can leave the rest out; the
+// thousand of them used to be made into closures at every start, by one
+// function that named them all. The runtime itself is to read none of these
+// globals for that reason: one it wants it makes for itself (`IDENTITY`).
+
+macro_rules! kernel_made {
+    ($id:ident, $sym:literal, $value:expr) => {
+        const _: () = {
+            #[export_name = concat!("rtg", $sym)]
+            unsafe extern "C" fn made() {
+                // Asked for by every object that reads it.
+                if $id.get() == 0 {
+                    $id.set($value);
+                }
+            }
+        };
+    };
+}
 
 macro_rules! kernel_fns {
     ($( $id:ident $sym:literal $f:path , $ar:tt ; )*) => {
         $( #[export_name = $sym] static $id: Global = Global::NULL; )*
-        unsafe fn init_kernel_fns() {
-            $( $id.set(rt_closure(($f as usize) as *const (), $ar, 0, std::ptr::null())); )*
-        }
+        $( kernel_made!($id, $sym, rt_closure(($f as usize) as *const (), $ar, 0, std::ptr::null())); )*
         $( kernel_direct!($sym, $f, $ar); )*
     };
 }
@@ -9031,9 +9052,16 @@ macro_rules! kernel_direct {
     ($sym:literal, $f:path, $more:tt) => {};
 }
 
+/// The globals that are values the runtime has a use for itself, or that
+/// are made together: `runtime_init` makes them, and the function generated
+/// code calls for one finds nothing left to do.
 macro_rules! kernel_vals {
     ($( $id:ident $sym:literal ; )*) => {
         $( #[export_name = $sym] static $id: Global = Global::NULL; )*
+        $( const _: () = {
+            #[export_name = concat!("rtg", $sym)]
+            unsafe extern "C" fn made() {}
+        }; )*
     };
 }
 
@@ -10906,9 +10934,7 @@ unsafe extern "C" fn url_to_string(url: u64) -> u64 {
 macro_rules! baked_globals {
     ($( $id:ident $sym:literal = $init:expr ; )*) => {
         $( #[export_name = $sym] static $id: Global = Global::NULL; )*
-        unsafe fn init_baked_globals() {
-            $( $id.set($init); )*
-        }
+        $( kernel_made!($id, $sym, $init); )*
     };
 }
 
@@ -12150,8 +12176,7 @@ unsafe fn runtime_init() {
     LT.set(ctor(b"LT\0".as_ptr(), 0, Vec::new()));
     EQ.set(ctor(b"EQ\0".as_ptr(), 1, Vec::new()));
     GT.set(ctor(b"GT\0".as_ptr(), 2, Vec::new()));
-
-    init_kernel_fns();
+    IDENTITY.set(rt_closure((basics_identity as usize) as *const (), 1, 0, std::ptr::null()));
 
     G_BASICS_PI.set(rt_float(std::f64::consts::PI));
     G_BASICS_E.set(rt_float(std::f64::consts::E));
@@ -12184,9 +12209,8 @@ unsafe fn runtime_init() {
     ))));
     G_REGEX_INFINITY.set(mk_int(i32::MAX as i64));
 
-    // elm/html + elm/virtual-dom: the per-tag/attr closures, then the event
-    // decoders (`Html.Events.targetValue` reads `e.target.value`, etc.).
-    init_baked_globals();
+    // elm/html + elm/virtual-dom: the event decoders
+    // (`Html.Events.targetValue` reads `e.target.value`, etc.).
     G_HTMLEV_TARGETVALUE.set(target_field(b"value", Decoder::Str));
     G_HTMLEV_TARGETCHECKED.set(target_field(b"checked", Decoder::Bool));
     G_HTMLEV_KEYCODE.set(mk_decoder(field_decoder(jbytes(b"keyCode"), mk_decoder(Decoder::Int))));
@@ -12262,8 +12286,12 @@ unsafe extern "C" fn tagger_compose_step(outer: u64, f: u64, m: u64) -> u64 {
 unsafe fn tagger_compose(outer: u64, f: u64) -> u64 {
     closure(tagger_compose_step as *const (), 3, &[outer, f])
 }
+/// The identity function for the runtime's own use: `$Basics$identity` is
+/// there only in a program that names it.
+#[export_name = "alm_IDENTITY"]
+static IDENTITY: Global = Global::NULL;
 unsafe fn identity() -> u64 {
-    G_BASICS_IDENTITY.get()
+    IDENTITY.get()
 }
 
 // EFFECT MANAGERS (native + thick-wasm) — the same protocol as runtime.js, on

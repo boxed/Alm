@@ -279,11 +279,16 @@ link an empty C program. It was 45 ms:
   The linker reads them on several threads, and with the few large ones side
   by side at the front, where rustc put them, one thread had most of the work.
 
-An executable is smaller for the same three reasons: a program that prints a
-line was 5.1 MB and is 1.4 MB, and it starts in 16 million instructions where
-it took 22 million, a regex having been compiled at every start for
-`Regex.never`. What remains of those 1.4 MB is the runtime's kernel functions,
-all of which it makes into values when it starts, used or not.
+An executable is smaller for the same three reasons and one more: a program
+that prints a line was 5.1 MB and is 0.7 MB, and it starts in 16 million
+instructions where it took 22 million (an empty C program takes 11 to 13), a
+regex having been compiled at every start for `Regex.never`. The one more is
+that the runtime makes the kernel functions into values, `List.map` to hand
+to something, as a program starts, and now the ones the program names: each
+object asks for those it reads. It made all thousand of them, in one function
+that named every kernel, so every executable had every kernel, at 1.4 MB.
+What remains is the event loop, the collector, and Rust's standard library
+for formatting and for naming the frames of a crash.
 
 A function is optimized without sight of the functions in the other objects.
 That costs the benchmarks under [Runtime](#runtime) nothing that can be

@@ -1776,6 +1776,10 @@ impl<'ctx> Codegen<'ctx> {
     /// (`constants_of`), for the constants that object mentions: each object
     /// has its own `"px"`, which nothing can tell from another's.
     ///
+    /// It also has the runtime make the kernel globals the object reads,
+    /// which must come after every function of the object has been emitted:
+    /// what it reads is known by then and not before.
+    ///
     /// Each used to be made where it was first come to, so that every use
     /// asked first whether it had been: a load, a test and two more blocks
     /// around a call, a couple of thousand times over in a charting library,
@@ -1848,6 +1852,22 @@ impl<'ctx> Codegen<'ctx> {
         self.cur_fn = Some(constants);
         let block = self.ctx.append_basic_block(constants, "entry");
         self.builder.position_at_end(block);
+        // The kernel globals this object reads (`foreign`) are made by the
+        // runtime as each object that reads one asks, here: `rtg$List$map`
+        // makes `$List$map` if nothing has. That a program asks for the ones
+        // it names is what lets the linker leave the other kernels out, and
+        // is why nothing may read one that did not come by `foreign`.
+        let mut kernels: Vec<&String> = self.externs.keys().filter(|symbol| symbol.starts_with('$')).collect();
+        kernels.sort();
+        let made = self.ctx.void_type().fn_type(&[], false);
+        for symbol in kernels {
+            let name = format!("rtg{symbol}");
+            let function = self
+                .module
+                .get_function(&name)
+                .unwrap_or_else(|| self.module.add_function(&name, made, Some(Linkage::External)));
+            self.builder.build_call(function, &[], "").unwrap();
+        }
         for part in parts {
             self.builder.build_call(part, &[], "").unwrap();
         }

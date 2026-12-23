@@ -166,3 +166,35 @@ main =
     assert_eq!(js, "[2,4,6]");
     assert_eq!(native, js, "native and JS disagree");
 }
+
+/// The runtime makes the kernel functions a program names into values, as
+/// the program starts, and no others (`kernel_fns!` in the runtime): so the
+/// linker has the rest to leave out, which is most of the runtime. Here the
+/// program hands `String.fromInt` and `String.join` on as values, and has
+/// those and nothing of `Dict`.
+#[test]
+fn the_kernels_a_program_names_are_the_ones_it_has() {
+    let dir = common::test_dir("alm-native-link", "kernels");
+    let source = r##"module Test exposing (main)
+
+
+joined : (List String -> String) -> List Int -> String
+joined join numbers =
+    join (List.map String.fromInt numbers)
+
+
+main : String
+main =
+    joined (String.join ",") [ 1, 2, 3 ] ++ " " ++ String.fromFloat (List.foldl (+) 0.5 [ 1, 2 ])
+"##;
+    let (js, native, size) = both(&dir, source, "kernels");
+    assert_eq!(js, "1,2,3 3.5");
+    assert_eq!(native, js, "native and JS disagree");
+    // Only where the linker leaves out what nothing names (`link`).
+    if cfg!(target_os = "macos") {
+        let symbols = run(Command::new("nm").arg(dir.join("kernels")));
+        assert!(symbols.contains("rtg$String$fromInt"), "the program names String.fromInt");
+        assert!(!symbols.contains("rtg$Dict$insert"), "the program has Dict.insert and names nothing of Dict");
+        assert!(size < 1 << 20, "{size} bytes: the whole runtime is in a program that uses little of it");
+    }
+}
