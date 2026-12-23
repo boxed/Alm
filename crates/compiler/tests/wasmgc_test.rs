@@ -6680,3 +6680,12 @@ fn combinator_arguments_are_all_worked_out() {
     // And where nothing crashes, nothing has changed.
     assert_str_prog("map2_neither", &program("Debug.toString (Maybe.map2 (+) (half 3) (boom 0))"));
 }
+
+// A name given to two things, one inside the other, which Elm does not allow
+// and this compiler does: each is read as it was written. Moving a branch of
+// a `case` into the `case` it asks about put it under the inner name.
+#[test]
+fn shadowed_names_are_read_as_written() {
+    let out = str_prog("shadowed", include_str!("fixtures/Shadowed.elm"), true);
+    assert_eq!(out, "8005 7000 Just 304 84");
+}

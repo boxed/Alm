@@ -43,15 +43,68 @@ pub fn fuse(program: &mut Program) {
         return;
     }
     for function in &mut program.functions {
+        if shadows(&function.params, &function.body) {
+            continue;
+        }
         let mut fuser = Fuser { counter: 0, known: Vec::new() };
         let body = std::mem::replace(&mut function.body, Expr::Unit);
         function.body = fuser.expr(body);
     }
     for value in &mut program.values {
+        if shadows(&[], &value.body) {
+            continue;
+        }
         let mut fuser = Fuser { counter: 0, known: Vec::new() };
         let body = std::mem::replace(&mut value.body, Expr::Unit);
         value.body = fuser.expr(body);
     }
+}
+
+/// Whether a definition gives a name to something where that name already
+/// stands for something else: `half x = case … of Just x -> …`.
+///
+/// Elm does not allow it, and this compiler, so far, does. A branch that is
+/// moved into the branches of the `case` it asks about is, there, under the
+/// names that `case` gives, and reads what it read only if none of them is a
+/// name it reads: only if every name in the definition stands for one thing.
+/// A definition where one does not is left as it was lowered.
+fn shadows(params: &[String], body: &Expr) -> bool {
+    // Adds the name to the ones that stand for something: whether it did
+    // already.
+    fn given<'e>(name: &'e str, scope: &mut Vec<&'e str>) -> bool {
+        let again = scope.contains(&name);
+        scope.push(name);
+        again
+    }
+    fn walk<'e>(expr: &'e Expr, scope: &mut Vec<&'e str>) -> bool {
+        let mark = scope.len();
+        let found = match expr {
+            Expr::Let { name, value, body } => walk(value, scope) || given(name, scope) || walk(body, scope),
+            Expr::LetRec { bindings, body } => {
+                bindings.iter().any(|(name, _)| given(name, scope))
+                    || bindings.iter().any(|(_, value)| walk(value, scope))
+                    || walk(body, scope)
+            }
+            Expr::Case { scrutinee, temp, branches } => {
+                walk(scrutinee, scope)
+                    || given(temp, scope)
+                    || branches.iter().any(|branch| {
+                        let mark = scope.len();
+                        let found = branch.tests.iter().any(|(subject, test)| {
+                            walk(subject, scope) || matches!(test, Test::Bind(name) if given(name, scope))
+                        }) || branch.bindings.iter().any(|(name, path)| walk(path, scope) || given(name, scope))
+                            || walk(&branch.body, scope);
+                        scope.truncate(mark);
+                        found
+                    })
+            }
+            other => other.children().into_iter().any(|child| walk(child, scope)),
+        };
+        scope.truncate(mark);
+        found
+    }
+    let mut scope: Vec<&str> = Vec::new();
+    params.iter().any(|param| given(param, &mut scope)) || walk(body, &mut scope)
 }
 
 struct Fuser {

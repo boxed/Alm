@@ -42,7 +42,7 @@ use crate::ast::canonical as can;
 use crate::data::Name;
 use crate::reporting::{Located, Region};
 
-use super::mono::{MonoProgram, TypedExpr, TypedKind, TypedLetDecl};
+use super::mono::{MonoProgram, TypedExpr, TypedFn, TypedKind, TypedLetDecl};
 
 /// The most a branch can be made of and still be written out more than once.
 const SMALL: usize = 16;
@@ -54,10 +54,113 @@ pub fn rewrite(program: &mut MonoProgram) {
     let arity: HashMap<Name, usize> =
         program.functions.iter().map(|function| (function.mangled.clone(), function.params.len())).collect();
     for function in &mut program.functions {
+        if shadows(function) {
+            continue;
+        }
         let mut pass = Pass { counter: 0, arity: &arity, known: Vec::new() };
         let body = std::mem::replace(&mut function.body, unit(Region::ZERO));
         function.body = pass.expr(body);
     }
+}
+
+/// Whether a function gives a name to something where that name already
+/// stands for something else: `half x = case … of Just x -> …`.
+///
+/// Elm does not allow it, and this compiler, so far, does. What is done here
+/// moves an expression to under the names another one gives (a branch of a
+/// `case` into the branches of the `case` it asks about, the subjects of a
+/// `map2` into the branch for the one before), which leaves the expression
+/// reading what it read only if none of those names is one it reads: only
+/// if every name in the function stands for one thing. A function where one
+/// does not is left as it was written.
+fn shadows(function: &TypedFn) -> bool {
+    fn names(pattern: &can::Pattern, out: &mut Vec<Name>) {
+        use can::Pattern_::*;
+        match &pattern.value {
+            Anything | Unit | Chr(_) | Str(_) | Int(_) => {}
+            Var(name) => out.push(name.clone()),
+            Record(fields) => out.extend(fields.iter().map(|field| field.value.clone())),
+            Alias(inner, name) => {
+                names(inner, out);
+                out.push(name.value.clone());
+            }
+            Tuple(first, second, rest) => {
+                names(first, out);
+                names(second, out);
+                rest.iter().for_each(|pattern| names(pattern, out));
+            }
+            Ctor(_, _, _, args) | List(args) => args.iter().for_each(|pattern| names(pattern, out)),
+            Cons(head, tail) => {
+                names(head, out);
+                names(tail, out);
+            }
+        }
+    }
+    // Adds the names to the ones that stand for something: whether one did
+    // already.
+    fn given(new: Vec<Name>, scope: &mut Vec<Name>) -> bool {
+        let mut again = false;
+        for name in new {
+            again = again || scope.contains(&name);
+            scope.push(name);
+        }
+        again
+    }
+    fn of(patterns: &[(can::Pattern, can::Type)]) -> Vec<Name> {
+        let mut out = Vec::new();
+        patterns.iter().for_each(|(pattern, _)| names(pattern, &mut out));
+        out
+    }
+    fn decl_names(decl: &TypedLetDecl, out: &mut Vec<Name>) {
+        match decl {
+            TypedLetDecl::Def { name, .. } => out.push(name.clone()),
+            TypedLetDecl::Destruct(pattern, _) => names(pattern, out),
+            TypedLetDecl::Recursive(decls) => decls.iter().for_each(|decl| decl_names(decl, out)),
+        }
+    }
+    fn inside(decl: &TypedLetDecl, scope: &mut Vec<Name>) -> bool {
+        match decl {
+            TypedLetDecl::Def { params, body, .. } => {
+                let mark = scope.len();
+                let found = given(of(params), scope) || walk(body, scope);
+                scope.truncate(mark);
+                found
+            }
+            TypedLetDecl::Destruct(_, value) => walk(value, scope),
+            TypedLetDecl::Recursive(decls) => decls.iter().any(|decl| inside(decl, scope)),
+        }
+    }
+    fn walk(expr: &TypedExpr, scope: &mut Vec<Name>) -> bool {
+        let mark = scope.len();
+        let found = match &expr.kind {
+            TypedKind::Lambda(params, body) => given(of(params), scope) || walk(body, scope),
+            TypedKind::Case(scrutinee, branches) => {
+                walk(scrutinee, scope)
+                    || branches.iter().any(|(pattern, body)| {
+                        let mark = scope.len();
+                        let mut new = Vec::new();
+                        names(pattern, &mut new);
+                        let found = given(new, scope) || walk(body, scope);
+                        scope.truncate(mark);
+                        found
+                    })
+            }
+            TypedKind::Let(decls, body) => {
+                let mut new = Vec::new();
+                decls.iter().for_each(|decl| decl_names(decl, &mut new));
+                given(new, scope) || decls.iter().any(|decl| inside(decl, scope)) || walk(body, scope)
+            }
+            _ => {
+                let mut found = false;
+                each_child(expr, &mut |child| found = found || walk(child, scope));
+                found
+            }
+        };
+        scope.truncate(mark);
+        found
+    }
+    let mut scope = Vec::new();
+    given(of(&function.params), &mut scope) || walk(&function.body, &mut scope)
 }
 
 struct Pass<'a> {
