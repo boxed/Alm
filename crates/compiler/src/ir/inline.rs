@@ -237,7 +237,7 @@ fn without(map: &HashMap<Name, Name>, bound: &[Name]) -> HashMap<Name, Name> {
 // --- small helpers over the mono IR -----------------------------------------
 
 /// Mutable references to every immediate sub-expression of `e`.
-fn children_mut(e: &mut TypedExpr) -> Vec<&mut TypedExpr> {
+pub(super) fn children_mut(e: &mut TypedExpr) -> Vec<&mut TypedExpr> {
     let mut out: Vec<&mut TypedExpr> = Vec::new();
     match &mut e.kind {
         TypedKind::Negate(x) | TypedKind::Access(x, _) => out.push(x),

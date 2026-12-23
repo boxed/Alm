@@ -47,20 +47,179 @@ use super::mono::{MonoProgram, TypedExpr, TypedFn, TypedKind, TypedLetDecl};
 /// The most a branch can be made of and still be written out more than once.
 const SMALL: usize = 16;
 
+/// The most a function can be made of and still be written out where it is
+/// called (see `Maker`).
+const MAKER: usize = 40;
+
+/// How many calls are written out in one function, at most.
+const OPENED: usize = 64;
+
 pub fn rewrite(program: &mut MonoProgram) {
     if !super::fuse::enabled() {
         return;
     }
     let arity: HashMap<Name, usize> =
         program.functions.iter().map(|function| (function.mangled.clone(), function.params.len())).collect();
-    for function in &mut program.functions {
+    // A function after the ones it calls, so that what it calls is, where it
+    // can be, a `Maker` by the time its calls are read.
+    let mut makers: HashMap<Name, Maker> = HashMap::new();
+    for at in callees_first(program) {
+        let function = &mut program.functions[at];
         if shadows(function) {
             continue;
         }
-        let mut pass = Pass { counter: 0, arity: &arity, known: Vec::new() };
+        let mut pass =
+            Pass { counter: 0, arity: &arity, known: Vec::new(), makers: &makers, active: Vec::new(), opened: 0 };
         let body = std::mem::replace(&mut function.body, unit(Region::ZERO));
         function.body = pass.expr(body);
+        if let Some(mut maker) = Maker::of(function) {
+            maker.total = pass.total(&function.body);
+            makers.insert(function.mangled.clone(), maker);
+        }
     }
+}
+
+/// The functions of the program, by where they are in it, each after the
+/// ones it mentions (as far as that can be: of functions that mention each
+/// other, one is first).
+fn callees_first(program: &MonoProgram) -> Vec<usize> {
+    let index: HashMap<&Name, usize> =
+        program.functions.iter().enumerate().map(|(at, function)| (&function.mangled, at)).collect();
+    fn mentioned(expr: &TypedExpr, index: &HashMap<&Name, usize>, out: &mut Vec<usize>) {
+        if let TypedKind::Global(name) = &expr.kind {
+            out.extend(index.get(name));
+        }
+        each_child(expr, &mut |child| mentioned(child, index, out));
+    }
+    let callees: Vec<Vec<usize>> = program
+        .functions
+        .iter()
+        .map(|function| {
+            let mut out = Vec::new();
+            mentioned(&function.body, &index, &mut out);
+            out
+        })
+        .collect();
+    let mut reached = vec![false; callees.len()];
+    let mut order = Vec::with_capacity(callees.len());
+    for start in 0..callees.len() {
+        if reached[start] {
+            continue;
+        }
+        reached[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some((at, next)) = stack.last_mut() {
+            match callees[*at].get(*next) {
+                Some(&callee) => {
+                    *next += 1;
+                    if !reached[callee] {
+                        reached[callee] = true;
+                        stack.push((callee, 0));
+                    }
+                }
+                None => {
+                    order.push(*at);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    order
+}
+
+/// A small function that makes what it gives: `half x = if … then Just (x
+/// // 2) else Nothing`, `pair i = ( i, i + 1 )`. Called where a `case` takes
+/// the result apart, the call allocates what the `case` reads once and drops.
+/// There the function is written out in place of the call (`open`), and the
+/// `case` meets the constructor being made, which is then not made.
+///
+/// It is written out nowhere else, and only if the `case` does go away for
+/// it: this is no general inliner (see `ir::inline` for why not).
+struct Maker {
+    /// The parameters, those that have a name.
+    params: Vec<Option<Name>>,
+    /// The body, as this pass left it.
+    body: TypedExpr,
+    /// Whether a call of it, with arguments that are there to be read, can
+    /// do nothing but give a value (`Pass::total`).
+    total: bool,
+}
+
+impl Maker {
+    fn of(function: &TypedFn) -> Option<Maker> {
+        if function.params.is_empty() {
+            return None;
+        }
+        let params = function
+            .params
+            .iter()
+            .map(|(pattern, _)| match &pattern.value {
+                can::Pattern_::Var(name) => Some(Some(name.clone())),
+                can::Pattern_::Anything => Some(None),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let body = &function.body;
+        let fit = makes(body) && plain(body, &function.mangled) && size(body) <= MAKER;
+        fit.then(|| Maker { params, body: body.clone(), total: false })
+    }
+}
+
+/// Whether a value is a constructor or a tuple being made.
+fn made(value: &TypedExpr) -> bool {
+    let counts = |ctor: &can::Ctor| !matches!(ctor.name.as_str(), "True" | "False");
+    match &value.kind {
+        TypedKind::Tuple(..) => true,
+        TypedKind::Call(function, args) => {
+            matches!(&function.kind, TypedKind::Ctor(_, _, ctor) if ctor.arity as usize == args.len() && counts(ctor))
+        }
+        TypedKind::Ctor(_, _, ctor) => ctor.arity == 0 && counts(ctor),
+        _ => false,
+    }
+}
+
+/// Whether an expression gives, one way through it at least, something it
+/// makes there.
+fn makes(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedKind::Let(_, body) => makes(body),
+        TypedKind::If(branches, otherwise) => branches.iter().any(|(_, then)| makes(then)) || makes(otherwise),
+        TypedKind::Case(_, branches) => branches.iter().any(|(_, body)| makes(body)),
+        _ => made(expr),
+    }
+}
+
+/// Whether a body can be written out where its function is called: it does
+/// not call the function, every name it gives can be given another
+/// (`freshen`), and it has no function of its own (which would make a
+/// function that had none one that has, and the code generator treats those
+/// differently).
+fn plain(expr: &TypedExpr, own: &Name) -> bool {
+    fn renamable(pattern: &can::Pattern) -> bool {
+        use can::Pattern_::*;
+        match &pattern.value {
+            Record(_) => false,
+            Anything | Var(_) | Unit | Chr(_) | Str(_) | Int(_) => true,
+            Alias(inner, _) => renamable(inner),
+            Tuple(first, second, rest) => renamable(first) && renamable(second) && rest.iter().all(renamable),
+            Ctor(_, _, _, args) | List(args) => args.iter().all(renamable),
+            Cons(head, tail) => renamable(head) && renamable(tail),
+        }
+    }
+    let here = match &expr.kind {
+        TypedKind::Lambda(..) => false,
+        TypedKind::Global(name) => name != own,
+        TypedKind::Case(_, branches) => branches.iter().all(|(pattern, _)| renamable(pattern)),
+        TypedKind::Let(decls, _) => decls.iter().all(|decl| match decl {
+            TypedLetDecl::Def { params, .. } => params.is_empty(),
+            TypedLetDecl::Destruct(pattern, _) => renamable(pattern),
+            TypedLetDecl::Recursive(_) => false,
+        }),
+        _ => true,
+    };
+    let mut all = here;
+    each_child(expr, &mut |child| all = all && plain(child, own));
+    all
 }
 
 /// Whether a function gives a name to something where that name already
@@ -171,6 +330,13 @@ struct Pass<'a> {
     /// The locals a pattern has found to be of a constructor, in the
     /// branches being read: the name, and the constructor's index.
     known: Vec<(Name, u32)>,
+    /// The functions that can be written out where they are called.
+    makers: &'a HashMap<Name, Maker>,
+    /// The ones being written out, which are not written out again inside
+    /// themselves.
+    active: Vec<Name>,
+    /// How many have been, in this function.
+    opened: usize,
 }
 
 /// The `case` being moved inwards: its branches, and what it gives.
@@ -368,6 +534,26 @@ impl Pass<'_> {
             }
             TypedLetDecl::Destruct(pattern, value) => {
                 let value = self.expr(value);
+                // `( a, b ) = pair i`, where `pair` makes the pair: its body
+                // here, the names it gives beside this one, and no pair.
+                if let (can::Pattern_::Tuple(..), TypedKind::Call(function, args)) = (&pattern.value, &value.kind) {
+                    if let Some(name) = self.maker(function, args) {
+                        let (lets, mut body) = self.inline(&name, args.clone());
+                        let mut inner = Vec::new();
+                        while let TypedKind::Let(decls, rest) = body.kind {
+                            inner.extend(decls);
+                            body = *rest;
+                        }
+                        if apart(&pattern, &body) {
+                            out.extend(
+                                lets.into_iter().map(|(name, body)| TypedLetDecl::Def { name, params: Vec::new(), body }),
+                            );
+                            out.extend(inner);
+                            self.part(pattern, body, out);
+                            return;
+                        }
+                    }
+                }
                 if apart(&pattern, &value) {
                     self.part(pattern, value, out);
                 } else {
@@ -587,9 +773,46 @@ impl Pass<'_> {
     /// Whether working `value` out can do nothing but give a value: not
     /// crash, and not go on for ever. An answer of no is always right.
     fn total(&self, value: &TypedExpr) -> bool {
+        // A type whose values are compared without reading anything that
+        // could be a function (comparing those crashes).
+        let simple = |tipe: &can::Type| match tipe {
+            can::Type::Type(_, name, args) => {
+                args.is_empty() && matches!(name.as_str(), "Int" | "Float" | "Char" | "String" | "Bool")
+            }
+            _ => false,
+        };
         match &value.kind {
             TypedKind::Call(function, args) => {
-                matches!(function.kind, TypedKind::Ctor(..)) && args.iter().all(|arg| self.total(arg))
+                let known = match &function.kind {
+                    TypedKind::Ctor(..) => true,
+                    // By a number that is written there and is not 0.
+                    TypedKind::Foreign(module, name) => {
+                        module.as_str() == "Basics"
+                            && matches!(name.as_str(), "modBy" | "remainderBy")
+                            && matches!(args.first().map(|by| &by.kind), Some(TypedKind::Int(by)) if *by != 0)
+                            && args.len() == 2
+                    }
+                    TypedKind::Global(name) => {
+                        self.makers.get(name).is_some_and(|maker| maker.total && maker.params.len() == args.len())
+                    }
+                    _ => false,
+                };
+                known && args.iter().all(|arg| self.total(arg))
+            }
+            TypedKind::If(branches, otherwise) => {
+                branches.iter().all(|(condition, then)| self.total(condition) && self.total(then))
+                    && self.total(otherwise)
+            }
+            TypedKind::Let(decls, body) => {
+                decls.iter().all(|decl| match decl {
+                    TypedLetDecl::Def { params, body, .. } => params.is_empty() && self.total(body),
+                    TypedLetDecl::Destruct(pattern, value) => irrefutable(pattern) && self.total(value),
+                    TypedLetDecl::Recursive(_) => false,
+                }) && self.total(body)
+            }
+            // (One of the branches is taken: the type checker saw to that.)
+            TypedKind::Case(scrutinee, branches) => {
+                self.total(scrutinee) && branches.iter().all(|(_, body)| self.total(body))
             }
             TypedKind::Tuple(first, second, third) => {
                 self.total(first) && self.total(second) && third.as_ref().map_or(true, |third| self.total(third))
@@ -598,7 +821,13 @@ impl Pass<'_> {
             TypedKind::Access(record, _) => self.total(record),
             TypedKind::Negate(of) => self.total(of),
             TypedKind::Binop(op, _, _, left, right) => {
-                matches!(op.as_str(), "+" | "-" | "*") && self.total(left) && self.total(right)
+                let known = match op.as_str() {
+                    // (Dividing by 0 gives 0.)
+                    "+" | "-" | "*" | "//" | "/" | "&&" | "||" => true,
+                    "==" | "/=" | "<" | ">" | "<=" | ">=" => simple(&left.tipe),
+                    _ => false,
+                };
+                known && self.total(left) && self.total(right)
             }
             _ => self.at_hand(value),
         }
@@ -684,14 +913,184 @@ impl Pass<'_> {
         region: Region,
     ) -> TypedExpr {
         let outer = Outer { branches: &branches, tipe: &tipe, region };
-        let mut uses = vec![0usize; branches.len()];
-        let mut seen = 0;
-        self.count(&scrutinee, &outer, &mut uses, &mut seen);
-        let fits = branches.iter().zip(&uses).all(|((_, body), &uses)| uses < 2 || size(body) <= SMALL);
-        if seen == 0 || !fits {
-            return TypedExpr { tipe, kind: TypedKind::Case(Box::new(scrutinee), branches), region };
+        // With the functions that make the subject written out, if the
+        // `case` then has somewhere to go.
+        if self.opens(&scrutinee) {
+            let opened = self.open(scrutinee.clone());
+            if self.fits(&opened, &outer) {
+                return self.push(opened, &outer);
+            }
         }
-        self.push(scrutinee, &outer)
+        if self.fits(&scrutinee, &outer) {
+            return self.push(scrutinee, &outer);
+        }
+        TypedExpr { tipe, kind: TypedKind::Case(Box::new(scrutinee), branches), region }
+    }
+
+    /// Whether the `case` is to move into `subject`: one of its branches is
+    /// chosen somewhere there, and none that is not small is written twice.
+    fn fits(&mut self, subject: &TypedExpr, outer: &Outer) -> bool {
+        let mut uses = vec![0usize; outer.branches.len()];
+        let mut seen = 0;
+        self.count(subject, outer, &mut uses, &mut seen);
+        seen > 0 && outer.branches.iter().zip(&uses).all(|((_, body), &uses)| uses < 2 || size(body) <= SMALL)
+    }
+
+    // FUNCTIONS THAT MAKE WHAT THEY GIVE
+
+    /// The function called, if the call is one to write out: a `Maker`
+    /// given all its arguments.
+    fn maker(&self, function: &TypedExpr, args: &[TypedExpr]) -> Option<Name> {
+        let TypedKind::Global(name) = &function.kind else { return None };
+        let maker = self.makers.get(name)?;
+        let free = self.opened < OPENED && !self.active.contains(name);
+        (free && maker.params.len() == args.len()).then(|| name.clone())
+    }
+
+    /// Whether `subject` gets its value, somewhere, from a call `open`
+    /// would write out.
+    fn opens(&self, subject: &TypedExpr) -> bool {
+        match &subject.kind {
+            TypedKind::Let(_, body) => self.opens(body),
+            TypedKind::If(branches, otherwise) => {
+                branches.iter().any(|(_, then)| self.opens(then)) || self.opens(otherwise)
+            }
+            TypedKind::Case(_, branches) => branches.iter().any(|(_, body)| self.opens(body)),
+            TypedKind::Call(function, args) => self.maker(function, args).is_some(),
+            _ => false,
+        }
+    }
+
+    /// `subject`, with the calls it gets its value from written out.
+    fn open(&mut self, subject: TypedExpr) -> TypedExpr {
+        let TypedExpr { tipe, kind, region } = subject;
+        let kind = match kind {
+            TypedKind::Let(decls, body) => TypedKind::Let(decls, Box::new(self.open(*body))),
+            TypedKind::If(branches, otherwise) => TypedKind::If(
+                branches.into_iter().map(|(condition, then)| (condition, self.open(then))).collect(),
+                Box::new(self.open(*otherwise)),
+            ),
+            TypedKind::Case(scrutinee, branches) => TypedKind::Case(
+                scrutinee,
+                branches.into_iter().map(|(pattern, body)| (pattern, self.open(body))).collect(),
+            ),
+            TypedKind::Call(function, args) => match self.maker(&function, &args) {
+                Some(name) => {
+                    let (lets, body) = self.inline(&name, args);
+                    self.active.push(name);
+                    let body = self.open(body);
+                    self.active.pop();
+                    return wrap(lets, body);
+                }
+                None => TypedKind::Call(function, args),
+            },
+            kind => kind,
+        };
+        TypedExpr { tipe, kind, region }
+    }
+
+    /// The body of the maker `name` for these arguments, and in front of it
+    /// the names for the arguments that need one: an argument that is a
+    /// local is read where the parameter was. Every name the body gives is
+    /// a new one, so nothing of the function it is written into is hidden
+    /// by it, and nothing in it by what is moved into it.
+    fn inline(&mut self, name: &Name, args: Vec<TypedExpr>) -> (Vec<(Name, TypedExpr)>, TypedExpr) {
+        let makers = self.makers;
+        let maker = &makers[name];
+        self.opened += 1;
+        let mut scope: Vec<(Name, Name)> = Vec::new();
+        let mut lets = Vec::new();
+        for (param, arg) in maker.params.iter().zip(args) {
+            match (&arg.kind, param) {
+                (TypedKind::Local(local), Some(param)) => scope.push((param.clone(), local.clone())),
+                (TypedKind::Local(_), None) => {}
+                _ => {
+                    let fresh = self.fresh();
+                    if let Some(param) = param {
+                        scope.push((param.clone(), fresh.clone()));
+                    }
+                    lets.push((fresh, arg));
+                }
+            }
+        }
+        let mut body = maker.body.clone();
+        self.freshen(&mut body, &mut scope);
+        (lets, body)
+    }
+
+    /// Gives every name `expr` gives a new one, and reads the names in
+    /// `scope` as what is beside them. (`plain` has said there is nothing
+    /// here this cannot do.)
+    fn freshen(&mut self, expr: &mut TypedExpr, scope: &mut Vec<(Name, Name)>) {
+        match &mut expr.kind {
+            TypedKind::Local(name) => {
+                if let Some((_, new)) = scope.iter().rev().find(|(old, _)| old == name) {
+                    *name = new.clone();
+                }
+            }
+            TypedKind::Case(scrutinee, branches) => {
+                self.freshen(scrutinee, scope);
+                for (pattern, body) in branches {
+                    let mark = scope.len();
+                    self.freshen_pattern(pattern, scope);
+                    self.freshen(body, scope);
+                    scope.truncate(mark);
+                }
+            }
+            TypedKind::Let(decls, body) => {
+                let mark = scope.len();
+                for decl in decls.iter_mut() {
+                    match decl {
+                        TypedLetDecl::Def { name, .. } => {
+                            let fresh = self.fresh();
+                            scope.push((std::mem::replace(name, fresh.clone()), fresh));
+                        }
+                        TypedLetDecl::Destruct(pattern, _) => self.freshen_pattern(pattern, scope),
+                        TypedLetDecl::Recursive(_) => {}
+                    }
+                }
+                for decl in decls.iter_mut() {
+                    match decl {
+                        TypedLetDecl::Def { body, .. } => self.freshen(body, scope),
+                        TypedLetDecl::Destruct(_, value) => self.freshen(value, scope),
+                        TypedLetDecl::Recursive(_) => {}
+                    }
+                }
+                self.freshen(body, scope);
+                scope.truncate(mark);
+            }
+            _ => {
+                for child in super::inline::children_mut(expr) {
+                    self.freshen(child, scope);
+                }
+            }
+        }
+    }
+
+    fn freshen_pattern(&mut self, pattern: &mut can::Pattern, scope: &mut Vec<(Name, Name)>) {
+        use can::Pattern_::*;
+        match &mut pattern.value {
+            Var(name) => {
+                let fresh = self.fresh();
+                scope.push((std::mem::replace(name, fresh.clone()), fresh));
+            }
+            Alias(inner, name) => {
+                self.freshen_pattern(inner, scope);
+                let fresh = self.fresh();
+                scope.push((std::mem::replace(&mut name.value, fresh.clone()), fresh));
+            }
+            Tuple(first, second, rest) => {
+                self.freshen_pattern(first, scope);
+                self.freshen_pattern(second, scope);
+                rest.iter_mut().for_each(|pattern| self.freshen_pattern(pattern, scope));
+            }
+            Ctor(_, _, _, args) | List(args) => args.iter_mut().for_each(|pattern| self.freshen_pattern(pattern, scope)),
+            Cons(head, tail) => {
+                self.freshen_pattern(head, scope);
+                self.freshen_pattern(tail, scope);
+            }
+            Anything | Record(_) | Unit | Chr(_) | Str(_) | Int(_) => {}
+        }
     }
 
     /// How often each of the outer branches would be written if the `case`
