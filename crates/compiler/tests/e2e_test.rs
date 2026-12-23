@@ -799,3 +799,50 @@ fn hoisted_statements_keep_the_order_things_are_worked_out_in() {
     );
     assert_eq!(out.lines().last().unwrap(), "((123,(1,2),[1,1,3]),({ p = 1, q = 1 },True,True),(3,{ p = 5, q = 6 },2))");
 }
+
+// `Maybe.map` and the like are written out as the `case` they are where that
+// lets something be seen: a function written there, or a result taken apart at
+// once. A call that neither applies to stays a call. What the call would have
+// worked out first is still worked out first.
+#[test]
+fn maybe_and_result_functions_are_written_out_where_it_pays() {
+    let source = include_str!("fixtures/JsCombinators.elm");
+    // (As a project: that is where a module's own functions are known.)
+    let javascript = common::compile_via_project("Test", source);
+    let line = |name: &str| {
+        let start = format!("var $Test${name} = ");
+        javascript.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("{name} is there"))
+    };
+    let calls = ["$Maybe$map", "$Maybe$andThen", "$Maybe$withDefault", "$Result$map", "Missing case branch"];
+    assert!(line("lone").contains("$Maybe$map.f($Test$inc, m)"), "{}", line("lone"));
+    for name in ["chain", "withLambda", "partial", "curried", "point", "defaulted", "thunks"] {
+        let line = line(name).replace("$Maybe$map.f($Test$inc, m)", "");
+        assert!(calls.iter().all(|call| !line.contains(call)), "{line}");
+    }
+    // A constructor of a record given every field is the record, and a
+    // function called where it is written is its body.
+    assert!(line("origin").contains("return { x: ") && !line("origin").contains("_Record_ctor"), "{}", line("origin"));
+    assert!(!line("onTheSpot").contains("function ("), "{}", line("onTheSpot"));
+    // A function that outlives the turn of the loop reads a variable of that
+    // turn, not the loop's own.
+    assert!(line("thunks").contains("let v = m.a;"), "{}", line("thunks"));
+    let js_path = common::write_js("e2e", &javascript);
+    let out = common::run_node(
+        &format!("console.log(require({:?}).Elm['Test']['main']);", js_path.to_str().unwrap()),
+        &javascript,
+    );
+    let logged: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        logged[..logged.len() - 1],
+        [
+            "scale: 3", "subject: Just 4", "scale: 3", "subject: Nothing",
+            "one: 1", "adder: 10", "curried: Just 5", "one: 1", "adder: 10", "curried: Nothing",
+            "px: 1", "py: 2", "first: 3", "second: 4",
+            "default: 7", "defaulted: Just 1", "default: 7", "defaulted: Nothing",
+        ]
+    );
+    assert_eq!(
+        out.lines().last().unwrap(),
+        r#"["(Just 2,3,0)","(Just 8,6,-1)","(15,-1)","(Ok { x = 1, y = 2 },Err 15,Err 17)","(({ x = 1, y = 2 },12),(2,7))","([3,2,1],10,0)"]"#
+    );
+}

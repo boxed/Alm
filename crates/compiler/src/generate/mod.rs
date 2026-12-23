@@ -4,6 +4,7 @@
 //! curried functions, `{ $: 'Ctor', a: ..., b: ... }` objects for custom
 //! types, cons cells for lists, and plain objects for records.
 
+mod combinators;
 pub mod comments;
 pub(crate) mod list_cursor;
 #[cfg(feature = "native")]
@@ -132,6 +133,8 @@ fn gen_bundle(
         pre: Vec::new(),
         hoist: false,
         depth: 0,
+        fuse: combinators::Fuse::default(),
+        paths: HashMap::new(),
     };
 
     write_preamble(&mut gen.out);
@@ -186,6 +189,8 @@ fn write_preamble(out: &mut String) {
         pre: Vec::new(),
         hoist: false,
         depth: 0,
+        fuse: combinators::Fuse::default(),
+        paths: HashMap::new(),
     };
     gen.out.push_str("(function () {\n'use strict';\n\n");
     gen.out.push_str(&runtime_source());
@@ -431,6 +436,8 @@ pub fn module_chunk(module: &can::Module) -> (String, Vec<Name>) {
         pre: Vec::new(),
         hoist: false,
         depth: 0,
+        fuse: combinators::Fuse::default(),
+        paths: HashMap::new(),
     };
     let exports = gen.emit_module(module, None);
     (gen.out, exports)
@@ -949,6 +956,12 @@ struct Generator {
     /// module, a statement would declare its temporaries for the whole
     /// bundle, and nothing is hoisted.
     depth: usize,
+    /// What `combinators` knows of the module being emitted.
+    fuse: combinators::Fuse,
+    /// The locals in scope that have no JS variable: each is read where it
+    /// is in the value it was matched out of (`m.a`), a JS expression that
+    /// can be read any number of times. See `case_expr`.
+    paths: HashMap<Name, String>,
 }
 
 /// A local that holds a list, kept as a cursor: the chunk in the JS variable
@@ -1053,6 +1066,87 @@ impl Generator {
         format!("_v{}", self.temp_counter)
     }
 
+    /// Gives the variables of a pattern their values, for `body`: `bindings`
+    /// is each with where it is in the value matched, which is a variable or
+    /// a field of one. Most are a `let`, written to `out`.
+    ///
+    /// A name the compiler made (`combinators`) is not: it is read where it
+    /// is, and returned, to be given to `forget` after `body`. (Unless a
+    /// function made in `body` reads it: that may be called when a loop has
+    /// given the value's variable something else to hold.)
+    fn name_parts(&mut self, bindings: Vec<(String, String)>, body: &can::Expr, out: &mut Mapped) -> Vec<Name> {
+        let mut unnamed = Vec::new();
+        for (name, path) in bindings {
+            if hoist_enabled() && name.starts_with("$c") && !disturbs(body, &[name.as_str()], false) {
+                let name = Name::from(name);
+                self.paths.insert(name.clone(), path);
+                unnamed.push(name);
+            } else {
+                out.push_str(&format!("let {} = {}; ", sanitize(&name), path));
+            }
+        }
+        unnamed
+    }
+
+    fn forget(&mut self, unnamed: Vec<Name>) {
+        for name in unnamed {
+            self.paths.remove(&name);
+        }
+    }
+
+    /// The JS for reading a local that is not held as a cursor.
+    fn local(&self, name: &Name) -> String {
+        match self.paths.get(name) {
+            Some(path) => path.clone(),
+            None => sanitize(name),
+        }
+    }
+
+    /// A `case` as a JavaScript expression, `(m.$ === 'Just' ? m.a + 1 : 0)`:
+    /// each pattern is what it asks of `root`, and each variable of a pattern
+    /// is read where it is in `root`, with no variable of its own. `root` can
+    /// be read any number of times, and the branches are `compact_branches`.
+    ///
+    /// The last branch is not asked for: the type checker has seen that one
+    /// of them is taken.
+    fn case_expr(&mut self, root: &str, branches: &[(can::Pattern, can::Expr)]) -> Mapped {
+        // Only one branch is worked out: none puts a statement in front.
+        let was = std::mem::replace(&mut self.hoist, false);
+        let last = branches.len() - 1;
+        let mut out = Mapped::default();
+        for (i, (pattern, body)) in branches.iter().enumerate() {
+            let mut tests = Vec::new();
+            let mut bindings = Vec::new();
+            pattern_tests(pattern, root, &mut tests, &mut bindings);
+            if i < last {
+                out.push_str(&format!("({} ? ", tests.join(" && ")));
+            }
+            let mut restore = Vec::new();
+            for (name, path) in bindings {
+                let name = Name::from(name);
+                let path = self.paths.insert(name.clone(), path);
+                let cursor = self.cursors.remove(&name);
+                restore.push((name, path, cursor));
+            }
+            out.push(self.expr(body));
+            for (name, path, cursor) in restore.into_iter().rev() {
+                match path {
+                    Some(path) => self.paths.insert(name.clone(), path),
+                    None => self.paths.remove(&name),
+                };
+                if let Some(cursor) = cursor {
+                    self.cursors.insert(name, cursor);
+                }
+            }
+            if i < last {
+                out.push_str(" : ");
+            }
+        }
+        out.push_str(&")".repeat(last));
+        self.hoist = was;
+        out
+    }
+
     /// `expr` for a place that statements can go in front of: the statements
     /// it needs run first, and the expression for its value after them. A
     /// `case` in the middle of it is such a statement, leaving its value in a
@@ -1075,7 +1169,10 @@ impl Generator {
         self.depth > 0
             && hoist_enabled()
             && match &expr.value {
-                can::Expr_::Let(..) | can::Expr_::Case(..) => true,
+                can::Expr_::Let(..) => true,
+                // (One that is an expression is, with at most a variable in
+                // front for what it asks about: `case_expr`.)
+                can::Expr_::Case(_, branches) => !compact_branches(branches),
                 can::Expr_::If(..) => wants_stmts(expr),
                 _ => false,
             }
@@ -1158,6 +1255,7 @@ impl Generator {
             | Accessor(_) | Unit | Lambda(..) | Shader(_) => true,
             VarTopLevel(name) => !self.cyclic_values.contains(name),
             Access(record, _) => self.inert(record),
+            List(items) => items.is_empty(),
             _ => false,
         }
     }
@@ -1230,6 +1328,7 @@ impl Generator {
         self.scalar_comparisons = module.scalar_comparisons.clone();
         self.src_idx = src_idx;
         self.temp_counter = 0;
+        self.fuse = combinators::Fuse::new(module);
         self.out.push_str("\n// MODULE ");
         self.out.push_str(module.name.as_str());
         self.out.push_str("\n\n");
@@ -1363,6 +1462,14 @@ impl Generator {
     // DEFINITIONS
 
     fn top_level_def(&mut self, def: &can::Def) {
+        // `Maybe.map` and its like as the `case` each is, where something
+        // comes of it. (Not among values that are worked out as they are
+        // first asked for: there, reading one is a call.)
+        let fused = match self.cyclic_values.is_empty() {
+            true => self.fuse.def(def, &self.scalar_comparisons),
+            false => None,
+        };
+        let def = fused.as_ref().unwrap_or(def);
         let var = self.global(&def.name.value);
         // A value name never starts with `$`, so no other global is called this.
         let worker_name = format!("{}$$c", var);
@@ -1785,11 +1892,14 @@ impl Generator {
                     let mut bindings = Vec::new();
                     pattern_tests(pattern, &temp, &mut tests, &mut bindings);
                     let mut body = Mapped::default();
-                    for (name, path) in bindings {
-                        body.push_str(&format!("let {} = {}; ", sanitize(&name), path));
-                    }
+                    let unnamed = self.name_parts(bindings, branch, &mut body);
                     body.push(self.stmts(branch, tail));
-                    if tests.is_empty() {
+                    self.forget(unnamed);
+                    // (A lone branch is the one taken, whatever it asks: the
+                    // source cannot have one that asks anything, and
+                    // `combinators` leaves one where it has seen which
+                    // constructor the value is.)
+                    if tests.is_empty() || branches.len() == 1 {
                         out.push(body);
                         return out;
                     }
@@ -1920,7 +2030,14 @@ impl Generator {
                 // some other local is already safe to read in place —
                 // and one fewer `_v` in the loop's scope.
                 (LoopParam::Plain(param), None) => {
-                    if let can::Expr_::VarLocal(local) = &arg.value {
+                    // (A local read out of another value has no variable of
+                    // its own, and that value may be a parameter assigned
+                    // here: it is worked out first, like any expression.)
+                    let variable = match &arg.value {
+                        can::Expr_::VarLocal(local) if !self.paths.contains_key(local) => Some(local),
+                        _ => None,
+                    };
+                    if let Some(local) = variable {
                         let local = sanitize(local);
                         // The parameter handed on as it is.
                         if local == *param {
@@ -2067,12 +2184,11 @@ impl Generator {
             let mut tests = Vec::new();
             let mut bindings = Vec::new();
             pattern_tests(pattern, temp, &mut tests, &mut bindings);
-            for (name, path) in bindings {
-                out.push_str(&format!("let {} = {}; ", sanitize(&name), path));
-            }
+            let unnamed = self.name_parts(bindings, branch, &mut out);
             // Bodies are in tail position, so they end in `return`/`continue`;
             // no `break` is needed and cases never fall through.
             out.push(self.stmts(branch, tail));
+            self.forget(unnamed);
             out.push_str(" } ");
         }
         out.push_str(if two { "else { " } else { "default: { " });
@@ -2081,10 +2197,9 @@ impl Generator {
                 let mut tests = Vec::new();
                 let mut bindings = Vec::new();
                 pattern_tests(pattern, temp, &mut tests, &mut bindings);
-                for (name, path) in bindings {
-                    out.push_str(&format!("let {} = {}; ", sanitize(&name), path));
-                }
+                let unnamed = self.name_parts(bindings, branch, &mut out);
                 out.push(self.stmts(branch, tail));
+                self.forget(unnamed);
             }
             None => out.push_str(
                 "throw new Error('Missing case branch (compiler bug: exhaustiveness checking should have caught this)');",
@@ -2150,6 +2265,7 @@ impl Generator {
     ) -> Mapped {
         let mut out = Mapped::default();
         let mut restore: Vec<(Name, Option<CursorVar>)> = Vec::new();
+        let mut unnamed: Vec<Name> = Vec::new();
         for (name, path) in binds {
             let js = sanitize(name);
             if !list_cursor::enabled() {
@@ -2161,6 +2277,24 @@ impl Generator {
             restore.push((name.clone(), self.cursors.remove(name)));
             if !read.is_cursor(path) {
                 let value = self.value_at(read, path, &mut out);
+                // A name the compiler made (`combinators`) for a part of
+                // the value: the part is read where it is. (Not by a function
+                // made here, which may be called when a loop has given the
+                // value's variable something else to hold.)
+                let fields = path.iter().all(|step| {
+                    use crate::decision::Step;
+                    matches!(step, Step::Arg(_) | Step::Elem(_) | Step::Field(_))
+                });
+                if hoist_enabled()
+                    && name.as_str().starts_with("$c")
+                    && fields
+                    && matches!(read.root, Root::Value(_))
+                    && !disturbs(body, &[name.as_str()], false)
+                {
+                    unnamed.push(name.clone());
+                    self.paths.insert(name.clone(), value);
+                    continue;
+                }
                 out.push_str(&format!("let {} = {}; ", js, value));
                 continue;
             }
@@ -2203,6 +2337,9 @@ impl Generator {
             self.cursors.insert(name.clone(), CursorVar { n, o, held, fixed });
         }
         out.push(self.stmts(body, tail));
+        for name in unnamed {
+            self.paths.remove(&name);
+        }
         for (name, was) in restore.into_iter().rev() {
             match was {
                 Some(cursor) => self.cursors.insert(name, cursor),
@@ -2402,7 +2539,7 @@ impl Generator {
             can::Expr_::VarLocal(name) => match self.cursors.get(name) {
                 Some(CursorVar { held: Held::Eager(v), .. }) => Some(v.clone()),
                 Some(_) => None,
-                None => Some(sanitize(name)),
+                None => Some(self.local(name)),
             },
             can::Expr_::Access(record, field) => {
                 Some(format!("{}.{}", self.reusable_path(record)?, field.value))
@@ -2438,7 +2575,7 @@ impl Generator {
                     match self.cursors.get(local) {
                         Some(cursor) => out.push_str(&format!("{}, {}", cursor.n, cursor.o)),
                         None => {
-                            let local = sanitize(local);
+                            let local = self.local(local);
                             out.push_str(&format!("{local}, {local}.o"));
                         }
                     }
@@ -2526,7 +2663,7 @@ impl Generator {
             }
             VarLocal(name) => Mapped::raw(match self.cursors.get(name) {
                 Some(cursor) => cursor.value(),
-                None => sanitize(name),
+                None => self.local(name),
             }),
             VarTopLevel(name) => {
                 // Inside a value cycle, a reference to another value member is
@@ -2616,6 +2753,27 @@ impl Generator {
                     out.push_str(")");
                 }
                 out
+            }
+            // A `case` that is little more than a question about a value
+            // with a name. If the value has none, it is given one in front.
+            Case(scrutinee, branches)
+                if hoist_enabled()
+                    && compact_branches(branches)
+                    && (self.hoist || self.reusable_path(scrutinee).is_some()) =>
+            {
+                let root = match self.reusable_path(scrutinee) {
+                    Some(path) => path,
+                    None => {
+                        let temp = self.fresh_temp();
+                        let value = self.expr(scrutinee);
+                        let mut statement = Mapped::raw(format!("let {} = ", temp));
+                        statement.push(value);
+                        statement.push_str("; ");
+                        self.pre.push(statement);
+                        temp
+                    }
+                };
+                self.case_expr(&root, branches)
             }
             // A `let`, a `case`, or an `if` with one of them in it, where
             // statements can go in front: they leave the value in a variable.
@@ -2928,7 +3086,82 @@ fn only_ifs(branches: &[(can::Pattern, can::Expr)]) -> bool {
             two_way(&tree)
                 && crate::decision::leaf_counts(&tree, branches.len()).iter().all(|&n| n <= 1)
         }
-        None => false,
+        // No question at all: the first branch, and nothing after it.
+        None => branches.first().is_some_and(|(pattern, _)| is_irrefutable(pattern)),
+    }
+}
+
+/// Whether a `case` with these branches can be a JavaScript expression
+/// (`Generator::case_expr`): a few questions, each answered by an expression,
+/// with the variables of the patterns read where they are in the value.
+///
+/// So no branch may give one of those names to something else (alm lets it),
+/// and no function made in a branch may read one: it would read the value's
+/// variable when it is called, and a loop may by then have given that
+/// variable something else to hold.
+fn compact_branches(branches: &[(can::Pattern, can::Expr)]) -> bool {
+    fn flat(pattern: &can::Pattern) -> bool {
+        use can::Pattern_::*;
+        match &pattern.value {
+            Anything | Var(_) | Record(_) | Unit | Chr(_) | Str(_) | Int(_) => true,
+            Alias(inner, _) => flat(inner),
+            Tuple(a, b, rest) => flat(a) && flat(b) && rest.iter().all(flat),
+            Ctor(_, _, _, args) => args.iter().all(flat),
+            // A list is read through a cursor, with statements.
+            List(_) | Cons(..) => false,
+        }
+    }
+    let Some((_, asked)) = branches.split_last() else { return false };
+    branches.len() <= 4
+        && asked.iter().all(|(pattern, _)| !is_irrefutable(pattern))
+        && branches.iter().all(|(pattern, body)| {
+            let mut bindings = Vec::new();
+            flat(pattern) && !wants_stmts(body) && {
+                destructure(pattern, "", &mut bindings);
+                let names: Vec<&str> = bindings.iter().map(|(name, _)| name.as_str()).collect();
+                names.is_empty() || !disturbs(body, &names, false)
+            }
+        })
+}
+
+/// Whether `expr` gives one of `names` to something else, or reads one in a
+/// function it makes (`made` says `expr` is in one).
+fn disturbs(expr: &can::Expr, names: &[&str], made: bool) -> bool {
+    use can::Expr_::*;
+    let binds = |pattern: &can::Pattern| {
+        let mut bindings = Vec::new();
+        destructure(pattern, "", &mut bindings);
+        bindings.iter().any(|(name, _)| names.contains(&name.as_str()))
+    };
+    let go = |e: &can::Expr| disturbs(e, names, made);
+    let in_def = |def: &can::Def| {
+        names.contains(&def.name.value.as_str())
+            || def.args.iter().any(binds)
+            || disturbs(&def.body, names, made || !def.args.is_empty())
+    };
+    match &expr.value {
+        VarLocal(name) => made && names.contains(&name.as_str()),
+        VarTopLevel(_) | VarForeign(..) | VarCtor(..) | Chr(_) | Str(_) | Int(_) | Float(_)
+        | Accessor(_) | Unit | Shader(_) => false,
+        Lambda(params, body) => params.iter().any(binds) || disturbs(body, names, true),
+        List(items) => items.iter().any(go),
+        Negate(inner) | Access(inner, _) => go(inner),
+        Binop(_, _, _, left, right) => go(left) || go(right),
+        Call(func, args) => go(func) || args.iter().any(go),
+        If(branches, otherwise) => branches.iter().any(|(c, b)| go(c) || go(b)) || go(otherwise),
+        Let(decls, body) => {
+            decls.iter().any(|decl| match decl {
+                can::LetDecl::Def(def) => in_def(def),
+                can::LetDecl::Recursive(defs) => defs.iter().any(in_def),
+                can::LetDecl::Destruct(pattern, value) => binds(pattern) || go(value),
+            }) || go(body)
+        }
+        Case(scrutinee, branches) => {
+            go(scrutinee) || branches.iter().any(|(pattern, branch)| binds(pattern) || go(branch))
+        }
+        Update(record, fields) => go(record) || fields.iter().any(|(_, v)| go(v)),
+        Record(fields) => fields.iter().any(|(_, v)| go(v)),
+        Tuple(a, b, rest) => go(a) || go(b) || rest.iter().any(go),
     }
 }
 
@@ -2981,7 +3214,18 @@ fn rebinds(expr: &can::Expr, name: &Name) -> bool {
 fn wants_stmts(expr: &can::Expr) -> bool {
     use can::Expr_::*;
     match &expr.value {
-        Let(..) | Case(..) => true,
+        Let(..) => true,
+        // (Not one that is an expression: see `Generator::case_expr`.)
+        Case(scrutinee, branches) => {
+            fn named(expr: &can::Expr) -> bool {
+                match &expr.value {
+                    can::Expr_::VarLocal(_) => true,
+                    can::Expr_::Access(record, _) => named(record),
+                    _ => false,
+                }
+            }
+            !(named(scrutinee) && compact_branches(branches))
+        }
         VarLocal(_) | VarTopLevel(_) | VarForeign(..) | VarCtor(..) | Chr(_) | Str(_) | Int(_)
         | Float(_) | Lambda(..) | Accessor(_) | Unit | Shader(_) => false,
         List(items) => items.iter().any(wants_stmts),
