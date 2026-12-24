@@ -1932,6 +1932,8 @@ enum TreeKernel {
     Has,
     /// `(k, alter, t)`: `Dict.update`.
     Update,
+    /// `(k, alter, t)`: the walk of `Dict.update` (see `emit_treap_put`).
+    Alter,
     /// `(f, t)`: the same tree with `f key value` for each value.
     Map,
     /// `(keep, t)`: the nodes `keep` accepts; `keep key value`, or `keep key`
@@ -14982,14 +14984,59 @@ impl<'a> Codegen<'a> {
 
     /// treap_insert(k, v, t) : persistent insert with priority rotations.
     fn emit_treap_insert(&self) -> Function {
-        // params k(0), v(1), t(2). locals: c(3):i32; child(4):ref null T_TNODE
-        let mut f = Function::new([(1, ValType::I32), (1, ref_null_to(T_TNODE))]);
+        self.emit_treap_put(None)
+    }
+
+    /// `treap_insert`, or with `alter` the index of the function this is to
+    /// be, `Dict.update`'s walk: `(k, alter, t)`, where the value to put is
+    /// what `alter` makes of the one at the key, asked for at the bottom of
+    /// the walk. Where `alter` gives `Nothing` there is nothing to put, and
+    /// the answer is an `i31` in place of a tree, which `emit_tree_update`
+    /// takes to `treap_remove`. (Looking the key up and then inserting it
+    /// compared the key with every node on the way down twice.)
+    fn emit_treap_put(&self, alter: Option<u32>) -> Function {
+        // params k(0), v or alter(1), t(2). locals: c(3):i32; child(4):ref null T_TNODE;
+        // v(5): the value `alter` gave, and each answer from below while it is looked at
+        let mut f = Function::new([(1, ValType::I32), (1, ref_null_to(T_TNODE)), (1, eqref())]);
+        let me = alter.unwrap_or(self.treap_insert_idx);
+        let value = if alter.is_some() { 5 } else { 1 };
+        // v = what `alter` makes of the `Maybe` on the stack, or out with the `i31`
+        let asked = |f: &mut Function| {
+            f.instruction(&Instruction::Call(self.apply1_idx));
+            f.instruction(&Instruction::LocalSet(5));
+            ctor_tag(f, 5);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::RefI31);
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+            ctor_arg0(f, 5);
+            f.instruction(&Instruction::LocalSet(5));
+        };
+        // the answer from below: out with it if it is the `i31`
+        let below = |f: &mut Function| {
+            f.instruction(&Instruction::Call(me));
+            if alter.is_some() {
+                f.instruction(&Instruction::LocalTee(5));
+                f.instruction(&Instruction::RefTestNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::LocalGet(5));
+                f.instruction(&Instruction::Return);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::LocalGet(5));
+            }
+        };
         // t null → new leaf
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::RefIsNull);
         f.instruction(&Instruction::If(BlockType::Empty));
+        if alter.is_some() {
+            f.instruction(&Instruction::LocalGet(1));
+            push_nullary_ctor(&mut f, 1); // Nothing
+            asked(&mut f);
+        }
         f.instruction(&Instruction::LocalGet(0)); // key
-        f.instruction(&Instruction::LocalGet(1)); // value
+        f.instruction(&Instruction::LocalGet(value)); // value
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::Call(self.val_hash_idx)); // pri
         f.instruction(&Instruction::RefNull(HeapType::Concrete(T_TNODE)));
@@ -15007,10 +15054,21 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Eqz);
         f.instruction(&Instruction::If(BlockType::Empty));
         // equal: replace value, keep structure
+        if alter.is_some() {
+            // alter (Just t.value)
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&cast_to(T_TNODE));
+            f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 1 });
+            f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
+            f.instruction(&Instruction::StructNew(T_CTOR));
+            asked(&mut f);
+        }
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&cast_to(T_TNODE));
         f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 0 });
-        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(value));
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&cast_to(T_TNODE));
         f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 2 });
@@ -15034,7 +15092,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&cast_to(T_TNODE));
         f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 3 });
-        f.instruction(&Instruction::Call(self.treap_insert_idx));
+        below(&mut f);
         f.instruction(&cast_null(T_TNODE));
         f.instruction(&Instruction::LocalSet(4));
         // if child.pri > t.pri → rotate right, else node(t; left=child)
@@ -15102,7 +15160,7 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&cast_to(T_TNODE));
         f.instruction(&Instruction::StructGet { struct_type_index: T_TNODE, field_index: 4 });
-        f.instruction(&Instruction::Call(self.treap_insert_idx));
+        below(&mut f);
         f.instruction(&cast_null(T_TNODE));
         f.instruction(&Instruction::LocalSet(4));
         f.instruction(&Instruction::LocalGet(4));
@@ -15406,7 +15464,7 @@ impl<'a> Codegen<'a> {
             | TreeKernel::Filter { .. }
             | TreeKernel::Keep
             | TreeKernel::Drop => 2,
-            TreeKernel::Update | TreeKernel::FoldSet { .. } | TreeKernel::Fill(_) => 3,
+            TreeKernel::Update | TreeKernel::Alter | TreeKernel::FoldSet { .. } | TreeKernel::Fill(_) => 3,
         };
         self.fn_type(arity);
         let at = self.lifted.len();
@@ -15416,7 +15474,11 @@ impl<'a> Codegen<'a> {
         let function = match which {
             TreeKernel::Size => self.emit_tree_size(index),
             TreeKernel::Has => self.emit_tree_has(),
-            TreeKernel::Update => self.emit_tree_update(),
+            TreeKernel::Update => {
+                let put = self.tree_kernel(TreeKernel::Alter);
+                self.emit_tree_update(put)
+            }
+            TreeKernel::Alter => self.emit_treap_put(Some(index)),
             TreeKernel::Map => self.emit_tree_map(index),
             TreeKernel::Filter { set } => self.emit_tree_filter(index, set),
             TreeKernel::Keep => {
@@ -15522,26 +15584,22 @@ impl<'a> Codegen<'a> {
 
     /// tree_update(k, alter, t) : `alter (get k t)`, then an insert or a
     /// remove in the tree.
-    fn emit_tree_update(&self) -> Function {
+    fn emit_tree_update(&self, put: u32) -> Function {
         // params k(0), alter(1), t(2). local r(3):eqref
         let mut f = Function::new([(1, eqref())]);
+        f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::Call(self.treap_get_idx));
-        f.instruction(&Instruction::Call(self.apply1_idx));
-        f.instruction(&Instruction::LocalSet(3));
-        ctor_tag(&mut f, 3);
-        f.instruction(&Instruction::I32Eqz); // Just
+        f.instruction(&Instruction::Call(put));
+        f.instruction(&Instruction::LocalTee(3));
+        // `alter` gave `Nothing`: the key goes, if it was there
+        f.instruction(&Instruction::RefTestNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
         f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::LocalGet(0));
-        ctor_arg0(&mut f, 3);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::Call(self.treap_insert_idx));
-        f.instruction(&Instruction::Else);
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::Call(self.treap_remove_idx));
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         f

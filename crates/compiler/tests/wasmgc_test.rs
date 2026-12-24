@@ -6773,6 +6773,15 @@ fn functions_short_of_arguments_and_joined() {
     assert_str_prog("partial_called", &program("String.fromInt ((adder (count 0) >> adder 2) 3)"));
 }
 
+// `Dict.update`, which every back end does in one walk down the tree where the
+// function gives a value to keep: a key that is there or is not, kept or
+// dropped, with numbers, strings and pairs for keys.
+#[test]
+fn dict_update_every_way() {
+    let out = str_prog("dict_update", include_str!("fixtures/DictUpdate.elm"), true);
+    assert!(out.ends_with("\n[]\n[(1,1),(2,-2),(3,3)]\n(True,True,False)"), "{out}");
+}
+
 // A `case` or a `let` in the middle of an expression. The JavaScript back end
 // writes them as statements ahead of the statement they are in (it has no
 // expression for them), so this is its test: what is worked out, and only
