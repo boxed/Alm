@@ -5,7 +5,7 @@
 #   make runtime    just the keyed-table app (needs Chrome)
 #   make compute    just the pure-computation workloads
 #   make compile    just compile speed
-#   make check      build and test everything
+#   make check      build and test everything, and build the benchmark's projects on every target
 #
 # Each harness writes a results.json; `report` turns those into
 # bench-report/report.html. Targets carry real prerequisites, so `make bench`
@@ -89,6 +89,7 @@ bench:
 check:
 	cargo build --release -p alm
 	cargo test --workspace
+	python3 compile-bench/check.py
 
 clean-bench:
 	rm -f $(COMPUTE_RESULTS) $(COMPILE_RESULTS) $(REPORT)
