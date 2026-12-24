@@ -6367,11 +6367,29 @@ pub unsafe extern "C" fn dict_filter(f: u64, d: u64) -> u64 {
 }
 #[no_mangle]
 pub unsafe extern "C" fn dict_update(k: u64, f: u64, d: u64) -> u64 {
-    let current = dict_get(k, d);
-    let result = ap1(f, current);
-    match deref(result) {
-        Value::Ctor { index: 0, .. } => dict_insert(k, ctor_get(result, 0), d),
-        _ => dict_remove(k, d),
+    match tupdate(dict_root(d), k, f) {
+        Some(root) => mk_dict(root),
+        None => dict_remove(k, d),
+    }
+}
+/// `Dict.update` in one walk where `alter` gives a value to keep (counting,
+/// the commonest use, always does): the walk is `tinsert`'s, and what is at
+/// the key is handed to `alter` at the bottom of it. `None` where `alter`
+/// gave `Nothing`, which is for `tremove`. (Looking the key up and then
+/// putting it in compared the key with every node on the way down twice.)
+unsafe fn tupdate(n: u64, k: u64, alter: u64) -> Option<u64> {
+    let kept = |result: u64| match deref(result) {
+        Value::Ctor { index: 0, .. } => Some(ctor_get(result, 0)),
+        _ => None,
+    };
+    if n == 0 {
+        return Some(tnode(k, kept(ap1(alter, nothing()))?, 0, 0));
+    }
+    let nd = tref(n);
+    match key_cmp(k, nd.key) {
+        c if c < 0 => Some(tbalance(nd.key, nd.val, tupdate(nd.left, k, alter)?, nd.right)),
+        c if c > 0 => Some(tbalance(nd.key, nd.val, nd.left, tupdate(nd.right, k, alter)?)),
+        _ => Some(tnode(k, kept(ap1(alter, just(nd.val)))?, nd.left, nd.right)),
     }
 }
 #[no_mangle]
