@@ -128,7 +128,7 @@ impl Fuse {
         if params.is_empty() {
             let function = match &body.value {
                 can::Expr_::Binop(op, home, ..) => composes(op, home),
-                can::Expr_::Call(function, args) => pass.left(function, args.len()).is_some(),
+                can::Expr_::Call(function, args) => pass.alone(function, args.len()),
                 _ => false,
             };
             if !function || shadows(params, body) {
@@ -597,7 +597,16 @@ impl Pass<'_> {
                 combinator(function, args.len()).is_some()
                     || matches!(&function.value, can::Expr_::VarTopLevel(name) if self.makers.contains_key(name))
                     || matches!(&function.value, can::Expr_::Lambda(params, _) if params.len() == args.len())
-                    || self.left(function, args.len()).is_some()
+                    || self.alone(function, args.len())
+            }
+            // (A `let` that names a function short of arguments is there
+            // for its calls, which are then calls of the function.)
+            can::Expr_::Let(decls, _)
+                if decls.iter().any(|decl| matches!(decl, can::LetDecl::Def(def)
+                    if def.args.is_empty() && matches!(&def.body.value, can::Expr_::Call(function, args)
+                        if self.left(function, args.len()).is_some()))) =>
+            {
+                true
             }
             can::Expr_::Binop(op, home, ..) => composes(op, home),
             // One whose subject has something to see in it, or to move into.
@@ -651,7 +660,7 @@ impl Pass<'_> {
                     return self.call(&module, &name, *function, args, region, taken);
                 }
                 // Short of arguments, and nothing happens until it has them.
-                if self.short(&function, args.len()).is_some() {
+                if self.alone(&function, args.len()) {
                     let mut lets = Vec::new();
                     let callee = self.callee(at(region, can::Expr_::Call(function, args)), &mut lets);
                     let function = self.function(callee, region);
@@ -831,6 +840,22 @@ impl Pass<'_> {
             return (*left > given).then(|| *left - given);
         }
         self.left(function, given)
+    }
+
+    /// Whether a call short of arguments, standing on its own, is better
+    /// written as the function it is. Not a function of two given one, `adder
+    /// 1`: called as it is it gives a function that calls `adder` with both,
+    /// which is all that could be written here, and longer (written out by
+    /// hand it ran no faster). An operator is the exception: `(+) 3` is
+    /// `\x -> 3 + x`, with no call in it.
+    fn alone(&self, function: &can::Expr, given: usize) -> bool {
+        let operator = matches!(&function.value, can::Expr_::VarForeign(module, name)
+            if module.as_str() == "Basics" && matches!(name.as_str(), "add" | "sub" | "mul"));
+        match self.short(function, given) {
+            Some(1) if given == 1 && !operator => matches!(function.value, can::Expr_::VarLocal(_)),
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// `value` there to be read whenever: itself, or a local that one of

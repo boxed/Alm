@@ -838,7 +838,8 @@ fn mod_by_a_number_written_there_is_arithmetic() {
 // or `<<`, are each one function that calls by name, where the function is
 // known to do nothing until it has them all. What has to be worked out to
 // have the function is worked out once, in the order written, and a function
-// made in a loop holds the values of its own turn.
+// made in a loop holds the values of its own turn. A function of two given
+// one is left as the call it is, which gives just such a function.
 #[test]
 fn functions_short_of_arguments_and_joined_are_one_function() {
     let source = include_str!("fixtures/Partials.elm");
@@ -849,16 +850,17 @@ fn functions_short_of_arguments_and_joined_are_one_function() {
     };
     for name in ["joined", "held", "local", "shapes", "kernel", "increment", "tripled"] {
         let line = line(name);
-        assert!(!line.contains("$Basics$compose") && !line.contains("$Test$adder("), "{line}");
-        assert!(!line.contains("$Test$scale(") && !line.contains("A2($Test$scale"), "{line}");
+        assert!(!line.contains("$Basics$compose") && !line.contains("A2($Test$"), "{line}");
+        assert!(!line.contains("$Test$scale("), "{line}");
     }
+    assert!(line("held").contains("_List_Cons($Test$adder(i), "), "{}", line("held"));
     assert!(line("joined").contains("return $Test$scale.f(2, $c2, $Test$adder.f($c1, $c3));"), "{}", line("joined"));
     // `curried` takes one argument: it is called where it is written.
     assert!(line("joined").contains(" = $Test$curried(n);"), "{}", line("joined"));
     // The local that was only ever called is not made.
     assert!(!line("local").contains("let both") && line("local").contains("$Test$scale.f(n, 2, 3)"), "{}", line("local"));
-    assert!(line("shapes").contains("$Test$Box.f(n, "), "{}", line("shapes"));
-    assert!(line("increment").starts_with("var $Test$increment = function"), "{}", line("increment"));
+    assert!(line("shapes").contains("$Test$Box(n)"), "{}", line("shapes"));
+    assert!(line("tripled").starts_with("var $Test$tripled = function"), "{}", line("tripled"));
     let js_path = common::write_js("e2e", &javascript);
     let out = common::run_node(
         &format!("console.log(require({:?}).Elm['Test']['main']);", js_path.to_str().unwrap()),
