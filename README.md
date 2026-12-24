@@ -175,8 +175,8 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **106 ms** | 319 ms |
-| incremental (one module edited) | 165 ms | **27 ms** | 257 ms |
+| full (build cache cleared) | 1507 ms | **106 ms** | 370 ms |
+| incremental (one module edited) | 165 ms | **27 ms** | 310 ms |
 | no-op (nothing changed at all) | 168 ms | **7 ms** | **7 ms** |
 
 A full JavaScript build is 14x faster than elm's, an incremental one 6.1x and a
@@ -208,13 +208,18 @@ expanded once per module and shared by every annotation that names it, rather
 than copied out for each. A cached interface is stored the same way, as a table
 of its distinct types.
 
-A full wasm-gc build of exosphere is 4.7x faster than elm's JavaScript one. Its
+A full wasm-gc build of exosphere is 4.1x faster than elm's JavaScript one. Its
 incremental build is the one figure here that elm wins: after the front end
 (which runs on the same threads as for JavaScript, and reuses the cached type
 checker output) there is still the whole program to specialize and emit, and
-that is 220 of the 257 ms. Specializations are named by an id for their type
+that is 280 of the 310 ms. Specializations are named by an id for their type
 rather than by the type spelled out, which is most of how that came down from
-1133 ms.
+1133 ms. The two wasm-gc figures were taken again after the passes that write
+`Maybe.map` and its like as cases and a function short of arguments as one
+function: those run over the whole specialized program, and took the full
+build from 319 ms to 370 and the incremental one from 257 to 310.
+`compile-bench/check.py` builds every project of this benchmark for every
+target and has the engine validate what comes out; `make check` runs it.
 
 The native target has no elm counterpart to measure against. Two libraries,
 each as the source of a project whose `main` mentions every function the
