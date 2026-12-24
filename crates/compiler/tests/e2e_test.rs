@@ -834,6 +834,47 @@ fn mod_by_a_number_written_there_is_arithmetic() {
     );
 }
 
+// A function given some of its arguments, and two functions joined by `>>`
+// or `<<`, are each one function that calls by name, where the function is
+// known to do nothing until it has them all. What has to be worked out to
+// have the function is worked out once, in the order written, and a function
+// made in a loop holds the values of its own turn.
+#[test]
+fn functions_short_of_arguments_and_joined_are_one_function() {
+    let source = include_str!("fixtures/Partials.elm");
+    let javascript = common::compile_via_project("Test", source);
+    let line = |name: &str| {
+        let start = format!("var $Test${name} = ");
+        javascript.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("{name} is there"))
+    };
+    for name in ["joined", "held", "local", "shapes", "kernel", "increment", "tripled"] {
+        let line = line(name);
+        assert!(!line.contains("$Basics$compose") && !line.contains("$Test$adder("), "{line}");
+        assert!(!line.contains("$Test$scale(") && !line.contains("A2($Test$scale"), "{line}");
+    }
+    assert!(line("joined").contains("return $Test$scale.f(2, $c2, $Test$adder.f($c1, $c3));"), "{}", line("joined"));
+    // `curried` takes one argument: it is called where it is written.
+    assert!(line("joined").contains(" = $Test$curried(n);"), "{}", line("joined"));
+    // The local that was only ever called is not made.
+    assert!(!line("local").contains("let both") && line("local").contains("$Test$scale.f(n, 2, 3)"), "{}", line("local"));
+    assert!(line("shapes").contains("$Test$Box.f(n, "), "{}", line("shapes"));
+    assert!(line("increment").starts_with("var $Test$increment = function"), "{}", line("increment"));
+    let js_path = common::write_js("e2e", &javascript);
+    let out = common::run_node(
+        &format!("console.log(require({:?}).Elm['Test']['main']);", js_path.to_str().unwrap()),
+        &javascript,
+    );
+    let logged: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        logged[..logged.len() - 1],
+        ["r1: 4", "r2: 1", "l1: 4", "l2: 1", "curried: 8", "curried: 10", "step: 5"]
+    );
+    assert_eq!(
+        out.lines().last().unwrap(),
+        r#"["([29,35,19,-50,18,25],5,[-4,-7])","[2,2,5,3,4,8,4,6,11]","(20,38,[11,12])","([3,6,0],([2,5],[\"11\",\"55\"],182))"]"#
+    );
+}
+
 // `Maybe.map` and the like are written out as the `case` they are where that
 // lets something be seen: a function written there, or a result taken apart at
 // once. A call that neither applies to stays a call. What the call would have

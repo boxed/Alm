@@ -39,6 +39,15 @@
 //! are called: a module's JavaScript is kept from one build to the next, and
 //! depends on nothing of another module but its name.
 //!
+//! A function that is given some of its arguments, `adder 1`, and two
+//! functions joined, `f >> g`, are each written as the one function they
+//! are, `\x -> adder 1 x` and `\x -> g (f x)`, where it is known that
+//! nothing happens until the last argument is there: the function is one of
+//! the module's, a constructor, or one of the runtime's, and has more
+//! parameters than it is given. The runtime makes such a function too, but
+//! out of one made for every function of that many arguments, so that the
+//! engine sees every one of them go through the same call. See `Callee`.
+//!
 //! `ALM_NO_CASE_FUSE` turns it off.
 
 use std::collections::{HashMap, HashSet};
@@ -101,11 +110,6 @@ impl Fuse {
             return None;
         }
         let (params, body) = parts(def);
-        // A value is worked out once, where the module starts, and there a
-        // `case` in the middle of an expression is not a statement.
-        if params.is_empty() {
-            return None;
-        }
         let mut pass = Pass {
             counter: 0,
             arity: &self.arity,
@@ -114,7 +118,31 @@ impl Fuse {
             active: Vec::new(),
             opened: 0,
             scalar,
+            partials: Vec::new(),
         };
+        // A value is worked out once, where the module starts, and there a
+        // `case` in the middle of an expression is not a statement. But one
+        // that is a function short of arguments or two functions joined,
+        // `increment = adder 1`, is the function it is, if nothing has to be
+        // worked out to have it.
+        if params.is_empty() {
+            let function = match &body.value {
+                can::Expr_::Binop(op, home, ..) => composes(op, home),
+                can::Expr_::Call(function, args) => pass.left(function, args.len()).is_some(),
+                _ => false,
+            };
+            if !function || shadows(params, body) {
+                return None;
+            }
+            let mut lets = Vec::new();
+            let callee = pass.callee(def.body.clone(), &mut lets);
+            if !lets.is_empty() {
+                return None;
+            }
+            let mut new = def.clone();
+            new.body = pass.function(callee, def.body.region);
+            return Some(new);
+        }
         // Most definitions are done with here: nothing in them for the pass,
         // and not a maker either.
         let concerned = pass.concerns(body);
@@ -361,6 +389,61 @@ struct Pass<'a> {
     /// The comparisons of the module that are of numbers, strings, characters
     /// or booleans (`can::Module::scalar_comparisons`), which cannot crash.
     scalar: &'a HashSet<Region>,
+    /// The locals in scope that a `let` gave a function short of arguments:
+    /// the name, the function, the arguments it has (each there to be read
+    /// again), and how many it is short of.
+    partials: Vec<(Name, can::Expr, Vec<can::Expr>, usize)>,
+}
+
+/// A function value, as what a call of it is.
+///
+/// `adder 1 >> scaleThenAdd 2 5` called with `x` is `scaleThenAdd 2 5 (adder
+/// 1 x)`: two calls that name what they call, where the value was two
+/// functions the runtime made, handed to a third, each calling the next
+/// through a call that every function of the program goes through.
+#[derive(Clone)]
+enum Callee {
+    /// A function that does nothing until it has `left` arguments more than
+    /// `args`, which are there to be read whenever.
+    Partial { function: can::Expr, args: Vec<can::Expr>, left: usize },
+    /// A lambda: its body is written where it is called.
+    Lambda(Vec<can::Pattern>, can::Expr),
+    /// The first, and then the second on what it gives.
+    Composed(Box<Callee>, Box<Callee>),
+    /// `.name`
+    Field(Name),
+    /// Any other function, there to be read.
+    Value(can::Expr),
+}
+
+/// `>>` or `<<`.
+fn composes(op: &Name, home: &Name) -> bool {
+    matches!(op.as_str(), ">>" | "<<") && home.as_str() == "Basics"
+}
+
+/// How many arguments a function of the runtime's takes, if it takes more
+/// than one: `var $List$map = F2(` there says two.
+fn kernel_arity(module: &Name, name: &Name) -> Option<usize> {
+    static TABLE: std::sync::OnceLock<HashMap<String, usize>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        super::RUNTIME
+            .lines()
+            .filter_map(super::curried_def)
+            .map(|(name, arity)| (name.to_string(), arity as usize))
+            .collect()
+    });
+    table.get(&super::foreign(module, name)).copied()
+}
+
+/// Whether reading `value` again, and later, is the same as reading it once
+/// where it is written. (A lambda is not: it is a function made each time.)
+fn atom(value: &can::Expr) -> bool {
+    use can::Expr_::*;
+    match &value.value {
+        Int(_) | Float(_) | Str(_) | Chr(_) | Unit | VarLocal(_) | VarTopLevel(_) | VarForeign(..) | VarCtor(..) => true,
+        Access(record, _) => atom(record),
+        _ => false,
+    }
 }
 
 /// The `case` being moved inwards: its branches, and where it was written.
@@ -514,7 +597,9 @@ impl Pass<'_> {
                 combinator(function, args.len()).is_some()
                     || matches!(&function.value, can::Expr_::VarTopLevel(name) if self.makers.contains_key(name))
                     || matches!(&function.value, can::Expr_::Lambda(params, _) if params.len() == args.len())
+                    || self.left(function, args.len()).is_some()
             }
+            can::Expr_::Binop(op, home, ..) => composes(op, home),
             // One whose subject has something to see in it, or to move into.
             can::Expr_::Case(scrutinee, _) => {
                 made(scrutinee)
@@ -554,10 +639,34 @@ impl Pass<'_> {
                     .collect();
                 self.case(scrutinee, branches, region)
             }
+            can::Expr_::Binop(op, home, name, left, right) if composes(&op, &home) => {
+                let mut lets = Vec::new();
+                let callee = self.callee(at(region, can::Expr_::Binop(op, home, name, left, right)), &mut lets);
+                let function = self.function(callee, region);
+                wrap(lets, function)
+            }
             can::Expr_::Call(function, args) => {
                 if let Some((module, name)) = combinator(&function, args.len()) {
                     let (module, name) = (module.to_string(), name.to_string());
                     return self.call(&module, &name, *function, args, region, taken);
+                }
+                // Short of arguments, and nothing happens until it has them.
+                if self.short(&function, args.len()).is_some() {
+                    let mut lets = Vec::new();
+                    let callee = self.callee(at(region, can::Expr_::Call(function, args)), &mut lets);
+                    let function = self.function(callee, region);
+                    return wrap(lets, function);
+                }
+                // A local that is such a function, given the rest.
+                if let can::Expr_::VarLocal(name) = &function.value {
+                    let found = self.partials.iter().rev().find(|(local, ..)| local == name);
+                    if let Some((_, function, given, left)) = found.cloned() {
+                        if args.len() == left {
+                            let mut all = given;
+                            all.extend(args.into_iter().map(|arg| self.expr(arg, false)));
+                            return saturated(function, all, region);
+                        }
+                    }
                 }
                 // `(\( a, b ) -> …) value`, as `value |> (\( a, b ) -> …)` is
                 // by now: a `let` for each parameter, and no function.
@@ -589,11 +698,26 @@ impl Pass<'_> {
                 at(region, can::Expr_::Call(Box::new(function), args))
             }
             can::Expr_::Let(decls, body) => {
+                let before = self.partials.len();
                 let mut split = Vec::with_capacity(decls.len());
                 for decl in decls {
                     self.decl(decl, &mut split);
                 }
                 let body = self.expr(*body, taken);
+                // A function short of arguments that was only ever called
+                // with the rest: each call was written as the call it is, and
+                // the function is not made.
+                for (name, ..) in self.partials.drain(before..).rev() {
+                    let own = |decl: &can::LetDecl| matches!(decl, can::LetDecl::Def(def) if def.name.value == name);
+                    let used = mentions(&body, &name)
+                        || split.iter().any(|decl| !own(decl) && decl_mentions(decl, &name));
+                    if !used {
+                        split.retain(|decl| !own(decl));
+                    }
+                }
+                if split.is_empty() {
+                    return body;
+                }
                 at(region, can::Expr_::Let(split, Box::new(body)))
             }
             can::Expr_::If(branches, otherwise) => {
@@ -621,6 +745,22 @@ impl Pass<'_> {
 
     fn decl(&mut self, decl: can::LetDecl, out: &mut Vec<can::LetDecl>) {
         match decl {
+            // `step = twice f`: `step x` is then `twice f x`.
+            can::LetDecl::Def(mut def)
+                if def.args.is_empty()
+                    && matches!(&def.body.value, can::Expr_::Call(function, args)
+                        if self.short(function, args.len()).is_some()) =>
+            {
+                let region = def.body.region;
+                let mut lets = Vec::new();
+                let callee = self.callee(take(&mut def.body), &mut lets);
+                out.extend(lets.into_iter().map(|(name, value)| self::def(name, value)));
+                if let Callee::Partial { function, args, left } = &callee {
+                    self.partials.push((def.name.value.clone(), function.clone(), args.clone(), *left));
+                }
+                def.body = self.function(callee, region);
+                out.push(can::LetDecl::Def(def));
+            }
             can::LetDecl::Def(def) => out.push(can::LetDecl::Def(self.in_def(def))),
             can::LetDecl::Recursive(defs) => {
                 out.push(can::LetDecl::Recursive(defs.into_iter().map(|def| self.in_def(def)).collect()))
@@ -668,6 +808,143 @@ impl Pass<'_> {
         }
     }
 
+    // FUNCTIONS SHORT OF ARGUMENTS, AND JOINED
+
+    /// How many arguments more `function` takes than the `given` it is
+    /// called with, if it is known to take more and to do nothing until it
+    /// has them: a function of the module's, a constructor, or one of the
+    /// runtime's.
+    fn left(&self, function: &can::Expr, given: usize) -> Option<usize> {
+        let arity = match &function.value {
+            can::Expr_::VarTopLevel(name) => *self.arity.get(name)?,
+            can::Expr_::VarCtor(_, _, ctor) => ctor.arity as usize,
+            can::Expr_::VarForeign(module, name) => kernel_arity(module, name)?,
+            _ => return None,
+        };
+        (given > 0 && arity > given).then(|| arity - given)
+    }
+
+    /// As `left`, and also for a local that a `let` gave such a function.
+    fn short(&self, function: &can::Expr, given: usize) -> Option<usize> {
+        if let can::Expr_::VarLocal(name) = &function.value {
+            let (.., left) = self.partials.iter().rev().find(|(local, ..)| local == name)?;
+            return (*left > given).then(|| *left - given);
+        }
+        self.left(function, given)
+    }
+
+    /// `value` there to be read whenever: itself, or a local that one of
+    /// `lets` names it by.
+    fn atomic(&mut self, value: can::Expr, lets: &mut Vec<(Name, can::Expr)>) -> can::Expr {
+        if atom(&value) {
+            return value;
+        }
+        let name = self.fresh();
+        let named = local(&name, value.region);
+        lets.push((name, value));
+        named
+    }
+
+    /// The function value `f` as what a call of it is. What has to be worked
+    /// out to have the function (an argument it already has, a function that
+    /// a call gives) is worked out once, in the order written: `lets`.
+    fn callee(&mut self, f: can::Expr, lets: &mut Vec<(Name, can::Expr)>) -> Callee {
+        let Located { region, value } = f;
+        match value {
+            can::Expr_::Lambda(params, body) => {
+                let body = self.expr(*body, false);
+                Callee::Lambda(params, body)
+            }
+            can::Expr_::Binop(op, home, _, left, right) if composes(&op, &home) => {
+                let left = self.callee(*left, lets);
+                let right = self.callee(*right, lets);
+                match op.as_str() {
+                    ">>" => Callee::Composed(Box::new(left), Box::new(right)),
+                    _ => Callee::Composed(Box::new(right), Box::new(left)),
+                }
+            }
+            can::Expr_::Accessor(field) => Callee::Field(field),
+            can::Expr_::Call(function, args) if self.short(&function, args.len()).is_some() => {
+                let left = self.short(&function, args.len()).unwrap();
+                let (function, mut all) = match &function.value {
+                    can::Expr_::VarLocal(name) => {
+                        let found = self.partials.iter().rev().find(|(local, ..)| local == name);
+                        match found {
+                            Some((_, function, given, _)) => (function.clone(), given.clone()),
+                            None => unreachable!("`short` found it"),
+                        }
+                    }
+                    _ => (*function, Vec::new()),
+                };
+                for arg in args {
+                    let arg = self.expr(arg, false);
+                    all.push(self.atomic(arg, lets));
+                }
+                Callee::Partial { function, args: all, left }
+            }
+            value => {
+                let function = self.expr(at(region, value), false);
+                Callee::Value(self.atomic(function, lets))
+            }
+        }
+    }
+
+    /// The call of `callee` with `arg`, which is written once in it.
+    fn apply(&mut self, callee: Callee, arg: can::Expr, region: Region) -> can::Expr {
+        match callee {
+            Callee::Partial { function, mut args, left } => {
+                args.push(arg);
+                self.function(Callee::Partial { function, args, left: left - 1 }, region)
+            }
+            Callee::Lambda(mut params, body) => {
+                let first = params.remove(0);
+                let mut body = match params.is_empty() {
+                    true => body,
+                    false => at(region, can::Expr_::Lambda(params, Box::new(body))),
+                };
+                match (first.value, &arg.value) {
+                    // (No name is given twice in a function this pass reads.)
+                    (can::Pattern_::Var(name), can::Expr_::VarLocal(given)) => {
+                        rename(&mut body, &name, given);
+                        body
+                    }
+                    (can::Pattern_::Var(name), _) => let_in(name, arg, body),
+                    (pattern, _) => {
+                        let first = Located::new(first.region, pattern);
+                        at(region, can::Expr_::Let(vec![can::LetDecl::Destruct(first, arg)], Box::new(body)))
+                    }
+                }
+            }
+            Callee::Composed(first, then) => {
+                let inner = self.apply(*first, arg, region);
+                self.apply(*then, inner, region)
+            }
+            Callee::Field(field) => at(region, can::Expr_::Access(Box::new(arg), Located::new(region, field))),
+            Callee::Value(function) => at(region, can::Expr_::Call(Box::new(function), vec![arg])),
+        }
+    }
+
+    /// `callee` as a function value: one function, that calls by name.
+    fn function(&mut self, callee: Callee, region: Region) -> can::Expr {
+        match callee {
+            Callee::Partial { function, args, left: 0 } => saturated(function, args, region),
+            Callee::Partial { function, mut args, left } => {
+                let names: Vec<Name> = (0..left).map(|_| self.fresh()).collect();
+                args.extend(names.iter().map(|name| local(name, region)));
+                let params = names.iter().map(|name| var(name, region)).collect();
+                at(region, can::Expr_::Lambda(params, Box::new(saturated(function, args, region))))
+            }
+            Callee::Lambda(params, body) => at(region, can::Expr_::Lambda(params, Box::new(body))),
+            Callee::Composed(..) => {
+                let name = self.fresh();
+                let body = self.apply(callee, local(&name, region), region);
+                at(region, can::Expr_::Lambda(vec![var(&name, region)], Box::new(body)))
+            }
+            Callee::Field(field) => at(region, can::Expr_::Accessor(field)),
+            Callee::Value(function) => function,
+        }
+    }
+
     // COMBINATORS
 
     /// A call of `module.name` with all its arguments: the `case` it is, if
@@ -682,17 +959,19 @@ impl Pass<'_> {
         taken: bool,
     ) -> can::Expr {
         let (functions, subjects) = roles(module, name, args.len());
-        let args: Vec<can::Expr> =
-            args.into_iter().enumerate().map(|(i, arg)| self.expr(arg, i >= subjects)).collect();
         // A lambda to be written where it is called, with a parameter for
-        // each value it is called with.
+        // each value it is called with. (One that is written there: `adder 1`
+        // is a lambda by the time it is looked at below, and by itself no
+        // reason to write the call out.)
         let wanted = match (module, name) {
             ("Tuple", _) => 1,
             _ => args.len() - subjects,
         };
-        let lambda = args[functions]
+        let lambda = args[functions.clone()]
             .iter()
             .any(|f| matches!(&f.value, can::Expr_::Lambda(params, _) if params.len() == wanted));
+        let args: Vec<can::Expr> =
+            args.into_iter().enumerate().map(|(i, arg)| self.expr(arg, i >= subjects)).collect();
         let seen = args[subjects..].iter().any(|subject| self.visible(subject));
         if taken || lambda || seen || (module, name) == ("Tuple", "pair") {
             self.combinator(module, name, args, region)
@@ -1530,6 +1809,32 @@ fn rename(expr: &mut can::Expr, from: &Name, to: &Name) {
     }
     for child in children_mut(expr) {
         rename(child, from, to);
+    }
+}
+
+/// `function` called with all the arguments it takes. `(+)` is the operator.
+fn saturated(function: can::Expr, mut args: Vec<can::Expr>, region: Region) -> can::Expr {
+    if let (2, can::Expr_::VarForeign(module, name)) = (args.len(), &function.value) {
+        let op = match (module.as_str(), name.as_str()) {
+            ("Basics", "add") => Some("+"),
+            ("Basics", "sub") => Some("-"),
+            ("Basics", "mul") => Some("*"),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let right = Box::new(args.pop().unwrap());
+            let left = Box::new(args.pop().unwrap());
+            return at(region, can::Expr_::Binop(op.into(), module.clone(), name.clone(), left, right));
+        }
+    }
+    at(region, can::Expr_::Call(Box::new(function), args))
+}
+
+fn decl_mentions(decl: &can::LetDecl, name: &Name) -> bool {
+    match decl {
+        can::LetDecl::Def(def) => mentions(&def.body, name),
+        can::LetDecl::Destruct(_, value) => mentions(value, name),
+        can::LetDecl::Recursive(defs) => defs.iter().any(|def| mentions(&def.body, name)),
     }
 }
 
