@@ -6847,3 +6847,31 @@ fn constants_are_worked_out_once() {
     assert_eq!(js, wasm);
     assert_eq!(wasm.1, 10, "{}", wasm.0);
 }
+
+// A kernel that keeps a value in a scratch local of the function it is
+// compiled into (`VirtualDom.on`, `Regex.contains`), passed as a function: the
+// function made for that had no such local, and the module did not validate.
+#[test]
+fn kernel_with_a_scratch_local_as_a_function() {
+    let dir = common::test_dir("alm-wasmgc", "kernel_scratch");
+    let entry = dir.join("Test.elm");
+    std::fs::write(
+        &entry,
+        "module Test exposing (main)\n\nimport Json.Decode as Decode\nimport VirtualDom\n\n\n\
+         handlers : List (VirtualDom.Handler Int)\nhandlers =\n    [ VirtualDom.Normal (Decode.succeed 1), VirtualDom.Normal (Decode.succeed 2) ]\n\n\n\
+         main : String\nmain =\n    String.fromInt (List.length (List.map2 VirtualDom.on [ \"click\", \"input\" ] handlers))\n",
+    )
+    .expect("write fixture");
+    std::fs::write(
+        dir.join("elm.json"),
+        r#"{"type":"application","source-directories":["."],"elm-version":"0.19.1","dependencies":{"direct":{"elm/core":"1.0.5","elm/json":"1.1.3","elm/virtual-dom":"1.0.3"},"indirect":{}},"test-dependencies":{"direct":{},"indirect":{}}}"#,
+    )
+    .expect("write elm.json");
+    let wasm = dir.join("app.wasm");
+    project::compile_project_wasmgc(&entry, &wasm, false).unwrap_or_else(|e| {
+        panic!("wasmgc build failed:\n{}", e.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let runner = dir.join("run_str.cjs");
+    std::fs::write(&runner, format!("{HOST_ENV}{STR_RUNNER_TAIL}")).expect("write runner");
+    assert_eq!(run(Command::new("node").arg(&runner).arg(&wasm)), "2");
+}

@@ -6491,11 +6491,13 @@ impl<'a> Codegen<'a> {
         };
         let reserved = widen_count + kernel_temporaries(module, name);
         lctx.slot_limit = arity + reserved;
-        let mut lf = if reserved > 0 {
-            Function::new(vec![(reserved, eqref())])
-        } else {
-            Function::new(vec![])
-        };
+        // And the two scratch locals every function of the program has: some
+        // kernels (`VirtualDom.on`, `Regex.contains`) keep a value in one, and
+        // without them `List.map2 VirtualDom.on` named a local that is not
+        // there (the module did not validate).
+        lctx.scratch_eqref = arity + reserved;
+        lctx.scratch_i64 = arity + reserved + 1;
+        let mut lf = Function::new(vec![(reserved + 1, eqref()), (1, ValType::I64)]);
         // The same call a saturated use of the kernel makes, results put back
         // in their representation included: this skipped that, so a kernel
         // passed as a function (`List.map List.reverse rows`) handed out boxed
