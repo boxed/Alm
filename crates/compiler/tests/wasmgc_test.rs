@@ -6848,6 +6848,41 @@ fn constants_are_worked_out_once() {
     assert_eq!(wasm.1, 10, "{}", wasm.0);
 }
 
+// A function that does work and then gives back a function (`mk a = let t =
+// work a in \b -> t + b`) does the work when it is given `a`, once, however
+// often what it gave back is called: held in a `let`, as a definition of its
+// own, in a list, out of a local function or a lambda. The WasmGC back end
+// gave every function a parameter for each arrow of its type, and did the
+// work at each call of the function it returned. Counted in calls of `sin`,
+// which JavaScript makes as often.
+#[test]
+fn work_before_a_function_is_returned_is_done_once() {
+    let source = include_str!("fixtures/WrittenArity.elm");
+    let (js, wasm) = sines("written_arity", source);
+    assert_eq!(js, wasm);
+    assert_eq!(wasm.1, 18, "{}", wasm.0);
+    let all = str_prog("written_arity_values", source, true);
+    assert_eq!(all, wasm.0);
+
+    // And a crash in that work comes when the function is given its first
+    // argument, called or not.
+    let program = |main: &str| {
+        format!(
+            "module Test exposing (main)\n\n\ncheck : Int -> Int\ncheck n =\n    if n > 0 then\n        Debug.todo \"no\"\n\n    else\n        n\n\n\n\
+             mk : Int -> Int -> Int\nmk a =\n    let\n        t =\n            check a\n    in\n    \\b -> t + b\n\n\n\
+             held : Int -> Int\nheld =\n    mk 1\n\n\nmain : String\nmain =\n    {main}\n"
+        )
+    };
+    assert_all_crash("returned_never_called", &program("String.fromInt (List.length [ mk 1 ])"));
+    assert_all_crash("constant_never_called", &program("String.fromInt (List.length [ held ])"));
+    assert_all_crash("mapped_never_called", &program("String.fromInt (List.length (List.map mk [ 0, 1 ]))"));
+    assert_all_crash(
+        "lambda_never_called",
+        &program("String.fromInt (List.length (List.map (\\a -> let t = check a in \\b -> t + b) [ 0, 1 ]))"),
+    );
+    assert_str_prog("returned_and_fine", &program("String.fromInt (List.sum (List.map (mk 0) [ 1, 2 ]))"));
+}
+
 // A kernel that keeps a value in a scratch local of the function it is
 // compiled into (`VirtualDom.on`, `Regex.contains`), passed as a function: the
 // function made for that had no such local, and the module did not validate.

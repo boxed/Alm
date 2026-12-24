@@ -708,7 +708,10 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
     let _type_ids = FreshTypeIds::new();
     let ctxs = build_ctxs(modules);
 
-    let mut functions = Vec::new();
+    let mut functions: Vec<TypedFn> = Vec::new();
+    // The functions whose type has more arrows than they have parameters:
+    // where each is in `functions`, and the type of its body.
+    let mut short: Vec<(usize, can::Type)> = Vec::new();
     // A worklist fixpoint seeded from `main`: specializing a body resolves every
     // project reference in it to a concrete `Global` and pushes that onto
     // `sink`, so the closure of references *is* the reachable set. Distinct
@@ -889,36 +892,23 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
             seen: &seen,
         };
         let mut body = spec.expr(&def.body, &subst);
-        // Eta-normalize: when the declared parameters cover fewer arrows than
-        // the concrete type -- the body itself has function type, as in
-        // `mkAdder x y = (+) (x + y)` whose type is `Int -> Int -> Int -> Int`
-        // -- append parameters and apply the body to them so the compiled arity
-        // equals the type's arrow count. Partial application, point-free
-        // wrapping, and closure application all assume that invariant (one
-        // parameter per arrow); a shortfall makes them read past the closure's
-        // arguments and return garbage.
-        let mut idx = 0u32;
-        while let can::Type::Lambda(a, b) = remaining {
-            let pname = Name::from(format!(
-                "_etf_{}_{}_{}",
-                def.name.region.start.row, def.name.region.start.col, idx
-            ));
-            let pat = Located::new(def.name.region, can::Pattern_::Var(pname.clone()));
-            params.push((pat, (*a).clone()));
-            body = TypedExpr {
-                tipe: (*b).clone(),
-                kind: TypedKind::Call(
-                    Box::new(body),
-                    vec![TypedExpr {
-                        tipe: (*a).clone(),
-                        kind: TypedKind::Local(pname),
-                        region: def.name.region,
-                    }],
-                ),
-                region: def.name.region,
-            };
-            remaining = (*b).clone();
-            idx += 1;
+        // `f a = \b -> e` is the function of two it says.
+        while let TypedKind::Lambda(more, inner) = body.kind {
+            for _ in &more {
+                if let can::Type::Lambda(_, b) = remaining {
+                    remaining = (*b).clone();
+                }
+            }
+            params.extend(more);
+            body = *inner;
+        }
+        // Where the type has more arrows than there are parameters, the body
+        // is itself a function: `held = mk 20000`, `mk a = let t = … in \b -> …`.
+        // Whether it gets a parameter for each of those arrows is decided
+        // below, when every function is there to be asked about.
+        if matches!(remaining, can::Type::Lambda(..)) {
+            body.tipe = remaining.clone();
+            short.push((functions.len(), remaining));
         }
         functions.push(TypedFn {
             mangled,
@@ -926,11 +916,71 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
             module: instance.module.clone(),
             tipe: instance.tipe.clone(),
             params,
-            body: Reducer::default().opt(body),
+            body,
             region: def.name.region,
         });
         // Enqueue every new instance this body's references demanded.
         worklist.append(&mut sink.borrow_mut());
+    }
+
+    // A function whose body is a function gets a parameter for each arrow of
+    // that too (`foo = List.map f` is compiled as `foo xs = List.map f xs`:
+    // called by name, nothing made to be called), but only where the body
+    // costs nothing to work out again (`inert`). `mk a = let t = work a in
+    // \b -> t + b` stays a function of one that returns a function: with two
+    // parameters, `mk 20000` did `work 20000` at every call of what it gave
+    // back, where JavaScript and native code do it once. Whether a body is
+    // inert depends on how many parameters the functions it names get, so
+    // this goes round until nothing changes; what refers to itself through
+    // such a body is left as it is written.
+    //
+    // The functions the runtime calls of an effect manager are called with
+    // the arguments their types say, so they get them all.
+    let forced: FxHashSet<&Name> = managers
+        .iter()
+        .flat_map(|m| [Some(&m.init), Some(&m.on_effects), Some(&m.on_self_msg), m.cmd_map.as_ref(), m.sub_map.as_ref()])
+        .flatten()
+        .collect();
+    let mut arity: FxHashMap<Name, usize> =
+        functions.iter().map(|f| (f.mangled.clone(), f.params.len())).collect();
+    let mut open: Vec<usize> = (0..short.len()).collect();
+    loop {
+        let before = open.len();
+        open.retain(|&at| {
+            let (index, rest) = &short[at];
+            let f = &functions[*index];
+            if forced.contains(&f.mangled) || !written_arity() || inert(&f.body, &arity) {
+                arity.insert(f.mangled.clone(), f.params.len() + arrows(rest));
+                false
+            } else {
+                true
+            }
+        });
+        if open.len() == before {
+            break;
+        }
+    }
+    // `ALM_ARITY_DEBUG=1` names the functions left with the parameters they
+    // are written with, and how many arrows their bodies keep.
+    if std::env::var_os("ALM_ARITY_DEBUG").is_some() {
+        for &at in &open {
+            let (index, rest) = &short[at];
+            let f = &functions[*index];
+            eprintln!("written arity: {}.{} takes {}, returns a function of {}", f.module, f.original, f.params.len(), arrows(rest));
+        }
+    }
+    let mut short: FxHashMap<usize, can::Type> = short.into_iter().collect();
+    for (index, f) in functions.iter_mut().enumerate() {
+        let mut reducer = Reducer { inlinable: FxHashMap::default(), fresh: 0, arity: &arity };
+        let hole = TypedExpr { tipe: can::Type::Unit, kind: TypedKind::Unit, region: f.region };
+        let mut body = reducer.opt(std::mem::replace(&mut f.body, hole));
+        if let Some(rest) = short.remove(&index) {
+            if arity[&f.mangled] > f.params.len() {
+                body.tipe = rest;
+                body = reducer.spread(&mut f.params, body, "_etf_", f.region);
+            }
+        }
+        f.body = body;
     }
 
     // `ALM_MONO_DUMP=<file>` writes the sorted mangled names of every emitted
@@ -1063,14 +1113,51 @@ fn synth_leaf_fn(instance: &Instance, idx: u32) -> Option<TypedFn> {
 /// Anything not matched stays an ordinary `Call`, which the backend compiles as
 /// before. Lambdas are left as calls — the backend already inlines a saturated
 /// lambda application without boxing.
-#[derive(Default)]
-struct Reducer {
+struct Reducer<'a> {
     /// Zero-parameter, function-typed local bindings, inlined where applied.
     inlinable: FxHashMap<Name, TypedExpr>,
     fresh: usize,
+    /// How many parameters each function of the program is compiled with.
+    arity: &'a FxHashMap<Name, usize>,
 }
 
-impl Reducer {
+impl Reducer<'_> {
+    /// Give a function whose body is a function a parameter for each arrow of
+    /// that too, and the body those: `\x -> g x`, of a `g` of two, is
+    /// `\x y -> g x y`. Only where the body is `inert`; see where
+    /// `specialize_project` does this for the functions of the program.
+    fn cover(
+        &mut self,
+        params: &mut Vec<(can::Pattern, can::Type)>,
+        body: TypedExpr,
+        prefix: &str,
+        region: Region,
+    ) -> TypedExpr {
+        if !matches!(body.tipe, can::Type::Lambda(..)) || (written_arity() && !inert(&body, self.arity)) {
+            return body;
+        }
+        self.spread(params, body, prefix, region)
+    }
+
+    /// `cover`, unasked.
+    fn spread(
+        &mut self,
+        params: &mut Vec<(can::Pattern, can::Type)>,
+        body: TypedExpr,
+        prefix: &str,
+        region: Region,
+    ) -> TypedExpr {
+        let mut rest = body.tipe.clone();
+        let mut args = Vec::new();
+        while let can::Type::Lambda(a, b) = rest {
+            let name = Name::from(format!("{prefix}{}_{}_{}", region.start.row, region.start.col, args.len()));
+            params.push((Located::new(region, can::Pattern_::Var(name.clone())), (*a).clone()));
+            args.push(TypedExpr { tipe: (*a).clone(), kind: TypedKind::Local(name), region });
+            rest = (*b).clone();
+        }
+        self.apply(body, args, rest, region)
+    }
+
     fn opt(&mut self, e: TypedExpr) -> TypedExpr {
         let kind = match e.kind {
             // `l |> r` is `r l`; `l <| r` is `l r`.
@@ -1113,7 +1200,11 @@ impl Reducer {
                     .collect(),
                 Box::new(self.opt(*otherwise)),
             ),
-            TypedKind::Lambda(ps, b) => TypedKind::Lambda(ps, Box::new(self.opt(*b))),
+            TypedKind::Lambda(mut ps, b) => {
+                let b = self.opt(*b);
+                let b = self.cover(&mut ps, b, "_eta", e.region);
+                TypedKind::Lambda(ps, Box::new(b))
+            }
             TypedKind::List(xs) => TypedKind::List(xs.into_iter().map(|x| self.opt(x)).collect()),
             TypedKind::Negate(x) => TypedKind::Negate(Box::new(self.opt(*x))),
             TypedKind::Binop(op, h, f, l, r) => {
@@ -1139,16 +1230,21 @@ impl Reducer {
 
     fn opt_decl(&mut self, d: TypedLetDecl, added: &mut Vec<Name>) -> TypedLetDecl {
         match d {
-            TypedLetDecl::Def { name, params, body } => {
-                let body = self.opt(body);
+            TypedLetDecl::Def { name, mut params, body } => {
+                let mut body = self.opt(body);
                 // A `let f = <function-valued expr>` (no parameters of its own):
                 // inline it at its application sites so pipes/compositions/cases
                 // in its body reduce there.
                 // Only what costs nothing to work out again: `adder (sum xs)`
                 // written at each call of it is `sum xs` at each call.
-                if params.is_empty() && matches!(body.tipe, can::Type::Lambda(..)) && repeats_free(&body) {
-                    self.inlinable.insert(name.clone(), body.clone());
-                    added.push(name.clone());
+                if params.is_empty() {
+                    if matches!(body.tipe, can::Type::Lambda(..)) && repeats_free(&body, self.arity) {
+                        self.inlinable.insert(name.clone(), body.clone());
+                        added.push(name.clone());
+                    }
+                } else {
+                    let region = body.region;
+                    body = self.cover(&mut params, body, "_etl_", region);
                 }
                 TypedLetDecl::Def { name, params, body }
             }
@@ -1306,21 +1402,118 @@ fn is_trivial(e: &TypedExpr) -> bool {
 /// Whether the function value `e` can be written out at every call of it
 /// without anything being worked out more often than it was: a function, or
 /// functions joined, or a function of the program given some of its arguments
-/// (which does nothing until it has them all: see the eta-normalization in
-/// `specialize_project`), with nothing in it but what `is_trivial`.
-fn repeats_free(e: &TypedExpr) -> bool {
+/// (which does nothing until it has all it is compiled to take), with nothing
+/// in it but what `is_trivial`. Narrower than `inert`: this is written out at
+/// every call, so it is also to be small.
+fn repeats_free(e: &TypedExpr, arity: &FxHashMap<Name, usize>) -> bool {
     match &e.kind {
         TypedKind::Lambda(..) => true,
         TypedKind::Binop(op, _, _, left, right) if matches!(op.as_str(), ">>" | "<<") => {
-            repeats_free(left) && repeats_free(right)
+            repeats_free(left, arity) && repeats_free(right, arity)
         }
         TypedKind::Call(function, args) => {
             matches!(function.kind, TypedKind::Global(_) | TypedKind::Ctor(..))
-                && peel_arrows_ty(&function.tipe, args.len() + 1).is_some()
+                && short_of(function, args.len(), arity)
                 && args.iter().all(is_trivial)
         }
         _ => is_trivial(e),
     }
+}
+
+/// Whether working `e` out does nothing that could take long, crash or not
+/// end: it names things, makes a function or a value out of them, picks
+/// between such by a test that is one itself, or does arithmetic. A function
+/// whose body is this can be given the arguments of what the body returns as
+/// parameters of its own (`Reducer::cover`): the body is then worked out at
+/// each call where it was worked out once, and nobody can tell.
+///
+/// A call is inert only short of the arguments the function runs at. What a
+/// local name or an argument is called with is not known to be, so a call of
+/// one is not.
+fn inert(e: &TypedExpr, arity: &FxHashMap<Name, usize>) -> bool {
+    let all = |es: &[TypedExpr]| es.iter().all(|e| inert(e, arity));
+    match &e.kind {
+        TypedKind::Lambda(..) | TypedKind::Ctor(..) => true,
+        TypedKind::Binop(op, _, _, left, right) => match op.as_str() {
+            ">>" | "<<" | "+" | "-" | "*" | "/" | "//" | "&&" | "||" => inert(left, arity) && inert(right, arity),
+            "<" | ">" | "<=" | ">=" | "==" | "/=" => {
+                matches!(&left.tipe, can::Type::Type(home, name, _)
+                    if home.as_str() == "Basics" && matches!(name.as_str(), "Int" | "Float" | "Bool")
+                        || home.as_str() == "Char" && name.as_str() == "Char")
+                    && inert(left, arity)
+                    && inert(right, arity)
+            }
+            "|>" => inert(left, arity) && short_of(right, 1, arity),
+            "<|" => inert(right, arity) && short_of(left, 1, arity),
+            _ => false,
+        },
+        TypedKind::Negate(inner) | TypedKind::Access(inner, _) => inert(inner, arity),
+        TypedKind::Call(function, args) => all(args) && short_of(function, args.len(), arity),
+        TypedKind::List(items) => all(items),
+        TypedKind::Record(fields) => fields.iter().all(|(_, value)| inert(value, arity)),
+        TypedKind::Tuple(a, b, c) => {
+            inert(a, arity) && inert(b, arity) && c.as_ref().map_or(true, |c| inert(c, arity))
+        }
+        TypedKind::If(branches, otherwise) => {
+            branches.iter().all(|(test, then)| inert(test, arity) && inert(then, arity)) && inert(otherwise, arity)
+        }
+        TypedKind::Case(scrutinee, branches) => {
+            inert(scrutinee, arity) && branches.iter().all(|(_, body)| inert(body, arity))
+        }
+        TypedKind::Let(decls, body) => decls.iter().all(|decl| inert_decl(decl, arity)) && inert(body, arity),
+        _ => is_trivial(e),
+    }
+}
+
+fn inert_decl(decl: &TypedLetDecl, arity: &FxHashMap<Name, usize>) -> bool {
+    match decl {
+        TypedLetDecl::Def { params, body, .. } => !params.is_empty() || inert(body, arity),
+        TypedLetDecl::Recursive(defs) => defs.iter().all(|def| inert_decl(def, arity)),
+        TypedLetDecl::Destruct(_, value) => inert(value, arity),
+    }
+}
+
+/// Whether `function`, given `given` arguments, still waits for more before
+/// any of it runs: a function of the program or a constructor by its
+/// parameters, a kernel by what it takes (which is not the arrows of its type
+/// where it gives back a value of any type: see `kernel_logical_arity`).
+fn short_of(function: &TypedExpr, given: usize, arity: &FxHashMap<Name, usize>) -> bool {
+    match &function.kind {
+        TypedKind::Global(name) => given < arity.get(name).copied().unwrap_or(0),
+        TypedKind::Ctor(_, _, ctor) => given <= ctor.arity as usize,
+        TypedKind::Foreign(module, name) => {
+            let takes = crate::generate::wasmgc::kernel_logical_arity(module.as_str(), name.as_str())
+                .unwrap_or_else(|| arrows(&function.tipe));
+            given < takes
+        }
+        TypedKind::Call(inner, args) => {
+            args.iter().all(|arg| inert(arg, arity)) && short_of(inner, given + args.len(), arity)
+        }
+        TypedKind::Binop(op, _, _, left, right) if op.as_str() == "|>" => {
+            inert(left, arity) && short_of(right, given + 1, arity)
+        }
+        TypedKind::Binop(op, _, _, left, right) if op.as_str() == "<|" => {
+            inert(right, arity) && short_of(left, given + 1, arity)
+        }
+        _ => false,
+    }
+}
+
+/// The arrows of a function type.
+fn arrows(tipe: &can::Type) -> usize {
+    let (mut count, mut tipe) = (0, tipe);
+    while let can::Type::Lambda(_, to) = tipe {
+        count += 1;
+        tipe = to;
+    }
+    count
+}
+
+/// Off with `ALM_NO_WRITTEN_ARITY`: every function then gets a parameter for
+/// each arrow of its type, whatever its body does first (see `inert`).
+fn written_arity() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ALM_NO_WRITTEN_ARITY").is_none())
 }
 
 /// Wrap `body` in a `let` binding `bindings`, or return it unchanged if empty.
@@ -1558,9 +1751,10 @@ impl Specializer<'_> {
                     params.extend(inner_params);
                     body_expr = *inner_body;
                 }
-                // (2) Eta-expand any arrows the parameters do not yet cover --
-                //     point-free tails such as `\_ -> identity` -- by applying
-                //     the body to fresh parameters. Pure, so semantics-preserving.
+                // (2) Arrows the parameters do not yet cover -- point-free
+                //     tails such as `\_ -> identity` -- get parameters where
+                //     that repeats nothing (`Reducer::cover`), which goes by
+                //     the body's type: the arrows that are left.
                 let mut covered = tipe.clone();
                 for _ in 0..params.len() {
                     match covered {
@@ -1571,32 +1765,8 @@ impl Specializer<'_> {
                         }
                     }
                 }
-                let mut eta_args: Vec<TypedExpr> = Vec::new();
-                let mut idx = 0u32;
-                while let can::Type::Lambda(a, b) = covered {
-                    let pname = Name::from(format!(
-                        "_eta{}_{}_{}",
-                        expr.region.start.row, expr.region.start.col, idx
-                    ));
-                    let pat = Located::new(
-                        expr.region,
-                        can::Pattern_::Var(pname.clone()),
-                    );
-                    params.push((pat, (*a).clone()));
-                    eta_args.push(TypedExpr {
-                        tipe: (*a).clone(),
-                        kind: TypedKind::Local(pname),
-                        region: expr.region,
-                    });
-                    covered = (*b).clone();
-                    idx += 1;
-                }
-                if !eta_args.is_empty() {
-                    body_expr = TypedExpr {
-                        tipe: covered,
-                        kind: TypedKind::Call(Box::new(body_expr), eta_args),
-                        region: expr.region,
-                    };
+                if matches!(covered, can::Type::Lambda(..)) {
+                    body_expr.tipe = covered;
                 }
                 TypedKind::Lambda(params, Box::new(body_expr))
             }
@@ -1980,28 +2150,19 @@ impl Specializer<'_> {
             params.push((arg.clone(), ty));
         }
         let mut body = self.expr(&def.body, subst);
-        let mut idx = 0u32;
-        while let Some(can::Type::Lambda(a, b)) = remaining {
-            let pname = Name::from(format!(
-                "_etl_{}_{}_{}",
-                def.name.region.start.row, def.name.region.start.col, idx
-            ));
-            let pat = Located::new(def.name.region, can::Pattern_::Var(pname.clone()));
-            params.push((pat, (*a).clone()));
-            body = TypedExpr {
-                tipe: (*b).clone(),
-                kind: TypedKind::Call(
-                    Box::new(body),
-                    vec![TypedExpr {
-                        tipe: (*a).clone(),
-                        kind: TypedKind::Local(pname),
-                        region: def.name.region,
-                    }],
-                ),
-                region: def.name.region,
-            };
-            remaining = Some((*b).clone());
-            idx += 1;
+        // `f = \x -> e` and `f a = \b -> e` are the functions they say.
+        while let TypedKind::Lambda(more, inner) = body.kind {
+            for _ in &more {
+                if let Some(can::Type::Lambda(_, b)) = remaining {
+                    remaining = Some((*b).clone());
+                }
+            }
+            params.extend(more);
+            body = *inner;
+        }
+        // The arrows that are left are the body's (`Reducer::cover`).
+        if let Some(rest @ can::Type::Lambda(..)) = remaining {
+            body.tipe = rest;
         }
         (params, body)
     }

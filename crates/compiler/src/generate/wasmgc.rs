@@ -1168,7 +1168,7 @@ fn let_decl_uses(d: &TypedLetDecl, name: &str, nparams: usize) -> bool {
 /// Its `emit_kernel` arm consumes exactly this many args; any surplus (from
 /// eta-expansion at the instantiated arrow count, or over-application) must be
 /// applied to the returned closure via `apply1`, not dropped.
-fn kernel_logical_arity(module: &str, name: &str) -> Option<usize> {
+pub(crate) fn kernel_logical_arity(module: &str, name: &str) -> Option<usize> {
     match (module, name) {
         ("Basics", "identity") => Some(1),
         ("Basics", "always")
