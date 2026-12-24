@@ -2543,6 +2543,10 @@ struct Codegen<'a> {
     closure_order: Vec<(u32, u32)>,
     /// func_idx -> its slot in `closure_order` / the `G_CLOSPOOL` pool.
     closure_slots: HashMap<u32, u32>,
+    /// Whether the function being emitted calls itself: a loop, or a walk
+    /// down something. A closure it calls is called where the call is
+    /// written (see `emit_call_closure1`).
+    recursive: bool,
     /// Synthesized-helper function indices (set once user funcs are counted).
     str_append_idx: u32,
     str_from_int_idx: u32,
@@ -2867,6 +2871,7 @@ impl<'a> Codegen<'a> {
             str_ids: HashMap::default(),
             closure_order: Vec::new(),
             closure_slots: HashMap::default(),
+            recursive: false,
             str_append_idx: 0,
             str_from_int_idx: 0,
             apply1_idx: 0,
@@ -5167,7 +5172,11 @@ impl<'a> Codegen<'a> {
             lf.instruction(&Instruction::LocalSet(self_slot));
             lctx.scope.push((n.to_string(), self_slot));
         }
-        self.emit_tail(body, &mut lctx, &mut lf)?;
+        let outer = self.recursive;
+        self.recursive = outer || self_name.is_some_and(|name| name_occurs(body, name));
+        let emitted = self.emit_tail(body, &mut lctx, &mut lf);
+        self.recursive = outer;
+        emitted?;
         lf.instruction(&Instruction::End);
         let slot = (lidx - self.lifted_base) as usize;
         self.lifted[slot] = (total, lf);
@@ -22851,6 +22860,7 @@ impl<'a> Codegen<'a> {
             .map(|(p, _)| pat_size(p))
             .sum();
         let extra = count_bindings(&f.body) + param_dtor;
+        self.recursive = name_occurs(&f.body, f.mangled.as_str());
         let spec = self.spec_fns.get(f.mangled.as_str()).cloned();
         // Reserve scratch locals after the binding block: one eqref + one i64 for
         // inlining unbox_int/box_int on the arithmetic hot path. Specialized
@@ -24554,6 +24564,11 @@ impl<'a> Codegen<'a> {
         // The callee is an expression that evaluates to a closure (e.g. a
         // let-bound or parameter function): apply each argument via apply1.
         self.emit_expr(func, ctx, f)?;
+        if args.len() == 1 && self.recursive && inline_closure_calls() {
+            self.emit_expr(&args[0], ctx, f)?;
+            self.emit_call_closure1(ctx, f);
+            return Ok(());
+        }
         if let Some(all_at_once) = self.apply_all(args.len()) {
             for a in args {
                 self.emit_expr(a, ctx, f)?;
@@ -24566,6 +24581,66 @@ impl<'a> Codegen<'a> {
             f.instruction(&Instruction::Call(self.apply1_idx));
         }
         Ok(())
+    }
+
+    /// `apply1`, written where the call is: with the closure and its last
+    /// argument on the stack, the function of a closure that takes one
+    /// argument, or two and holds the first, is read out of it and called
+    /// there. Any other closure goes to `apply1`.
+    ///
+    /// It saves a call, and that is all (the engine does not go on to put the
+    /// closure's function in here too): 13% of a hand-written `map` and
+    /// `filter` over lists, 6% of a program that does little but call
+    /// closures. Written at every call of a closure it made a large program
+    /// 8% bigger, so it is written only in a function that calls itself (see
+    /// `recursive`), where such a call is made over and over.
+    ///
+    /// `ALM_NO_INLINE_CLOSURE_CALLS` turns it off.
+    fn emit_call_closure1(&mut self, ctx: &mut FnCtx, f: &mut Function) {
+        let arg = ctx.bind("$call.arg");
+        let clos = ctx.bind("$call.closure");
+        f.instruction(&Instruction::LocalSet(arg));
+        f.instruction(&Instruction::LocalSet(clos));
+        let field = |f: &mut Function, index: u32| {
+            f.instruction(&Instruction::LocalGet(clos));
+            f.instruction(&cast_to(T_CLOS));
+            f.instruction(&Instruction::StructGet { struct_type_index: T_CLOS, field_index: index });
+        };
+        let (ft1, ft2) = (self.fn_type(1), self.fn_type(2));
+        f.instruction(&Instruction::Block(BlockType::Result(eqref())));
+        // One parameter: it holds nothing.
+        field(f, 1);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(arg));
+        field(f, 0);
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(ft1)));
+        f.instruction(&Instruction::CallRef(ft1));
+        f.instruction(&Instruction::Br(1));
+        f.instruction(&Instruction::End);
+        // Two, and it holds the first.
+        field(f, 1);
+        f.instruction(&Instruction::I32Const(2));
+        f.instruction(&Instruction::I32Eq);
+        field(f, 2);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        field(f, 3);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::LocalGet(arg));
+        field(f, 0);
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(ft2)));
+        f.instruction(&Instruction::CallRef(ft2));
+        f.instruction(&Instruction::Br(1));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(clos));
+        f.instruction(&Instruction::LocalGet(arg));
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::End);
     }
 
     /// The helper that applies a closure to `count` arguments in one call, if
@@ -31536,6 +31611,10 @@ impl FnCtx {
         // a binding there corrupts whatever is being unboxed: a build error,
         // not a wrong program.
         if slot >= self.scratch_eqref.min(self.slot_limit) {
+            if std::env::var_os("ALM_SLOT_DEBUG").is_some() {
+                let names: Vec<&str> = self.scope.iter().map(|(name, _)| name.as_str()).collect();
+                eprintln!("slot overrun: `{name}` at {slot}, scratch {}, limit {}, in scope: {}", self.scratch_eqref, self.slot_limit, names.join(" "));
+            }
             SLOT_OVERRUN.with(|seen| {
                 seen.borrow_mut().get_or_insert_with(|| name.to_string());
             });
@@ -31562,6 +31641,12 @@ thread_local! {
     static SLOT_OVERRUN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Off with `ALM_NO_INLINE_CLOSURE_CALLS` (see `emit_call_closure1`).
+fn inline_closure_calls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ALM_NO_INLINE_CLOSURE_CALLS").is_none())
+}
+
 /// Over-approximate count of `let`/`case`/destructure-bound locals in a body,
 /// to size the function's local declarations (slots are never reused, so the
 /// count is the total of all bindings introduced anywhere in the tree).
@@ -31585,7 +31670,10 @@ fn count_bindings(e: &TypedExpr) -> u32 {
             } else {
                 0
             };
-            widen + count_bindings(g) + args.iter().map(count_bindings).sum::<u32>()
+            // Two for a closure called where the call is written
+            // (`emit_call_closure1`).
+            let closure = if args.len() == 1 && !matches!(g.kind, Global(_) | Foreign(..) | Ctor(..)) { 2 } else { 0 };
+            widen + closure + count_bindings(g) + args.iter().map(count_bindings).sum::<u32>()
         }
         If(bs, otherwise) => {
             bs.iter().map(|(c, t)| count_bindings(c) + count_bindings(t)).sum::<u32>()
@@ -31611,10 +31699,6 @@ fn count_bindings(e: &TypedExpr) -> u32 {
                         })
                         .sum(),
                 })
-            if std::env::var_os("ALM_SLOT_DEBUG").is_some() {
-                let names: Vec<&str> = self.scope.iter().map(|(name, _)| name.as_str()).collect();
-                eprintln!("slot overrun: `{name}` at {slot}, scratch {}, limit {}, in scope: {}", self.scratch_eqref, self.slot_limit, names.join(" "));
-            }
                 .sum::<u32>()
                 + count_bindings(body)
         }
