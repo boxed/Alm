@@ -801,8 +801,10 @@ fn hoisted_statements_keep_the_order_things_are_worked_out_in() {
 }
 
 // `modBy` by a number written at the call is arithmetic, in one of three
-// shapes. Each gives what the call gave (but for the sign of a zero), and
-// nothing on the right of `&&` is worked out ahead of the left.
+// shapes: a remainder and a test, two remainders where no statement can go in
+// front, and the remainder alone where the question is whether it is zero.
+// Each gives what the call gave (but for the sign of a zero), and nothing on
+// the right of `&&` is worked out ahead of the left.
 #[test]
 fn mod_by_a_number_written_there_is_arithmetic() {
     let source = include_str!("fixtures/ModBy.elm");
@@ -812,8 +814,9 @@ fn mod_by_a_number_written_there_is_arithmetic() {
         javascript.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("{name} is there"))
     };
     assert!(!javascript.lines().any(|l| l.starts_with("var $Test$") && l.contains("$Basics$modBy")));
-    assert!(line("small").contains(">> 31) & 7)"), "{}", line("small"));
+    assert!(line("small").contains(" % 7); return (") && line("small").contains("< 0 ? "), "{}", line("small"));
     assert!(line("large").contains("< 0 ? "), "{}", line("large"));
+    assert!(line("divides").contains("((n % 3) === 0)") && line("divides").contains("((n % 4) !== 0)"), "{}", line("divides"));
     assert!(line("lazily").contains(" % 2) + 2) % 2)"), "{}", line("lazily"));
     let js_path = common::write_js("e2e", &javascript);
     let out = common::run_node(
@@ -821,10 +824,13 @@ fn mod_by_a_number_written_there_is_arithmetic() {
         &javascript,
     );
     let logged: Vec<&str> = out.lines().collect();
-    assert_eq!(logged[..logged.len() - 1], ["left: False", "left: True", "right: 3", "first: 4", "second: 12"]);
+    assert_eq!(
+        logged[..logged.len() - 1],
+        ["left: False", "left: True", "right: 3", "first: 4", "second: 12", "asked: -12", "asked: -5", "asked: 0", "asked: 7", "asked: 60"]
+    );
     assert_eq!(
         out.lines().last().unwrap(),
-        r#"["[6,0,6,0,1,6,0,1,4]","[2147483646,0,2147483646,0,1,2147483646,0,1,463873244]","([False,True,False],False,True)","([5,1,3,1],6,943450445)","(Infinity,Infinity)"]"#
+        r#"["[6,0,6,0,1,6,0,1,4]","[2147483646,0,2147483646,0,1,2147483646,0,1,463873244]","([False,True,False],False,True)","([5,1,3,1],6,943450445)","(Infinity,Infinity)","[(True,False,False),(False,True,True),(True,False,True),(False,True,False),(True,False,True)]"]"#
     );
 }
 

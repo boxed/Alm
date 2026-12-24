@@ -2,8 +2,9 @@ module Test exposing (main)
 
 
 {-| A modulus written at the call, by each of the ways it is compiled: with
-a statement in front (a small modulus and one near 32 bits), and where none
-can go (the right of `&&`, a branch of an `if` that is an expression).
+a statement in front (a small modulus and one near 32 bits), where none can
+go (the right of `&&`, a branch of an `if` that is an expression), and asked
+only whether it is zero.
 -}
 small : Int -> Int
 small n =
@@ -40,6 +41,11 @@ chained n =
     List.foldl (\x a -> modBy 1000000007 (a * 31 + x)) 7 (List.range 1 n)
 
 
+divides : Int -> ( Bool, Bool, Bool )
+divides n =
+    ( modBy 3 n == 0, 0 /= modBy 4 n, modBy 5 (Debug.log "asked" n) == 0 )
+
+
 zero : Int -> Float
 zero n =
     1 / toFloat (modBy 2 n) + 1 / toFloat (modBy 2147483647 n)
@@ -53,4 +59,5 @@ main =
         , Debug.toString ( List.map guarded [ 0, 25, 3 ], lazily -3, lazily 3 )
         , Debug.toString ( List.map branch [ -6, -5, 6, 8 ], ordered 4, chained 1000 )
         , Debug.toString ( zero -4, zero 0 )
+        , Debug.toString (List.map divides [ -12, -5, 0, 7, 60 ])
         ]

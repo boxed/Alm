@@ -2716,20 +2716,19 @@ impl Generator {
                 // `modBy 10 n`, the modulus a number above zero written there:
                 // the arithmetic, with nothing to ask about the modulus and no
                 // call. `%` takes its sign from `n`, so the modulus is added
-                // to a remainder below zero: `r + ((r >> 31) & 10)`, the
-                // remainder in a variable in front. (By a test instead, where
-                // the engine is likely to hold the remainder as a Float and
-                // would have to make an Int of it for the shift: a modulus
-                // near 32 bits, or a product taken the remainder of.)
+                // to a remainder below zero, the remainder in a variable in
+                // front: `r < 0 ? r + 10 : r + 0`. (Without a test,
+                // `r + ((r >> 31) & 10)`, it was slower in three programs of
+                // four: the engine has a remainder it took of a product as a
+                // Float, and a test that goes one way costs a loop nothing.)
                 //
                 // Where no statement can go in front, the modulus is added to
                 // every remainder and the remainder taken again: a second
                 // division, and in a loop that carries the result round, one
                 // the next turn waits for.
                 //
-                // (Where `%` gives a zero that is negative, `modBy 2 -4`, all
-                // three give the zero an Int has; the call gave the negative
-                // one.)
+                // (Where `%` gives a zero that is negative, `modBy 2 -4`, both
+                // give the zero an Int has; the call gave the negative one.)
                 if let (VarForeign(home, name), [modulus, n]) = (&func.value, args.as_slice()) {
                     if home.as_str() == "Basics" && name.as_str() == "modBy" {
                         if let Int(m) = modulus.value {
@@ -2740,10 +2739,7 @@ impl Generator {
                                 statement.push(value);
                                 statement.push_str(&format!(" % {m}); "));
                                 self.pre.push(statement);
-                                let mut out = Mapped::raw(match m < (1 << 30) && !has_product(n) {
-                                    true => format!("({temp} + (({temp} >> 31) & {m}))"),
-                                    false => format!("({temp} < 0 ? {temp} + {m} : {temp} + 0)"),
-                                });
+                                let mut out = Mapped::raw(format!("({temp} < 0 ? {temp} + {m} : {temp} + 0)"));
                                 out.mark(expr.region);
                                 return out;
                             }
@@ -2979,6 +2975,16 @@ impl Generator {
             self.pre.push(statement);
             return Mapped::raw(temp);
         }
+        // `modBy 2 n == 0`: a remainder is zero when the modulus of it is,
+        // whatever its sign, so this is `n % 2 === 0` and nothing more.
+        if matches!(op.as_str(), "==" | "/=") {
+            if let Some((m, n)) = divides(left, right).or_else(|| divides(right, left)) {
+                let mut out = Mapped::raw("((");
+                out.push(self.expr(n));
+                out.push_str(&format!(" % {m}) {} 0)", if op.as_str() == "==" { "===" } else { "!==" }));
+                return out;
+            }
+        }
         // `a |> f` is `f(a)`, and JavaScript works `f` out first.
         let (l, r) = if op.as_str() == "|>" {
             let mut both = self.operands(&[right, left]).into_iter();
@@ -3155,17 +3161,20 @@ fn compact_branches(branches: &[(can::Pattern, can::Expr)]) -> bool {
         })
 }
 
-/// Whether arithmetic multiplies: what is most likely to take an Int past the
-/// 32 bits a JavaScript engine keeps one in.
-fn has_product(expr: &can::Expr) -> bool {
-    match &expr.value {
-        can::Expr_::Binop(op, _, _, left, right) => match op.as_str() {
-            "*" | "^" => true,
-            "+" | "-" => has_product(left) || has_product(right),
-            _ => false,
-        },
-        can::Expr_::Negate(inner) => has_product(inner),
-        _ => false,
+/// `modBy m n` with `m` a number above zero written there, compared with a
+/// zero written there: `m` as it is written in JavaScript, and `n`.
+fn divides<'a>(call: &'a can::Expr, zero: &can::Expr) -> Option<(String, &'a can::Expr)> {
+    let (can::Expr_::Call(func, args), can::Expr_::Int(0)) = (&call.value, &zero.value) else { return None };
+    match (&func.value, args.as_slice()) {
+        (can::Expr_::VarForeign(home, name), [modulus, n])
+            if home.as_str() == "Basics" && name.as_str() == "modBy" =>
+        {
+            match modulus.value {
+                can::Expr_::Int(m) if m > 0 => Some((m.to_string(), n)),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
