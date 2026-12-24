@@ -381,6 +381,9 @@ const NULLARY_SHARED: u32 = 16;
 /// `[LT, EQ, GT]` (a T_ARR), for `compare` to pick its answer from.
 const G_ORDERS: u32 = G_NULLARY + NULLARY_SHARED;
 
+/// The first of the globals that keep top-level constants (`Codegen.constants`).
+const G_CONSTANTS: u32 = G_JFAIL + 3;
+
 /// How the merge sort orders elements. `Value`: `val_compare` on the element.
 /// `ByKey`: `val_compare` on `element[0]` (for Dict/Set pair lists). `Cmp`: the
 /// user comparator in `G_SORT_CMP`, reading its `Order` result (LT=0/EQ=1/GT=2).
@@ -2829,6 +2832,13 @@ struct Codegen<'a> {
     /// constant doesn't pay a call + unbox per iteration.
     const_int: HashMap<String, i64>,
     const_float: HashMap<String, f64>,
+    /// The other top-level definitions without parameters, and the global
+    /// (`G_CONSTANTS + n`) each keeps its value in once it is worked out: the
+    /// first use of `table = Dict.fromList […]` builds it and every later one
+    /// reads it, as JavaScript and native code do (they build it at start).
+    /// Without it each use built the value again. Not the program's `main`,
+    /// which the host calls for as many runs as it wants.
+    constants: HashMap<String, u32>,
     /// Lifted lambdas / local functions: (total arity incl. captures, body).
     /// Their wasm function indices are `lifted_base + i`.
     lifted: Vec<(u32, Function)>,
@@ -3122,6 +3132,7 @@ impl<'a> Codegen<'a> {
             spec_fns: HashMap::default(),
             const_int: HashMap::default(),
             const_float: HashMap::default(),
+            constants: HashMap::default(),
             lifted: Vec::new(),
             lifted_base: 0,
             maps_on: false,
@@ -4540,6 +4551,13 @@ impl<'a> Codegen<'a> {
             );
         }
         debug_assert_eq!(G_JFAIL + 3, G_ORDERS + 1 + JSON_GLOBALS);
+        // G_CONSTANTS: one per top-level constant, empty until its first use.
+        for _ in 0..self.constants.len() {
+            globals.global(
+                GlobalType { val_type: eqref(), mutable: true, shared: false },
+                &ConstExpr::ref_null(eq_heap()),
+            );
+        }
         // DOM host imports (function indices 0..N_IMPORTS).
         let mut imports = ImportSection::new();
         for (name, ty) in [
@@ -22793,7 +22811,10 @@ impl<'a> Codegen<'a> {
         if unbox_soa() {
             self.has_soa = self.mono.functions.iter().any(|f| expr_has_soa(&f.body));
         }
-        // Nullary constants with a literal body — inlined at use sites.
+        // Nullary constants with a literal body — inlined at use sites. The
+        // rest are worked out once (`constants`), but for what is there
+        // without work.
+        let main = self.mono.functions.iter().find(|f| f.original.as_str() == "main").map(|f| f.mangled.clone());
         for f in &self.mono.functions {
             if f.params.is_empty() {
                 match &f.body.kind {
@@ -22803,7 +22824,12 @@ impl<'a> Codegen<'a> {
                     TypedKind::Float(x) => {
                         self.const_float.insert(f.mangled.to_string(), *x);
                     }
-                    _ => {}
+                    TypedKind::Str(_) | TypedKind::Chr(_) | TypedKind::Unit | TypedKind::Ctor(..) => {}
+                    _ if Some(&f.mangled) == main.as_ref() || !constants_once() => {}
+                    _ => {
+                        let global = G_CONSTANTS + self.constants.len() as u32;
+                        self.constants.insert(f.mangled.to_string(), global);
+                    }
                 }
             }
         }
@@ -22905,6 +22931,19 @@ impl<'a> Codegen<'a> {
         }
         for (i, (pat, ty)) in f.params.iter().enumerate() {
             self.bind_pat(pat, i as u32, Some(ty), &mut ctx, &mut wf)?;
+        }
+        if let Some(&global) = self.constants.get(f.mangled.as_str()) {
+            // Kept once worked out. The body is not emitted as what the
+            // function returns: a call at its end would return past the store.
+            wf.instruction(&Instruction::Block(BlockType::Result(eqref())));
+            wf.instruction(&Instruction::GlobalGet(global));
+            wf.instruction(&Instruction::BrOnNonNull(0));
+            self.emit_expr(&f.body, &mut ctx, &mut wf)?;
+            wf.instruction(&Instruction::GlobalSet(global));
+            wf.instruction(&Instruction::GlobalGet(global));
+            wf.instruction(&Instruction::End);
+            wf.instruction(&Instruction::End);
+            return Ok(wf);
         }
         match &spec {
             Some((_, ret)) => self.emit_tail_scalar(&f.body, *ret, &mut ctx, &mut wf)?,
@@ -23436,6 +23475,17 @@ impl<'a> Codegen<'a> {
                     } else if let Some(&x) = self.const_float.get(&key) {
                         f.instruction(&Instruction::F64Const(x.into()));
                         f.instruction(&Instruction::StructNew(T_FLOAT));
+                    } else if let Some(&global) = self.constants.get(&key).filter(|_| self.recursive) {
+                        // In a function that calls itself, read where it is
+                        // used, and the call is for the first use. Elsewhere
+                        // the call alone: it is a sixth of a nanosecond
+                        // slower, and seven bytes shorter at each of the
+                        // 14,000 places a program of 3 MB names a constant.
+                        f.instruction(&Instruction::Block(BlockType::Result(eqref())));
+                        f.instruction(&Instruction::GlobalGet(global));
+                        f.instruction(&Instruction::BrOnNonNull(0));
+                        f.instruction(&Instruction::Call(idx));
+                        f.instruction(&Instruction::End);
                     } else {
                         f.instruction(&Instruction::Call(idx));
                     }
@@ -31639,6 +31689,13 @@ thread_local! {
     /// The first binding that was given a slot `count_bindings` had not
     /// counted, while the module being built was emitted (see `FnCtx::bind`).
     static SLOT_OVERRUN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Off with `ALM_NO_CONSTANTS_ONCE`: a top-level constant is then worked out
+/// at every use of it, as it was (see `Codegen.constants`).
+fn constants_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ALM_NO_CONSTANTS_ONCE").is_none())
 }
 
 /// Off with `ALM_NO_INLINE_CLOSURE_CALLS` (see `emit_call_closure1`).

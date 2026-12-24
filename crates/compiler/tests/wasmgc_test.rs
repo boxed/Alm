@@ -6801,3 +6801,49 @@ fn case_and_let_inside_an_expression() {
     assert!(out.starts_with("[[531,503,413,1161],[131,103,13,761]]\n[1,-3,7,3]\n"), "{out}");
     assert!(out.ends_with("\n[4,20,110]\n(13,[2,4,33,8,10,66,14])\n[24,2]\n[11,-2,-2]\n(5,127,[3,10,1,6])"), "{out}");
 }
+
+/// What a `main : String` module prints and how many times it called `sin`
+/// on the way, as JavaScript and as wasm: `sin` is the host's on both, so the
+/// count says how often a piece of the program ran, which nothing a program
+/// can print does (and `Debug.log` prints nothing on wasm).
+fn sines(test_name: &str, source: &str) -> ((String, usize), (String, usize)) {
+    let dir = common::test_dir("alm-wasmgc", test_name);
+    let entry = dir.join("Test.elm");
+    std::fs::write(&entry, source).expect("write fixture");
+    let checked = project::check_project(&entry).unwrap_or_else(|errors| {
+        panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let counted = |out: String| {
+        let (text, count) = out.rsplit_once("\n#sines ").expect("the count");
+        (text.to_string(), count.parse::<usize>().expect("a number"))
+    };
+
+    let bundle = dir.join("bundle.js");
+    std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("write bundle");
+    let js = run(Command::new("node").arg("-e").arg(format!(
+        "let n = 0; const sin = Math.sin; Math.sin = (x) => {{ n++; return sin(x); }};\
+         process.stdout.write(require({:?}).Elm.Test.main + '\\n#sines ' + n)",
+        bundle.display()
+    )));
+
+    let wasm = dir.join("app.wasm");
+    project::compile_project_wasmgc(&entry, &wasm, false).unwrap_or_else(|e| {
+        panic!("wasmgc build failed:\n{}", e.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let runner = dir.join("run_sines.cjs");
+    let count = "let sines = 0; const sin = HM.math_sin; HM.math_sin = (x) => { sines++; return sin(x); };";
+    let report = "process.stdout.write('\\n#sines ' + sines);";
+    std::fs::write(&runner, format!("{HOST_ENV}{count}{STR_RUNNER_TAIL}{report}")).expect("write runner");
+    let wasm_out = run(Command::new("node").arg(&runner).arg(&wasm));
+    (counted(js), counted(wasm_out))
+}
+
+// A top-level constant is worked out once, however often it is used: the
+// WasmGC back end called its definition at every use, so a table built from a
+// list was built again each time something looked into it.
+#[test]
+fn constants_are_worked_out_once() {
+    let (js, wasm) = sines("constants_once", include_str!("fixtures/ConstantsOnce.elm"));
+    assert_eq!(js, wasm);
+    assert_eq!(wasm.1, 10, "{}", wasm.0);
+}
