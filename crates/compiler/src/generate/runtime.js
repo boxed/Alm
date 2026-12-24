@@ -242,8 +242,11 @@ function _Utils_cmp(x, y) {
         var a = x.valueOf(), b = y.valueOf();
         return a === b ? 0 : a < b ? -1 : 1;
     }
+    // `<` first: of two strings that differ, which is what a walk down a
+    // Dict meets at every node but the last, `===` says only that they do, and
+    // `<` then reads them again.
     if (typeof x !== 'object') {
-        return x === y ? 0 : x < y ? -1 : 1;
+        return x < y ? -1 : x === y ? 0 : 1;
     }
     if (x.$ === '#2' || x.$ === '#3') {
         var n = _Utils_cmp(x.a, y.a);
@@ -1625,7 +1628,13 @@ var $Dict$get = F2(function (targetKey, dict) {
     return $Maybe$Nothing;
 });
 var $Dict$member = F2(function (key, dict) {
-    return A2($Dict$get, key, dict).$ === 'Just';
+    while (dict.$ === 'RBNode_elm_builtin') {
+        var c = _Utils_cmp(key, dict.key);
+        if (c < 0) { dict = dict.left; }
+        else if (c === 0) { return true; }
+        else { dict = dict.right; }
+    }
+    return false;
 });
 function _Dict_sizeHelp(n, dict) {
     while (dict.$ === 'RBNode_elm_builtin') {
@@ -1783,11 +1792,33 @@ var $Dict$remove = F2(function (key, dict) {
     }
     return x;
 });
+// `Dict.update` in one walk where `alter` gives a value to keep (counting, the
+// commonest use, always does): the walk is `insert`'s, and what is at the key
+// is handed to `alter` at the bottom of it. Where `alter` gives `Nothing` the
+// walk gives `null`, and `remove` does the work as it did.
+function _Dict_updateHelp(key, alter, dict) {
+    if (dict.$ === 'RBEmpty_elm_builtin') {
+        var made = alter($Maybe$Nothing);
+        return made.$ === 'Just' ? _Dict_node(0, key, made.a, $Dict$empty, $Dict$empty) : null;
+    }
+    var c = _Utils_cmp(key, dict.key);
+    if (c === 0) {
+        var next = alter($Maybe$Just(dict.val));
+        return next.$ === 'Just' ? _Dict_node(dict.clr, dict.key, next.a, dict.left, dict.right) : null;
+    }
+    var under = _Dict_updateHelp(key, alter, c < 0 ? dict.left : dict.right);
+    if (under === null) { return null; }
+    return c < 0
+        ? _Dict_balance(dict.clr, dict.key, dict.val, under, dict.right)
+        : _Dict_balance(dict.clr, dict.key, dict.val, dict.left, under);
+}
 var $Dict$update = F3(function (targetKey, alter, dict) {
-    var next = alter(A2($Dict$get, targetKey, dict));
-    return next.$ === 'Just'
-        ? A3($Dict$insert, targetKey, next.a, dict)
-        : A2($Dict$remove, targetKey, dict);
+    var x = _Dict_updateHelp(targetKey, alter, dict);
+    if (x === null) { return A2($Dict$remove, targetKey, dict); }
+    if (x.$ === 'RBNode_elm_builtin' && x.clr === 0) {
+        return _Dict_node(1, x.key, x.val, x.left, x.right);
+    }
+    return x;
 });
 
 // In-order (left, node, right) traversal → nodes sorted ascending by key.
