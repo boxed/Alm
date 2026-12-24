@@ -1144,7 +1144,9 @@ impl Reducer {
                 // A `let f = <function-valued expr>` (no parameters of its own):
                 // inline it at its application sites so pipes/compositions/cases
                 // in its body reduce there.
-                if params.is_empty() && matches!(body.tipe, can::Type::Lambda(..)) {
+                // Only what costs nothing to work out again: `adder (sum xs)`
+                // written at each call of it is `sum xs` at each call.
+                if params.is_empty() && matches!(body.tipe, can::Type::Lambda(..)) && repeats_free(&body) {
                     self.inlinable.insert(name.clone(), body.clone());
                     added.push(name.clone());
                 }
@@ -1299,6 +1301,26 @@ fn is_trivial(e: &TypedExpr) -> bool {
             | TypedKind::Unit
             | TypedKind::Accessor(_)
     )
+}
+
+/// Whether the function value `e` can be written out at every call of it
+/// without anything being worked out more often than it was: a function, or
+/// functions joined, or a function of the program given some of its arguments
+/// (which does nothing until it has them all: see the eta-normalization in
+/// `specialize_project`), with nothing in it but what `is_trivial`.
+fn repeats_free(e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedKind::Lambda(..) => true,
+        TypedKind::Binop(op, _, _, left, right) if matches!(op.as_str(), ">>" | "<<") => {
+            repeats_free(left) && repeats_free(right)
+        }
+        TypedKind::Call(function, args) => {
+            matches!(function.kind, TypedKind::Global(_) | TypedKind::Ctor(..))
+                && peel_arrows_ty(&function.tipe, args.len() + 1).is_some()
+                && args.iter().all(is_trivial)
+        }
+        _ => is_trivial(e),
+    }
 }
 
 /// Wrap `body` in a `let` binding `bindings`, or return it unchanged if empty.
@@ -1633,6 +1655,20 @@ impl Specializer<'_> {
         subst: &FxHashMap<Name, can::Type>,
     ) -> TypedLetDecl {
         match decl {
+            // `f = adder (sum xs)`: a value that is a function, worked out
+            // once, where it is written. As a function of the argument still
+            // to come (which is what `local_def_params_body` makes of it) it
+            // was worked out again at every call, `sum xs` and all, and never
+            // if it was not called. A lambda is the function it says.
+            can::LetDecl::Def(def)
+                if def.args.is_empty() && !matches!(def.body.value, can::Expr_::Lambda(..)) =>
+            {
+                TypedLetDecl::Def {
+                    name: def.name.value.clone(),
+                    params: Vec::new(),
+                    body: self.expr(&def.body, subst),
+                }
+            }
             can::LetDecl::Def(def) => {
                 let (params, body) = self.local_def_params_body(def, subst);
                 TypedLetDecl::Def {
