@@ -333,7 +333,7 @@ fifths of an optimized build, and that takes as long as there are instructions.
 Its quicker instruction selector takes a fifth off it and is not used: the
 programs it compiles run up to a fifth more instructions.
 
-Bundle sizes for exosphere, pre-minification: alm 2546 KB, elm dev 3312 KB, elm
+Bundle sizes for exosphere, pre-minification: alm 2352 KB, elm dev 3312 KB, elm
 `--optimize` 3093 KB. A bundle publishes its entry module's `main` and holds
 what that comes to, of the program as of the hand-written runtime kernel, which
 is what elm's holds. (Every definition of every module used to be published,
@@ -380,13 +380,13 @@ row is bold.
 | fib 35 | 46.7 ms | 46.9 ms | 46.2 ms | **18.2 ms** |
 | binary-trees d14×60 | 8.3 ms | 8.8 ms | **6.5 ms** | 7.5 ms |
 | list map 1M | 25.7 ms | 10.3 ms | **1.82 ms** | 2.40 ms |
-| list filter 1M | 22.3 ms | 7.9 ms | **2.32 ms** | 3.4 ms |
-| list fold 1M | 13.2 ms | 8.2 ms | **4.3 ms** | 4.6 ms |
+| list filter 1M | 22.3 ms | 7.1 ms | **2.32 ms** | 3.4 ms |
+| list fold 1M | 13.2 ms | 7.6 ms | **4.3 ms** | 4.6 ms |
 | Dict 100k build+get | 44.6 ms | 28.6 ms | **15.7 ms** | 29.5 ms |
 | mandelbrot 400² | 5.8 ms | 5.6 ms | 5.4 ms | **5.2 ms** |
-| sort 100k ints | 24.8 ms | 8.9 ms | 7.8 ms | **7.0 ms** |
+| sort 100k ints | 24.8 ms | 9.1 ms | 7.8 ms | **7.0 ms** |
 | float-list sum 1M | 56.0 ms | 22.1 ms | **3.1 ms** | 9.2 ms |
-| list cons + match 500k | 22.2 ms | 19.9 ms | 8.1 ms | **7.0 ms** |
+| list cons + match 500k | 22.2 ms | 13.6 ms | 8.1 ms | **7.0 ms** |
 | list recursion 1k×500 | 8.2 ms | **5.4 ms** | 9.1 ms | 5.6 ms |
 | list append 300k | 21.0 ms | 6.0 ms | 8.7 ms | **4.8 ms** |
 | list of records 300k | 28.8 ms | 9.8 ms | 9.3 ms | **5.7 ms** |
@@ -404,15 +404,15 @@ row is bold.
 | Dict String 100k | 81.1 ms | 76.9 ms | 85.5 ms | **59.9 ms** |
 | Set 50k | 120.0 ms | 91.1 ms | 50.9 ms | **42.3 ms** |
 | Array 200k | 84.0 ms | 80.0 ms | 52.9 ms | **39.5 ms** |
-| interpreter d12×300 | 1.84 ms | 1.75 ms | **0.92 ms** | 0.95 ms |
+| interpreter d12×300 | 1.84 ms | 0.96 ms | **0.92 ms** | 0.95 ms |
 | records 5k×200 | 113.4 ms | 19.5 ms | **10.9 ms** | 14.7 ms |
 | closures 300k | 53.9 ms | 51.7 ms | 57.5 ms | **26.9 ms** |
-| Maybe/Result 500k | 38.5 ms | 15.6 ms | 7.5 ms | **3.5 ms** |
-| update loop 200k | 76.8 ms | 15.3 ms | **10.9 ms** | 11.9 ms |
+| Maybe/Result 500k | 38.5 ms | **2.1 ms** | 7.5 ms | 3.5 ms |
+| update loop 200k | 76.8 ms | 18.0 ms | **10.9 ms** | 11.9 ms |
 | Json 20k | 37.0 ms | 28.1 ms | 27.7 ms | **21.7 ms** |
 | queens 9 | 2.01 ms | 0.94 ms | 1.47 ms | **0.83 ms** |
 
-Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (1.93x as a
+Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (2.10x as a
 geometric mean), its wasm-gc on 31 (2.92x) and its native code on all of them
 (3.49x).
 A native figure is the time of the whole program less that of one that does
@@ -442,8 +442,8 @@ million elements it returns where elm's overflows. `list recursion` is that
 a tenth slower on wasm-gc.
 
 The last twelve rows are what a program does when it is not walking a list, and
-there the gap is narrower (1.7x on JavaScript, 2.2x on wasm-gc, 2.8x in native
-code). Records are where it is widest: a record update is an object spread on
+there the gap is the same on JavaScript and narrower elsewhere (2.1x on
+JavaScript, 2.2x on wasm-gc, 2.8x in native code). Records are where it is widest: a record update is an object spread on
 JavaScript, where elm copies the fields in a loop, and a struct copy on
 wasm-gc, which is most of `records` and of `update loop` (a model, a message,
 an `update`). `Dict`, `Set` and `Array`
@@ -509,7 +509,7 @@ are: `list search` went from 19.9 ms to 10.3 and `list map` from 3.5 to 2.4.
 Then `Maybe` and `Result`. A chain like
 `half i |> Maybe.andThen half |> Maybe.map f |> Maybe.withDefault 0` made a
 `Just` at every stage for the next stage to take apart, through a call of the
-library for each. Outside JavaScript, each of those functions (and
+library for each. Each of those functions (and
 `Result.mapError`, `Maybe.map2`, `Tuple.mapBoth` and their like) is now written
 as the `case` it is; a `case` whose subject is another `case` moves into that
 one's branches, where what it asks about is there to see; and a small function
@@ -522,6 +522,32 @@ work it out, a crash included, and a branch is only written twice where it is
 small. On wasm-gc, `List.any` and `List.all` with the function written at the
 call are a loop there, as `map`, `filter` and the folds were: `list search`
 went from 15.4 ms to 5.3.
+
+On JavaScript the same is done to the program as the checker leaves it, a
+module at a time, and `Maybe/Result` went from 15.6 ms to 2.1, the quickest of
+the three. A bundle is sent to whoever runs it, so less is written out there:
+a small function only inside its own module, and a call like `Maybe.map f m`
+whose result nothing takes apart stays a call. exosphere's bundle is 0.1%
+larger for it.
+
+Three things under it did as much, and for every program. A `case` or a `let`
+in the middle of an expression was a function made and called on the spot. It
+is now statements in front of the statement it is in, or, where it is a small
+question about a value, an expression: `m.$ === 'Just' ? m.a : 0`. A `case`
+that names every constructor tested the last of them and ended in a `throw`
+that nothing reached; the last constructor is now what is left, and a question
+with two answers is an `if`. That took `interpreter` from 1.75 ms to 0.96 and,
+with the statements, `list cons + match` from 19.9 to 13.6, and exosphere's
+bundle from 2546 KB to 2352. And `modBy` by a number written at the call is a
+remainder and a test, with no call, or the remainder alone where the question
+is whether it is zero (`list fold` from 8.2 ms to 7.6).
+
+`update loop` went the other way on JavaScript, from 15.3 ms to 18.0, and
+nothing in it does more than it did. Its loop is at the limit of what V8 will
+inline into one function, and a change to any one of its four functions moves
+it across: given more room (`--max-inlined-bytecode-size-cumulative=4000`) the
+program of before and of now both take 9.8 ms, and with no inlining both
+take 23.
 
 Native code still trails alm's own JavaScript by a little on `Dict` and
 `list recursion`.
