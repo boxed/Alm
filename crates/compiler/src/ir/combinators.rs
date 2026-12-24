@@ -31,6 +31,12 @@
 //! not there to see (a default that is a call, the second `Maybe` of a
 //! `map2`) is named by a `let` in front of the `case`.
 //!
+//! A function of the program that is given some of its arguments, `adder 1`,
+//! and two functions joined, `f >> g`, are each written as the one function
+//! they are, `\x -> adder 1 x` and `\x -> g (f x)`: a closure whose body
+//! calls by name, where there was one the runtime applied an argument at a
+//! time. See `Callee`.
+//!
 //! `ALM_NO_CASE_FUSE` turns it off.
 //!
 //! [`fuse`]: super::fuse
@@ -68,8 +74,15 @@ pub fn rewrite(program: &mut MonoProgram) {
         if shadows(function) {
             continue;
         }
-        let mut pass =
-            Pass { counter: 0, arity: &arity, known: Vec::new(), makers: &makers, active: Vec::new(), opened: 0 };
+        let mut pass = Pass {
+            counter: 0,
+            arity: &arity,
+            known: Vec::new(),
+            makers: &makers,
+            active: Vec::new(),
+            opened: 0,
+            partials: Vec::new(),
+        };
         let body = std::mem::replace(&mut function.body, unit(Region::ZERO));
         function.body = pass.expr(body);
         if let Some(mut maker) = Maker::of(function) {
@@ -337,6 +350,50 @@ struct Pass<'a> {
     active: Vec<Name>,
     /// How many have been, in this function.
     opened: usize,
+    /// The locals in scope that a `let` gave a function short of arguments:
+    /// the name, the function, the arguments it has (each there to be read
+    /// again), and how many it is short of.
+    partials: Vec<(Name, TypedExpr, Vec<TypedExpr>, usize)>,
+}
+
+/// A function value, as what a call of it is.
+///
+/// `adder 1 >> scaleThenAdd 2 5` called with `x` is `scaleThenAdd 2 5 (adder
+/// 1 x)`: two calls that name what they call, where the value was a closure
+/// around two more, each given its arguments one at a time by the runtime.
+#[derive(Clone)]
+enum Callee {
+    /// A function that does nothing until it has `left` arguments more than
+    /// `args`, which are there to be read whenever.
+    Partial { function: TypedExpr, args: Vec<TypedExpr>, left: usize },
+    /// A lambda: its body is written where it is called.
+    Lambda(Vec<(can::Pattern, can::Type)>, TypedExpr),
+    /// The first, and then the second on what it gives.
+    Composed(Box<Callee>, Box<Callee>),
+    /// `.name`, and its type.
+    Field(Name, can::Type),
+    /// Any other function, there to be read.
+    Value(TypedExpr),
+}
+
+/// `>>` or `<<`.
+fn composes(op: &Name, home: &Name) -> bool {
+    matches!(op.as_str(), ">>" | "<<") && home.as_str() == "Basics"
+}
+
+/// The type of a function of `params` that gives a `result`.
+fn function_type(params: &[can::Type], result: can::Type) -> can::Type {
+    params.iter().rev().fold(result, |result, param| can::Type::Lambda(Rc::new(param.clone()), Rc::new(result)))
+}
+
+/// `expr` with the local `from` read as `to`.
+fn rename(expr: TypedExpr, from: &Name, to: &Name) -> TypedExpr {
+    match &expr.kind {
+        TypedKind::Local(local) if local == from => {
+            TypedExpr { tipe: expr.tipe, kind: TypedKind::Local(to.clone()), region: expr.region }
+        }
+        _ => map_children(expr, &mut |child| rename(child, from, to)),
+    }
 }
 
 /// The `case` being moved inwards: its branches, and what it gives.
@@ -497,6 +554,29 @@ impl Pass<'_> {
                     .collect();
                 self.case(scrutinee, branches, tipe, region)
             }
+            TypedKind::Binop(op, home, name, left, right)
+                if composes(&op, &home) && self.joins(&left) && self.joins(&right) =>
+            {
+                let mut lets = Vec::new();
+                let whole = TypedExpr { tipe, kind: TypedKind::Binop(op, home, name, left, right), region };
+                let callee = self.callee(whole, &mut lets);
+                let function = self.function(callee, region);
+                wrap(lets, function)
+            }
+            // Short of arguments, and nothing happens until it has them.
+            TypedKind::Call(function, args) if self.short(&function, args.len()).is_some() => {
+                let mut lets = Vec::new();
+                let whole = TypedExpr { tipe, kind: TypedKind::Call(function, args), region };
+                let callee = self.callee(whole, &mut lets);
+                let function = self.function(callee, region);
+                wrap(lets, function)
+            }
+            // A local that is such a function, given the rest.
+            TypedKind::Call(function, args) if self.rest(&function, args.len()).is_some() => {
+                let (function, mut all) = self.rest(&function, args.len()).unwrap();
+                all.extend(args.into_iter().map(|arg| self.expr(arg)));
+                TypedExpr { tipe, kind: TypedKind::Call(Box::new(function), all), region }
+            }
             TypedKind::Call(function, args) => {
                 let function = self.expr(*function);
                 let args: Vec<TypedExpr> = args.into_iter().map(|arg| self.expr(arg)).collect();
@@ -509,11 +589,30 @@ impl Pass<'_> {
                 TypedExpr { tipe, kind: TypedKind::Call(Box::new(function), args), region }
             }
             TypedKind::Let(decls, body) => {
+                let before = self.partials.len();
                 let mut split = Vec::with_capacity(decls.len());
                 for decl in decls {
                     self.decl(decl, &mut split);
                 }
                 let body = self.expr(*body);
+                // A function short of arguments that was only ever called
+                // with the rest: each call was written as the call it is, and
+                // the function is not made.
+                for (name, ..) in self.partials.drain(before..).rev() {
+                    let own = |decl: &TypedLetDecl| matches!(decl, TypedLetDecl::Def { name: local, .. } if *local == name);
+                    let inside = |decl: &TypedLetDecl| {
+                        let mut found = false;
+                        each_decl_child(decl, &mut |child| found = found || mentions(child, &name));
+                        found
+                    };
+                    let used = mentions(&body, &name) || split.iter().any(|decl| !own(decl) && inside(decl));
+                    if !used {
+                        split.retain(|decl| !own(decl));
+                    }
+                }
+                if split.is_empty() {
+                    return body;
+                }
                 TypedExpr { tipe, kind: TypedKind::Let(split, Box::new(body)), region }
             }
             kind => map_children(TypedExpr { tipe, kind, region }, &mut |child| self.expr(child)),
@@ -522,6 +621,21 @@ impl Pass<'_> {
 
     fn decl(&mut self, decl: TypedLetDecl, out: &mut Vec<TypedLetDecl>) {
         match decl {
+            // `step = twice f`: `step x` is then `twice f x`.
+            TypedLetDecl::Def { name, params, body }
+                if params.is_empty()
+                    && matches!(&body.kind, TypedKind::Call(function, args)
+                        if self.short(function, args.len()).is_some()) =>
+            {
+                let region = body.region;
+                let mut lets = Vec::new();
+                let callee = self.callee(body, &mut lets);
+                out.extend(lets.into_iter().map(|(name, body)| TypedLetDecl::Def { name, params: Vec::new(), body }));
+                if let Callee::Partial { function, args, left } = &callee {
+                    self.partials.push((name.clone(), function.clone(), args.clone(), *left));
+                }
+                out.push(TypedLetDecl::Def { name, params, body: self.function(callee, region) });
+            }
             TypedLetDecl::Def { name, params, body } => {
                 out.push(TypedLetDecl::Def { name, params, body: self.expr(body) })
             }
@@ -735,6 +849,210 @@ impl Pass<'_> {
         let whole = self.fresh();
         let pattern = can::Pattern_::Alias(Box::new(any_of(union, which, region)), Located::new(region, whole.clone()));
         (Located::new(region, pattern), local(&whole, tipe.clone(), region))
+    }
+
+    // FUNCTIONS SHORT OF ARGUMENTS, AND JOINED
+
+    /// How many arguments more `function` takes than the `given` it is
+    /// called with, if it is known to take more and to do nothing until it
+    /// has them: a function of the program, or a constructor.
+    fn left(&self, function: &TypedExpr, given: usize) -> Option<usize> {
+        let arity = match &function.kind {
+            TypedKind::Global(name) => *self.arity.get(name)?,
+            TypedKind::Ctor(_, _, ctor) => ctor.arity as usize,
+            _ => return None,
+        };
+        (given > 0 && arity > given && peel(&function.tipe, arity).is_some()).then(|| arity - given)
+    }
+
+    /// As `left`, and also for a local that a `let` gave such a function.
+    fn short(&self, function: &TypedExpr, given: usize) -> Option<usize> {
+        if let TypedKind::Local(name) = &function.kind {
+            let (.., left) = self.partials.iter().rev().find(|(local, ..)| local == name)?;
+            return (*left > given).then(|| *left - given);
+        }
+        self.left(function, given)
+    }
+
+    /// A local that is a function short of exactly `given` arguments: the
+    /// function, and the arguments it has.
+    fn rest(&self, function: &TypedExpr, given: usize) -> Option<(TypedExpr, Vec<TypedExpr>)> {
+        let TypedKind::Local(name) = &function.kind else { return None };
+        let (_, function, args, left) = self.partials.iter().rev().find(|(local, ..)| local == name)?;
+        (*left == given).then(|| (function.clone(), args.clone()))
+    }
+
+    /// Whether `f`, one side of a `>>`, can be written as called with one
+    /// argument: its type says what it takes and what it gives.
+    fn joins(&self, f: &TypedExpr) -> bool {
+        match &f.kind {
+            TypedKind::Binop(op, home, _, left, right) if composes(op, home) => self.joins(left) && self.joins(right),
+            _ => peel(&f.tipe, 1).is_some(),
+        }
+    }
+
+    /// Whether reading `value` again, and later, is the same as reading it
+    /// once where it is written. (A lambda is not: it is a closure made each
+    /// time. Nor is a value of the program's, which is worked out where it is
+    /// first wanted.)
+    fn atom(&self, value: &TypedExpr) -> bool {
+        match &value.kind {
+            TypedKind::Int(_)
+            | TypedKind::Float(_)
+            | TypedKind::Str(_)
+            | TypedKind::Chr(_)
+            | TypedKind::Unit
+            | TypedKind::Local(_)
+            | TypedKind::Foreign(..)
+            | TypedKind::Ctor(..) => true,
+            TypedKind::Global(name) => self.arity.get(name).is_some_and(|arity| *arity > 0),
+            _ => false,
+        }
+    }
+
+    fn atomic(&mut self, value: TypedExpr, lets: &mut Vec<(Name, TypedExpr)>) -> TypedExpr {
+        if self.atom(&value) {
+            return value;
+        }
+        let name = self.fresh();
+        let named = local(&name, value.tipe.clone(), value.region);
+        lets.push((name, value));
+        named
+    }
+
+    /// The function value `f` as what a call of it is. What has to be worked
+    /// out to have the function (an argument it already has, a function that
+    /// a call gives) is worked out once, in the order written: `lets`.
+    fn callee(&mut self, f: TypedExpr, lets: &mut Vec<(Name, TypedExpr)>) -> Callee {
+        let TypedExpr { tipe, kind, region } = f;
+        match kind {
+            TypedKind::Lambda(params, body) => Callee::Lambda(params, self.expr(*body)),
+            TypedKind::Binop(op, home, _, left, right) if composes(&op, &home) => {
+                let left = self.callee(*left, lets);
+                let right = self.callee(*right, lets);
+                match op.as_str() {
+                    ">>" => Callee::Composed(Box::new(left), Box::new(right)),
+                    _ => Callee::Composed(Box::new(right), Box::new(left)),
+                }
+            }
+            TypedKind::Accessor(field) if peel(&tipe, 1).is_some() => Callee::Field(field, tipe),
+            TypedKind::Call(function, args) if self.short(&function, args.len()).is_some() => {
+                let left = self.short(&function, args.len()).unwrap();
+                let found = match &function.kind {
+                    TypedKind::Local(name) => self.partials.iter().rev().find(|(local, ..)| local == name),
+                    _ => None,
+                };
+                let (function, mut all) = match found {
+                    Some((_, function, given, _)) => (function.clone(), given.clone()),
+                    None => (*function, Vec::new()),
+                };
+                for arg in args {
+                    let arg = self.expr(arg);
+                    all.push(self.atomic(arg, lets));
+                }
+                Callee::Partial { function, args: all, left }
+            }
+            kind => {
+                let function = self.expr(TypedExpr { tipe, kind, region });
+                Callee::Value(self.atomic(function, lets))
+            }
+        }
+    }
+
+    /// What `callee` takes first.
+    fn takes(callee: &Callee) -> can::Type {
+        let first = |tipe: &can::Type, n: usize| peel(tipe, n).expect("a function").0.pop().expect("an argument");
+        match callee {
+            Callee::Partial { function, args, .. } => first(&function.tipe, args.len() + 1),
+            Callee::Lambda(params, _) => params[0].1.clone(),
+            Callee::Composed(before, _) => Self::takes(before),
+            Callee::Field(_, tipe) => first(tipe, 1),
+            Callee::Value(function) => first(&function.tipe, 1),
+        }
+    }
+
+    /// The call of `callee` with `arg`, which is written once in it.
+    fn apply(&mut self, callee: Callee, arg: TypedExpr, region: Region) -> TypedExpr {
+        match callee {
+            Callee::Partial { function, mut args, left } => {
+                args.push(arg);
+                self.function(Callee::Partial { function, args, left: left - 1 }, region)
+            }
+            Callee::Lambda(mut params, body) => {
+                let (first, _) = params.remove(0);
+                let body = match params.is_empty() {
+                    true => body,
+                    false => {
+                        let tipes: Vec<can::Type> = params.iter().map(|(_, tipe)| tipe.clone()).collect();
+                        let tipe = function_type(&tipes, body.tipe.clone());
+                        TypedExpr { tipe, kind: TypedKind::Lambda(params, Box::new(body)), region }
+                    }
+                };
+                match (first.value, &arg.kind) {
+                    // (No name is given twice in a function this pass reads.)
+                    (can::Pattern_::Var(name), TypedKind::Local(given)) => rename(body, &name, given),
+                    (can::Pattern_::Var(name), _) => let_in(name, arg, body),
+                    (pattern, _) => {
+                        let first = Located::new(first.region, pattern);
+                        let tipe = body.tipe.clone();
+                        let decl = TypedLetDecl::Destruct(first, arg);
+                        TypedExpr { tipe, kind: TypedKind::Let(vec![decl], Box::new(body)), region }
+                    }
+                }
+            }
+            Callee::Composed(first, then) => {
+                let inner = self.apply(*first, arg, region);
+                self.apply(*then, inner, region)
+            }
+            Callee::Field(field, tipe) => {
+                let (_, result) = peel(&tipe, 1).expect("a function");
+                TypedExpr { tipe: result, kind: TypedKind::Access(Box::new(arg), field), region }
+            }
+            Callee::Value(function) => {
+                let (_, result) = peel(&function.tipe, 1).expect("a function");
+                TypedExpr { tipe: result, kind: TypedKind::Call(Box::new(function), vec![arg]), region }
+            }
+        }
+    }
+
+    /// `callee` as a function value: one closure, that calls by name.
+    fn function(&mut self, callee: Callee, region: Region) -> TypedExpr {
+        match callee {
+            Callee::Partial { function, mut args, left } => {
+                let (tipes, result) = peel(&function.tipe, args.len() + left).expect("a function");
+                let params: Vec<(Name, can::Type)> =
+                    tipes[args.len()..].iter().map(|tipe| (self.fresh(), tipe.clone())).collect();
+                args.extend(params.iter().map(|(name, tipe)| local(name, tipe.clone(), region)));
+                let call = TypedExpr { tipe: result.clone(), kind: TypedKind::Call(Box::new(function), args), region };
+                if params.is_empty() {
+                    return call;
+                }
+                let tipes: Vec<can::Type> = params.iter().map(|(_, tipe)| tipe.clone()).collect();
+                let params = params.into_iter().map(|(name, tipe)| (var(&name, region), tipe)).collect();
+                TypedExpr {
+                    tipe: function_type(&tipes, result),
+                    kind: TypedKind::Lambda(params, Box::new(call)),
+                    region,
+                }
+            }
+            Callee::Lambda(params, body) => {
+                let tipes: Vec<can::Type> = params.iter().map(|(_, tipe)| tipe.clone()).collect();
+                let tipe = function_type(&tipes, body.tipe.clone());
+                TypedExpr { tipe, kind: TypedKind::Lambda(params, Box::new(body)), region }
+            }
+            Callee::Composed(..) => {
+                let name = self.fresh();
+                let takes = Self::takes(&callee);
+                let body = self.apply(callee, local(&name, takes.clone(), region), region);
+                TypedExpr {
+                    tipe: function_type(std::slice::from_ref(&takes), body.tipe.clone()),
+                    kind: TypedKind::Lambda(vec![(var(&name, region), takes)], Box::new(body)),
+                    region,
+                }
+            }
+            Callee::Field(field, tipe) => TypedExpr { tipe, kind: TypedKind::Accessor(field), region },
+            Callee::Value(function) => function,
+        }
     }
 
     /// `value` as something that can be written where it is wanted: itself

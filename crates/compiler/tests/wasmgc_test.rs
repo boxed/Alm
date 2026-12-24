@@ -6737,6 +6737,42 @@ fn any_and_all_as_loops() {
     assert!(out.starts_with("[False,True,True,True,False]\n[True,False,False,False,True]\n(False,True)\n"), "{out}");
 }
 
+// A function given some of its arguments, and two functions joined, which
+// the JavaScript and the WasmGC back ends write as one function that calls by
+// name: what each gives, and that what is worked out to have the function is
+// worked out once and in the order written.
+#[test]
+fn functions_short_of_arguments_and_joined() {
+    // (`Debug.log` prints on JavaScript alone: the order is `e2e_test`'s.)
+    let mut source = include_str!("fixtures/Partials.elm").to_string();
+    for tag in ["r1", "r2", "l1", "l2", "curried", "step"] {
+        source = source.replace(&format!("Debug.log \"{tag}\" "), "identity ");
+    }
+    let out = str_prog("partials", &source, true);
+    assert_eq!(
+        out,
+        r#"["([29,35,19,-50,18,25],5,[-4,-7])","[2,2,5,3,4,8,4,6,11]","(20,38,[11,12])","([3,6,0],([2,5],[\"11\",\"55\"],182))"]"#
+    );
+    // An argument the function is given is worked out where the function is
+    // made, called or not.
+    let program = |main: &str| {
+        format!(
+            "module Test exposing (main)\n\n\
+             adder : Int -> Int -> Int\n\
+             adder k x =\n    x + k\n\n\
+             count : Int -> Int\n\
+             count x =\n    if x > 0 then\n        Debug.todo \"count\"\n\n    else\n        x\n\n\
+             main : String\n\
+             main =\n    {main}\n"
+        )
+    };
+    assert_all_crash("partial_argument", &program("String.fromInt (List.length [ adder (count 1) ])"));
+    assert_all_crash("joined_argument", &program("String.fromInt (List.length [ negate >> adder (count 1) ])"));
+    assert_all_crash("joined_left", &program("String.fromInt (List.length [ adder (count 1) << negate ])"));
+    assert_all_crash("local_partial", &program("let\n        f =\n            adder (count 1)\n    in\n    String.fromInt (List.length [ f ])"));
+    assert_str_prog("partial_called", &program("String.fromInt ((adder (count 0) >> adder 2) 3)"));
+}
+
 // A `case` or a `let` in the middle of an expression. The JavaScript back end
 // writes them as statements ahead of the statement they are in (it has no
 // expression for them), so this is its test: what is worked out, and only
