@@ -31611,6 +31611,10 @@ fn count_bindings(e: &TypedExpr) -> u32 {
                         })
                         .sum(),
                 })
+            if std::env::var_os("ALM_SLOT_DEBUG").is_some() {
+                let names: Vec<&str> = self.scope.iter().map(|(name, _)| name.as_str()).collect();
+                eprintln!("slot overrun: `{name}` at {slot}, scratch {}, limit {}, in scope: {}", self.scratch_eqref, self.slot_limit, names.join(" "));
+            }
                 .sum::<u32>()
                 + count_bindings(body)
         }
@@ -31913,8 +31917,12 @@ fn pat_size(p: &can::Pattern) -> u32 {
             pat_size(a) + pat_size(b) + rest.iter().map(pat_size).sum::<u32>()
         }
         Ctor(_, _, _, args) => args.iter().map(pat_size).sum(),
-        List(items) => items.iter().map(pat_size).sum(),
-        Cons(h, t) => pat_size(h) + pat_size(t),
+        // Each item of a list pattern takes a local to test the list from it
+        // on (`$tl`) and two to bind it (`$bh`, `$bt`), besides its own: a
+        // pattern of 32 names, as a parser of UUIDs has, took 128 where 66
+        // were counted.
+        List(items) => items.iter().map(pat_size).sum::<u32>() + 2 * items.len() as u32,
+        Cons(h, t) => 1 + pat_size(h) + pat_size(t),
         Record(fields) => fields.len() as u32,
         _ => 0,
     }

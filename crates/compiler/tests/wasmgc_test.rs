@@ -6773,6 +6773,15 @@ fn functions_short_of_arguments_and_joined() {
     assert_str_prog("partial_called", &program("String.fromInt ((adder (count 0) >> adder 2) 3)"));
 }
 
+// A list pattern of many names (a parser of UUIDs has one of 32): the WasmGC
+// back end reserved fewer locals than taking such a list apart uses, and the
+// program did not build.
+#[test]
+fn long_list_pattern() {
+    let out = str_prog("long_list_pattern", include_str!("fixtures/LongListPattern.elm"), true);
+    assert_eq!(out, "[528,-3,-1]");
+}
+
 // `Dict.update`, which every back end does in one walk down the tree where the
 // function gives a value to keep: a key that is there or is not, kept or
 // dropped, with numbers, strings and pairs for keys.
