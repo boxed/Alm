@@ -7161,6 +7161,22 @@ impl<'a> Codegen<'a> {
         Ok(f)
     }
 
+    /// The argument types of the constructor with tag `index`, as
+    /// `union_ctors` gives them, without those of every other constructor of
+    /// the union (a message type has a hundred, and this is asked for each
+    /// pattern that takes one apart).
+    fn ctor_args_at(&self, home: &str, name: &str, targs: &[can::Type], index: u32) -> Option<Vec<can::Type>> {
+        let Some(info) = self.unions.get(&(home.to_string(), name.to_string())) else {
+            return self
+                .union_ctors(home, name, targs)
+                .and_then(|ctors| ctors.into_iter().find(|(_, tag, _)| *tag == index).map(|(_, _, args)| args));
+        };
+        let (_, _, args) = info.ctors.iter().find(|(_, tag, _)| *tag == index)?;
+        let subst: HashMap<String, can::Type> =
+            info.vars.iter().map(|v| v.to_string()).zip(targs.iter().cloned()).collect();
+        Some(args.iter().map(|a| subst_type(&subst, a)).collect())
+    }
+
     /// Look up a union's constructors, substituting `targs` for its type vars.
     /// Falls back to the builtin `Maybe`/`Result`/`Order` shapes when the type
     /// is not in the user registry.
@@ -31503,22 +31519,26 @@ impl<'a> Codegen<'a> {
                 // sub-pattern typed as the un-substituted variable. Fall back to
                 // the raw declared types (field names, not instantiation, drive
                 // the sort) and then to the builtin parametric ctors (Just/Ok/Err).
-                let arg_tys: Option<Vec<can::Type>> = match tipe {
-                    Some(can::Type::Type(h, u, targs))
-                        if h.as_str() == home.as_str() && u.as_str() == union.as_str() =>
-                    {
-                        self.union_ctors(home, union, targs).and_then(|cs| {
-                            cs.into_iter().find(|(_, tag, _)| *tag == ctor.index).map(|(_, _, a)| a)
-                        })
+                // Only asked when there is an argument to bind: most patterns
+                // in a big `case` are of a constructor with none.
+                let arg_tys: Option<Vec<can::Type>> = if args.is_empty() {
+                    None
+                } else {
+                    match tipe {
+                        Some(can::Type::Type(h, u, targs))
+                            if h.as_str() == home.as_str() && u.as_str() == union.as_str() =>
+                        {
+                            self.ctor_args_at(home, union, targs, ctor.index)
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                }
-                .or_else(|| {
-                    self.ctor_arg_types
-                        .get(&(home.to_string(), union.to_string(), ctor.index))
-                        .cloned()
-                })
-                .or_else(|| builtin_ctor_arg_types(ctor.name.as_str(), tipe));
+                    .or_else(|| {
+                        self.ctor_arg_types
+                            .get(&(home.to_string(), union.to_string(), ctor.index))
+                            .cloned()
+                    })
+                    .or_else(|| builtin_ctor_arg_types(ctor.name.as_str(), tipe))
+                };
                 for (i, ap) in args.iter().enumerate() {
                     let sub = ctx.bind("$ba");
                     self.load_ctor_arg(s, i as u32, f);

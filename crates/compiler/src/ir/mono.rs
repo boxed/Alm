@@ -549,8 +549,13 @@ fn match_type(generic: &can::Type, concrete: &can::Type, subst: &mut FxHashMap<N
             }
         }
         (Record(f1, ext1), Record(f2, _)) => {
-            for (name, t1) in f1.iter() {
-                if let Some((_, t2)) = f2.iter().find(|(n, _)| n == name) {
+            for (at, (name, t1)) in f1.iter().enumerate() {
+                // In the same place in both, nearly always.
+                let facing = match f2.get(at) {
+                    Some((n, t2)) if n == name => Some(t2),
+                    _ => f2.iter().find(|(n, _)| n == name).map(|(_, t2)| t2),
+                };
+                if let Some(t2) = facing {
                     match_type(t1, t2, subst);
                 }
             }
@@ -906,7 +911,11 @@ fn specialize_once(
             .cloned()
             .unwrap_or_else(|| instance.tipe.clone());
         let mut subst = FxHashMap::default();
-        match_type(&scheme, &instance.tipe, &mut subst);
+        // Nothing to find in a type with no variable, which is what most of
+        // an application's own functions have, over its largest records.
+        if !is_ground(&scheme) {
+            match_type(&scheme, &instance.tipe, &mut subst);
+        }
 
         // Peel argument types off the concrete function type.
         let mut params = Vec::new();
@@ -1786,6 +1795,9 @@ impl<'a> Share<'a> {
         tipe: &can::Type,
         project: &FxHashMap<Name, ModuleCtx>,
     ) -> Option<can::Type> {
+        if is_ground(scheme) {
+            return None;
+        }
         let mut subst = FxHashMap::default();
         match_type(scheme, tipe, &mut subst);
         if subst.is_empty() {
@@ -2952,13 +2964,32 @@ thread_local! {
     static TYPE_IDS: std::cell::RefCell<TypeIds> = std::cell::RefCell::new(TypeIds::default());
 }
 
+/// Whether `tipe` has no variable in it, remembered by the address of what
+/// it is made of (so only between `FreshTypeIds::new` and its drop).
+fn is_ground(tipe: &can::Type) -> bool {
+    TYPE_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        ids.active && ids.is_ground(tipe)
+    })
+}
+
 /// Starts the type numbering afresh for a program, and lets go of it after:
 /// the table keeps every type it has looked at alive.
 struct FreshTypeIds;
 
 impl FreshTypeIds {
     fn new() -> FreshTypeIds {
-        TYPE_IDS.with(|ids| *ids.borrow_mut() = TypeIds { active: true, ..TypeIds::default() });
+        // Sized for a program of some size at the start: growing them a
+        // doubling at a time was 5% of monomorphization.
+        let slots = 1 << 15;
+        TYPE_IDS.with(|ids| {
+            *ids.borrow_mut() = TypeIds {
+                active: true,
+                seen: FxHashMap::with_capacity_and_hasher(slots, Default::default()),
+                ground: FxHashMap::with_capacity_and_hasher(slots, Default::default()),
+                ..TypeIds::default()
+            }
+        });
         FreshTypeIds
     }
 }
