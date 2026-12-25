@@ -13,7 +13,8 @@
 set -e
 cd "$(dirname "$0")/../.."
 
-SCRATCH="${TMPDIR:-/tmp}/alm-mutation"
+# In the project's own scratch directory, never the system's.
+SCRATCH="$PWD/.almtmp/alm-mutation"
 rm -rf "$SCRATCH/v8cov" && mkdir -p "$SCRATCH/v8cov"
 echo "== collecting coverage to scope mutants..."
 NODE_V8_COVERAGE="$SCRATCH/v8cov" cargo test --quiet > /dev/null

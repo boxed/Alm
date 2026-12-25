@@ -24,6 +24,9 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RUNTIME = os.path.join(ROOT, "crates/compiler/src/generate/runtime.js")
+# Mutant bundles go in the project's own scratch directory, never the system's.
+SCRATCH = os.path.join(ROOT, ".almtmp", "alm-mutation")
+os.makedirs(SCRATCH, exist_ok=True)
 TIMEOUT = int(os.environ.get("MUTANT_TIMEOUT", "90"))  # per test binary; a hang counts as killed
 
 # Loop-condition mutants create BUSY-INFINITE loops in the node processes
@@ -316,7 +319,7 @@ def main():
     if "--only" in sys.argv:
         index = int(sys.argv[sys.argv.index("--only") + 1])
         pos, length, repl, desc = muts[index]
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
             result = run_mutant((index, pos, length, repl, desc, src, binaries, d))
         print(result, "line", line_of[pos])
         return
@@ -325,7 +328,7 @@ def main():
     survivors = []
     killed = 0
     sweep_strays()
-    with tempfile.TemporaryDirectory() as workdir:
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as workdir:
         jobs = [
             (i, pos, length, repl, desc, src, binaries, workdir)
             for i, (pos, length, repl, desc) in enumerate(muts)

@@ -6,7 +6,8 @@
 # Rust-side coverage: cargo llvm-cov --summary-only
 set -e
 cd "$(dirname "$0")/../.."
-export SCRATCH="${TMPDIR:-/tmp}/alm-jscov"
+# In the project's own scratch directory, never the system's.
+export SCRATCH="$PWD/.almtmp/alm-jscov"
 rm -rf "$SCRATCH/v8cov" && mkdir -p "$SCRATCH/v8cov"
 NODE_V8_COVERAGE="$SCRATCH/v8cov" cargo test --quiet
 python3 tests/coverage/analyze-runtime-coverage.py
