@@ -634,12 +634,16 @@ same. The two programs above then run on wasm-gc under their own harnesses,
 and pass 37/37 and 12/12.
 
 A wasm-gc program reaches the page through `tests/browser/wasmgc/host.js`
-(`AlmWasm.start(bytes, { node, ports })`); `alm make --target=wasm-gc` writes
-the module only. Not there yet on wasm-gc: flags (`init` is always handed
-`()`), an incoming port's value decoded by its type (a `String` or a
-`Json.Decode.Value` arrives as it should, an `Int` or a record does not), HTTP
-beyond a `GET` of a URL, and `Browser.Navigation.back`, `forward` and
-`reload`.
+(`AlmWasm.start(bytes, { node, flags, ports })`); `alm make --target=wasm-gc`
+writes the module only. Flags are decoded on both back ends by the decoder
+elm makes for the type `main` gives them, so a `Maybe` is a `null` on the
+page and a `List` an array, and flags of another shape stop the program with
+elm's words for it (`Problem with the flags given to your Elm program on
+initialization.`). Exosphere starts on wasm-gc and shows the page its
+JavaScript build shows. Not there yet on wasm-gc: an incoming port's value
+decoded by its type (a `String` or a `Json.Decode.Value` arrives as it
+should, an `Int` or a record does not), HTTP beyond a `GET` of a URL, and
+`Browser.Navigation.back`, `forward` and `reload`.
 
 Runtime output on production code (string and number formatting, Json decoding
 pipelines, Round, `Debug.toString`) is byte-identical between the two compilers

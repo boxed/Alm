@@ -6971,6 +6971,17 @@ fn a_number_nothing_settles_is_an_int() {
 
 /// `Html.map` reaches every handler under it, whatever the handler's kind and
 /// whatever holds it (a lazy node, a keyed node, an attribute list in several
+/// A function value is called whatever its arity: a record constructor with
+/// ten fields handed its arguments one decoder at a time (`succeed Big |>
+/// required … |> required …`, which is how every large record is decoded), a
+/// function of nine parameters, one of two that captured seven. wasm-gc's
+/// dispatcher stopped at eight, counting what was captured, and trapped.
+#[test]
+fn a_function_value_of_more_than_eight_arguments() {
+    let shown = str_prog("wide_functions", include_str!("fixtures/WideFunctions.elm"), true);
+    assert_eq!(shown, "10ten 90 22 5");
+}
+
 /// What a program shows when it is started with each of `flags` (JSON text;
 /// None: no flags), on the JavaScript and the wasm-gc back end: the page, or
 /// what stopped the program, which must be the same on both.

@@ -403,9 +403,12 @@ const I31_MIN: i64 = -(1 << 30);
 const I31_MAX: i64 = 1 << 30;
 const BUMP_BASE: i32 = 1 << 16; // DOM string scratch starts at 64 KiB
 const MAX_HANDLERS: u32 = 4096;
-/// Highest arity the closure `apply` dispatcher handles. 8 covers the widest
-/// stdlib combinators (Json.Decode.map8, List.map5-style) and any user function
-/// of up to 8 arguments used first-class / curried through `apply1`.
+/// The least arity the closure `apply` dispatcher handles: 8 covers the widest
+/// stdlib combinators (Json.Decode.map8, List.map5-style), which the runtime
+/// calls whatever the program has. The dispatcher goes as far as the widest
+/// function of the program (`Codegen.max_arity`): a function value's arity
+/// counts what it captured, and a record constructor has a parameter for
+/// every field (`succeed Config |> required … |> required …`).
 const MAX_ARITY: u32 = 8;
 
 fn eqref() -> ValType {
@@ -2853,6 +2856,8 @@ struct Codegen<'a> {
     /// Lifted lambdas / local functions: (total arity incl. captures, body).
     /// Their wasm function indices are `lifted_base + i`.
     lifted: Vec<(u32, Function)>,
+    /// The widest function the `apply` dispatcher calls (see `MAX_ARITY`).
+    max_arity: u32,
     lifted_base: u32,
     // --- source maps (inactive unless `maps_on`) ---
     maps_on: bool,
@@ -3149,6 +3154,7 @@ impl<'a> Codegen<'a> {
             const_float: HashMap::default(),
             constants: HashMap::default(),
             lifted: Vec::new(),
+            max_arity: MAX_ARITY,
             lifted_base: 0,
             maps_on: false,
             map_url: String::new(),
@@ -3536,7 +3542,8 @@ impl<'a> Codegen<'a> {
         let ft5 = self.fn_type(5); // list_map4
         let ft6 = self.fn_type(6); // list_map5
         // Ensure a fn-type exists for every arity the apply-dispatcher handles.
-        for a in 1..=MAX_ARITY {
+        self.max_arity = self.fn_types.keys().copied().max().unwrap_or(0).max(MAX_ARITY);
+        for a in 1..=self.max_arity {
             self.fn_type(a);
         }
         let main_int_ty = self.next_type;
@@ -5080,7 +5087,7 @@ impl<'a> Codegen<'a> {
     /// locals `1..=n`: for the matching arity `a`, the `a - n` arguments the
     /// closure holds, then those, then the function.
     fn emit_dispatch_last(&self, f: &mut Function, arity_local: u32, clos_local: u32, n: u32, a: u32) {
-        if a > MAX_ARITY {
+        if a > self.max_arity {
             f.instruction(&Instruction::Unreachable);
             return;
         }
@@ -5124,7 +5131,7 @@ impl<'a> Codegen<'a> {
         arg_local: u32,
         a: u32,
     ) {
-        if a > MAX_ARITY {
+        if a > self.max_arity {
             f.instruction(&Instruction::Unreachable);
             return;
         }
