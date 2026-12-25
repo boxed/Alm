@@ -6954,3 +6954,16 @@ fn a_number_nothing_settles_is_an_int() {
         &program("let\n        double x =\n            x * 2\n    in\n    Debug.toString ( keep (double 1) [ 2 ], double 1.5, List.map double [ 3 ] )"),
     );
 }
+
+/// `Html.map` reaches every handler under it, whatever the handler's kind and
+/// whatever holds it (a lazy node, a keyed node, an attribute list in several
+/// chunks), and a node's `class` attributes are one attribute. elm-ui needs
+/// all of it: a mapped `Input.button` used to trap.
+#[test]
+fn html_map_over_every_kind_of_node_and_handler() {
+    assert_event_steps(
+        "html_map_kinds",
+        include_str!("fixtures/HtmlMap.elm"),
+        &["plain", "prevented", "stopped", "both", "raw", "lazy", "a", "b", "c", "outer", "lazy"],
+    );
+}

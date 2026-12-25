@@ -2766,6 +2766,8 @@ struct Codegen<'a> {
     serialize_dom_idx: u32,
     html_map_idx: u32,
     compose3_idx: u32,
+    handled_map_idx: u32,
+    merge_classes_idx: u32,
     cmd_map_idx: u32,
     sub_map_idx: u32,
     attr_map_idx: u32,
@@ -3073,6 +3075,8 @@ impl<'a> Codegen<'a> {
             same_lazy_idx: 0,
             html_map_idx: 0,
             compose3_idx: 0,
+            handled_map_idx: 0,
+            merge_classes_idx: 0,
             cmd_map_idx: 0,
             sub_map_idx: 0,
             attr_map_idx: 0,
@@ -3402,6 +3406,8 @@ impl<'a> Codegen<'a> {
         self.dict_sorted_build_idx = next();
         self.set_sorted_build_idx = next();
         self.compose3_idx = next();
+        self.handled_map_idx = next();
+        self.merge_classes_idx = next();
         self.cmd_map_idx = next();
         self.sub_map_idx = next();
         self.attr_map_idx = next();
@@ -3775,6 +3781,8 @@ impl<'a> Codegen<'a> {
         let dict_sorted_build = self.emit_sorted_build(true);
         let set_sorted_build = self.emit_sorted_build(false);
         let compose3 = self.emit_compose3();
+        let handled_map = self.emit_handled_map();
+        let merge_classes = self.emit_merge_classes();
         let cmd_map = self.emit_cmd_map();
         let sub_map = self.emit_sub_map();
         let attr_map = self.emit_attr_map();
@@ -4178,6 +4186,8 @@ impl<'a> Codegen<'a> {
             (e_e_ty, &dict_sorted_build),
             (e_e_ty, &set_sorted_build),
             (ft3, &compose3),
+            (ft2, &handled_map),
+            (ft1, &merge_classes),
             (ee_eqref_ty, &cmd_map),
             (ee_eqref_ty, &sub_map),
             (ee_eqref_ty, &attr_map),
@@ -16893,6 +16903,9 @@ impl<'a> Codegen<'a> {
         ctor_argn(&mut f, 0, 1);
         f.instruction(&Instruction::LocalSet(8)); // sub = attrs
         self.flatten_local(&mut f, 8, false);
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::Call(self.merge_classes_idx));
+        f.instruction(&Instruction::LocalSet(8));
         list_len(&mut f, 8);
         f.instruction(&Instruction::LocalSet(2));
         f.instruction(&Instruction::I32Const(0));
@@ -17249,6 +17262,9 @@ impl<'a> Codegen<'a> {
         ctor_argn(&mut f, 0, 1);
         f.instruction(&Instruction::LocalSet(6));
         self.flatten_local(&mut f, 6, false);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::Call(self.merge_classes_idx));
+        f.instruction(&Instruction::LocalSet(6));
         list_len(&mut f, 6);
         f.instruction(&Instruction::LocalSet(2));
         f.instruction(&Instruction::I32Const(0));
@@ -17666,9 +17682,15 @@ impl<'a> Codegen<'a> {
         ctor_argn(&mut f, 1, 1); // old attrs
         f.instruction(&Instruction::LocalSet(10));
         self.flatten_local(&mut f, 10, false);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::Call(self.merge_classes_idx));
+        f.instruction(&Instruction::LocalSet(10));
         ctor_argn(&mut f, 2, 1); // new attrs
         f.instruction(&Instruction::LocalSet(11));
         self.flatten_local(&mut f, 11, false);
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::Call(self.merge_classes_idx));
+        f.instruction(&Instruction::LocalSet(11));
         list_len(&mut f, 10);
         f.instruction(&Instruction::LocalSet(4)); // olen
         list_len(&mut f, 11);
@@ -18344,13 +18366,14 @@ impl<'a> Codegen<'a> {
     }
 
     /// html_map(f, node) : `Html.map f node` — rebuild the vdom so every event
-    /// handler's decoded message is mapped through `f`. VTEXT is unchanged;
-    /// VNODE rewrites each AEVENT attr's decoder to `Json.Decode.map f decoder`
-    /// (DMap tag15) and recurses into children. Attrs/kids lists are rebuilt
-    /// head-first (T_BACK head=0, elements at data[0..len)).
+    /// handler's decoded message is mapped through `f`. VTEXT is unchanged; a
+    /// VLAZY node is forced and what it gives is mapped (so nothing under a map
+    /// is remembered between renders); VNODE and VKEYED map each attribute with
+    /// `attr_map` and each child with this function. Both lists are flattened
+    /// first: one built with `::` is in several chunks.
     fn emit_html_map(&self) -> Function {
         // params f(0), node(1). locals: tag(2),len(3),i(4):i32,
-        //   arr(5):ref T_ARR, elem(6),kid(7):eqref
+        //   arr(5):ref T_ARR, list(6),kid(7):eqref
         let mut f = Function::new([(3, ValType::I32), (1, ref_to(T_ARR)), (2, eqref())]);
         ctor_tag(&mut f, 1);
         f.instruction(&Instruction::LocalSet(2));
@@ -18361,12 +18384,23 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
+        // VLAZY (tag 3): map what it is when forced
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Call(self.force_lazy_idx));
+        f.instruction(&Instruction::Call(self.html_map_idx));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
         // VNODE (1) / VKEYED (2): build <tag>[ node.arg0, mappedAttrs, mappedKids ]
         f.instruction(&Instruction::LocalGet(2)); // preserve VNODE vs VKEYED
         ctor_arg0(&mut f, 1); // tagName
         // --- mapped attrs (node.arg1) ---
         ctor_argn(&mut f, 1, 1);
-        f.instruction(&Instruction::LocalSet(6)); // reuse elem slot to hold attrs list
+        f.instruction(&Instruction::LocalSet(6));
         self.flatten_local(&mut f, 6, false);
         list_len(&mut f, 6);
         f.instruction(&Instruction::LocalSet(3));
@@ -18378,28 +18412,9 @@ impl<'a> Codegen<'a> {
         loop_head(&mut f, 4, 3);
         f.instruction(&Instruction::LocalGet(5)); // arr (for ArraySet)
         f.instruction(&Instruction::LocalGet(4)); // i
-        // attr = attrs[i]; but attrs list is in local 6 — re-fetch each iter
-        ctor_argn(&mut f, 1, 1);
-        f.instruction(&Instruction::LocalSet(6));
-        list_elem(&mut f, 6, 4);
-        f.instruction(&Instruction::LocalSet(6)); // elem = attr
-        // if AEVENT (tag 2): AEVENT[name, DMap[f, decoder]] else elem
-        ctor_tag(&mut f, 6);
-        f.instruction(&Instruction::I32Const(2));
-        f.instruction(&Instruction::I32Eq);
-        f.instruction(&Instruction::If(BlockType::Result(eqref())));
-        f.instruction(&Instruction::I32Const(2)); // AEVENT
-        ctor_arg0(&mut f, 6); // event name
-        f.instruction(&Instruction::I32Const(15)); // DMap
         f.instruction(&Instruction::LocalGet(0)); // f
-        ctor_argn(&mut f, 6, 1); // decoder
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::StructNew(T_CTOR)); // DMap
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
-        f.instruction(&Instruction::StructNew(T_CTOR)); // AEVENT
-        f.instruction(&Instruction::Else);
-        f.instruction(&Instruction::LocalGet(6));
-        f.instruction(&Instruction::End);
+        list_elem(&mut f, 6, 4);
+        f.instruction(&Instruction::Call(self.attr_map_idx));
         f.instruction(&Instruction::ArraySet(T_ARR));
         loop_tail(&mut f, 4);
         f.instruction(&Instruction::End);
@@ -18420,8 +18435,6 @@ impl<'a> Codegen<'a> {
         loop_head(&mut f, 4, 3);
         f.instruction(&Instruction::LocalGet(5));
         f.instruction(&Instruction::LocalGet(4));
-        ctor_argn(&mut f, 1, 2);
-        f.instruction(&Instruction::LocalSet(6));
         list_elem(&mut f, 6, 4);
         f.instruction(&Instruction::LocalSet(7)); // kid (node, or (key,node) pair)
         // VKEYED: arr[i] = [kid[0], html_map(f, kid[1])] ; else html_map(f, kid)
@@ -18453,6 +18466,164 @@ impl<'a> Codegen<'a> {
         // <tag>[tagName, attrs, kids]
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
         f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// merge_classes(attrs) : a node's attributes (one dense chunk) with its
+    /// `class` attributes as one, where the first of them was, their values
+    /// joined by a space: what elm's virtual-dom does with `className`, and
+    /// what elm-ui relies on (it gives a node several). A list with fewer than
+    /// two is returned as it is.
+    fn emit_merge_classes(&self) -> Function {
+        // param attrs(0). locals: n(1),i(2),count(3),w(4),first(5):i32,
+        //   arr(6):ref T_ARR, a(7),joined(8):eqref
+        let mut f = Function::new([(5, ValType::I32), (1, ref_to(T_ARR)), (2, eqref())]);
+        // is local 7 an AATTR whose key is "class"?
+        let is_class = |f: &mut Function| {
+            ctor_tag(f, 7);
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            ctor_arg0(f, 7);
+            f.instruction(&cast_to(T_STR));
+            f.instruction(&Instruction::ArrayLen);
+            f.instruction(&Instruction::I32Const(5));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            for (at, byte) in "class".bytes().enumerate() {
+                ctor_arg0(f, 7);
+                f.instruction(&cast_to(T_STR));
+                f.instruction(&Instruction::I32Const(at as i32));
+                f.instruction(&Instruction::ArrayGetU(T_STR));
+                f.instruction(&Instruction::I32Const(byte as i32));
+                f.instruction(&Instruction::I32Eq);
+                if at > 0 {
+                    f.instruction(&Instruction::I32And);
+                }
+            }
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::End);
+        };
+        list_len(&mut f, 0);
+        f.instruction(&Instruction::LocalSet(1));
+        loop_head(&mut f, 2, 1);
+        list_elem(&mut f, 0, 2);
+        f.instruction(&Instruction::LocalSet(7));
+        is_class(&mut f);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(3));
+        loop_tail(&mut f, 2);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(2));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        // n' = n - count + 1
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalTee(3)); // count is now the new length
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::I32Const(-1));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(2));
+        loop_head(&mut f, 2, 1);
+        list_elem(&mut f, 0, 2);
+        f.instruction(&Instruction::LocalSet(7));
+        is_class(&mut f);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32LtS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // the first: its place is kept for the joined one
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalSet(5));
+        bump(&mut f, 4, 1);
+        ctor_argn(&mut f, 7, 1);
+        f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::Else);
+        // joined = joined == "" ? value : joined ++ " " ++ value
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        f.instruction(&Instruction::LocalGet(8));
+        push_str_const(&mut f, " ");
+        f.instruction(&Instruction::Call(self.str_append_idx));
+        ctor_argn(&mut f, 7, 1);
+        f.instruction(&Instruction::Call(self.str_append_idx));
+        f.instruction(&Instruction::Else);
+        ctor_argn(&mut f, 7, 1);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        bump(&mut f, 4, 1);
+        f.instruction(&Instruction::End);
+        loop_tail(&mut f, 2);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        // arr[first] = AATTR ["class", joined]
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(0)); // AATTR
+        push_str_const(&mut f, "class");
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+        f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        wrap_single_chunk(&mut f, 3, 6);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// handled_map(f, v) : what a handler that may stop the event decodes to
+    /// (`( msg, Bool )`, or the record of `Html.Events.custom`), with its
+    /// message through `f`. Both keep the message first, so this is a copy of
+    /// `v` with element 0 mapped.
+    fn emit_handled_map(&self) -> Function {
+        // params f(0), v(1). locals: old(2),new(3):ref T_ARR, len(4):i32
+        let mut f = Function::new([(2, ref_to(T_ARR)), (1, ValType::I32)]);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::LocalTee(2));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::LocalTee(4));
+        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::ArrayCopy { array_type_index_dst: T_ARR, array_type_index_src: T_ARR });
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::ArrayGet(T_ARR));
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::ArraySet(T_ARR));
+        f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::End);
         f
     }
@@ -18610,22 +18781,47 @@ impl<'a> Codegen<'a> {
     /// (static AATTR/ASTYLE/ABOOL/ANONE) produces no message and is unchanged.
     /// (Like html_map, an advanced handler's `kind` is dropped — rare.)
     fn emit_attr_map(&self) -> Function {
-        // params f(0), attr(1). local tag(2):i32
-        let mut f = Function::new([(1, ValType::I32)]);
+        // params f(0), attr(1). locals tag(2),kind(3):i32
+        let mut f = Function::new([(2, ValType::I32)]);
         ctor_tag(&mut f, 1);
         f.instruction(&Instruction::LocalSet(2));
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::I32Const(2)); // AEVENT
         f.instruction(&Instruction::I32Eq);
         f.instruction(&Instruction::If(BlockType::Empty));
+        // kind = the third argument when there is one (0: the decoder gives
+        // the message; otherwise a tuple or a record that holds it)
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_CTOR));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 1 });
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        ctor_argn(&mut f, 1, 2);
+        f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+        f.instruction(&Instruction::I31GetS);
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalSet(3));
         f.instruction(&Instruction::I32Const(2)); // AEVENT
         ctor_arg0(&mut f, 1); // event name
         f.instruction(&Instruction::I32Const(15)); // DMap
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        self.emit_make_closure(self.handled_map_idx, 2, &mut f);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Else);
         f.instruction(&Instruction::LocalGet(0)); // f
+        f.instruction(&Instruction::End);
         ctor_argn(&mut f, 1, 1); // decoder
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::StructNew(T_CTOR)); // DMap
-        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
         f.instruction(&Instruction::StructNew(T_CTOR)); // AEVENT
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
@@ -29954,10 +30150,9 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[1], ctx, f)?; // Json.Value
                 f.instruction(&Instruction::Call(self.attr_property_idx));
             }
-            // VirtualDom.on name handler → AEVENT [name, decoder]. The Handler
-            // ctor (Normal/MayStopPropagation/MayPreventDefault/Custom) wraps its
-            // decoder as arg0, so extract it. (The advanced kinds' flags are
-            // dropped — same rare limitation as Html.map over an advanced event.)
+            // VirtualDom.on name handler → AEVENT [name, decoder, kind]. The
+            // Handler ctor (Normal/MayStopPropagation/MayPreventDefault/Custom)
+            // wraps its decoder as arg0, and its tag is the kind.
             ("VirtualDom", "on") => {
                 let h = ctx.scratch_eqref;
                 f.instruction(&Instruction::I32Const(2)); // AEVENT
@@ -29965,7 +30160,9 @@ impl<'a> Codegen<'a> {
                 self.emit_expr(&args[1], ctx, f)?; // handler
                 f.instruction(&Instruction::LocalSet(h));
                 ctor_arg0(f, h); // handler's decoder
-                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+                ctor_tag(f, h); // which kind it is
+                f.instruction(&Instruction::RefI31);
+                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
             }
             // VirtualDom.lazyN f a… — no memoization, just apply f to the args.
