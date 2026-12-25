@@ -6910,3 +6910,24 @@ fn kernel_with_a_scratch_local_as_a_function() {
     std::fs::write(&runner, format!("{HOST_ENV}{STR_RUNNER_TAIL}")).expect("write runner");
     assert_eq!(run(Command::new("node").arg(&runner).arg(&wasm)), "2");
 }
+
+// `f >> g` and `g << f` in chains, of functions of the program given some of
+// their arguments, lambdas, local functions, constructors, operators and
+// kernels, over numbers, floats and strings: the native back end writes each
+// chain as one function, which calls by name what it can.
+#[test]
+fn functions_joined_in_chains() {
+    let out = str_prog("joined_chains", include_str!("fixtures/Joined.elm"), true);
+    assert!(out.starts_with("[[1,-5,-19],[1,-5,-19],[5,-1,-15],[-2,-8,-22],[-3,0,7],[9,12,19],[27,0,147],"), "{out}");
+    assert!(out.ends_with("\n[Just -2,Nothing]\n[2,42]"), "{out}");
+    let program = |main: &str| {
+        format!(
+            "module Test exposing (main)\n\n\ncheck : Int -> Int\ncheck n =\n    if n > 0 then\n        Debug.todo \"no\"\n\n    else\n        n\n\n\n\
+             adder : Int -> Int -> Int\nadder k x =\n    x + k\n\n\nmain : String\nmain =\n    {main}\n"
+        )
+    };
+    // What is joined is worked out where the chain is written, called or not.
+    assert_all_crash("chain_middle", &program("String.fromInt (List.length [ negate >> adder (check 1) >> negate ])"));
+    assert_all_crash("chain_inner", &program("String.fromInt (List.length [ negate << (adder (check 1) >> negate) ])"));
+    assert_str_prog("chain_fine", &program("String.fromInt ((negate >> adder (check 0) >> negate) 3)"));
+}

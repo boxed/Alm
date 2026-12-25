@@ -1376,6 +1376,93 @@ impl Lowerer<'_> {
         let_all(lets, body)
     }
 
+    /// `f >> g`, `g << f` and longer chains of them as the one function each
+    /// is: `adder 1 >> scale 2 5` is `\x -> scale 2 5 (adder 1 x)`, with both
+    /// called by name. The runtime's `composeR f g` is a function value that
+    /// holds two function values and calls each through the general call,
+    /// and `adder 1` and `scale 2 5` were values made for it to hold.
+    ///
+    /// What is joined is worked out here, once, and in the order written, as
+    /// the arguments of `composeR` were: an argument that is not a name or a
+    /// literal, and a function that is not known, are named by a `let` in
+    /// front and the function made here holds them. A lambda is among those:
+    /// it is made as the value it is, and called as one.
+    fn joined(&mut self, op: &Name, left: &can::Expr, right: &can::Expr) -> Expr {
+        // The functions joined as they are written, and in which order they
+        // are called.
+        fn chain<'e>(op: &Name, left: &'e can::Expr, right: &'e can::Expr, written: &mut Vec<&'e can::Expr>) -> Vec<usize> {
+            let mut side = |expr: &'e can::Expr, written: &mut Vec<&'e can::Expr>| match &expr.value {
+                can::Expr_::Binop(op, home, _, left, right)
+                    if matches!(op.as_str(), ">>" | "<<") && home.as_str() == "Basics" =>
+                {
+                    chain(op, left, right, written)
+                }
+                _ => {
+                    written.push(expr);
+                    vec![written.len() - 1]
+                }
+            };
+            let mut first = side(left, written);
+            let mut second = side(right, written);
+            if op.as_str() == ">>" {
+                first.append(&mut second);
+                first
+            } else {
+                second.append(&mut first);
+                second
+            }
+        }
+        let mut written = Vec::new();
+        let order = chain(op, left, right, &mut written);
+        let mut lets: Vec<(String, Expr)> = Vec::new();
+        let mut callees: Vec<Option<Callee>> = written
+            .iter()
+            .map(|function| {
+                Some(match &function.value {
+                    can::Expr_::Lambda(..) => {
+                        let value = self.expr(function, &TailCtx::No, false);
+                        Callee::Value(self.named(value, &mut lets))
+                    }
+                    _ => self.callee(function, 1, &mut lets),
+                })
+            })
+            .collect();
+        let param = self.fresh_temp();
+        let mut body = local(&param);
+        for at in order {
+            let callee = callees[at].take().expect("each function is called once");
+            body = self.apply(callee, vec![body]);
+        }
+        // Everything in the body is a call of what `callee` gave on what
+        // `named` gave: the locals in it are named outside it, and held.
+        fn held(expr: &Expr, param: &str, out: &mut Vec<String>) {
+            if let Expr::Local(name) = expr {
+                if name != param && !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            for child in expr.children() {
+                held(child, param, out);
+            }
+        }
+        let mut captures: Vec<String> = Vec::new();
+        held(&body, &param, &mut captures);
+        let name = self.fresh("join");
+        let mut params = captures.clone();
+        params.push(param);
+        self.functions.push(Function {
+            name: name.clone(),
+            params,
+            captures: captures.len(),
+            tail_recursive: false,
+            floats: Vec::new(),
+            ints: Vec::new(),
+            body,
+        });
+        let function = Expr::Closure { function: name, captures: captures.iter().map(|name| local(name)).collect() };
+        let_all(lets, function)
+    }
+
     /// `value` as something that can be written where it is wanted: itself
     /// when working it out is nothing, and otherwise a local that one of
     /// `lets` names it by.
@@ -1635,6 +1722,7 @@ impl Lowerer<'_> {
         match op.as_str() {
             "|>" => self.call(right, std::slice::from_ref(left), &TailCtx::No, false),
             "<|" => self.call(left, std::slice::from_ref(right), &TailCtx::No, false),
+            ">>" | "<<" if self.fuse && home.as_str() == "Basics" => self.joined(op, left, right),
             _ => {
                 // A named operator function, e.g. `</>` from a package.
                 if self
