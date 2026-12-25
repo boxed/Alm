@@ -623,6 +623,24 @@ compiler and drives both through the identical harness in headless Chrome:
 
 alm and elm 0.19.1 both pass 49/49.
 
+`tests/browser/wasmgc/run.py` does the same for wasm-gc, which has no elm to
+be compared with, so alm's JavaScript is what it must agree with. An elm-ui
+program (inputs, a slider, radio buttons, keyed and lazy rows, a table, SVG, a
+plain-Html form with controlled inputs, key and mouse decoders) is compiled to
+both, each page is put through the same 55 steps, and after every step all of
+the page is written down: each element with its attributes, what its form
+controls show, and where the browser laid it out. The 56 records are the
+same. The two programs above then run on wasm-gc under their own harnesses,
+and pass 37/37 and 12/12.
+
+A wasm-gc program reaches the page through `tests/browser/wasmgc/host.js`
+(`AlmWasm.start(bytes, { node, ports })`); `alm make --target=wasm-gc` writes
+the module only. Not there yet on wasm-gc: flags (`init` is always handed
+`()`), an incoming port's value decoded by its type (a `String` or a
+`Json.Decode.Value` arrives as it should, an `Int` or a record does not), HTTP
+beyond a `GET` of a URL, and `Browser.Navigation.back`, `forward` and
+`reload`.
+
 Runtime output on production code (string and number formatting, Json decoding
 pipelines, Round, `Debug.toString`) is byte-identical between the two compilers
 — see `examples/dryft-compare-test.elm.txt`.
