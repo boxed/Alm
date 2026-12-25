@@ -175,8 +175,8 @@ is due a fresh measurement.
 
 | exosphere | elm 0.19.1 | alm-js | alm-wasm |
 |---|---|---|---|
-| full (build cache cleared) | 1507 ms | **106 ms** | 370 ms |
-| incremental (one module edited) | 165 ms | **27 ms** | 310 ms |
+| full (build cache cleared) | 1507 ms | **106 ms** | 218 ms |
+| incremental (one module edited) | 165 ms | **27 ms** | 171 ms |
 | no-op (nothing changed at all) | 168 ms | **7 ms** | **7 ms** |
 
 A full JavaScript build is 14x faster than elm's, an incremental one 6.1x and a
@@ -208,16 +208,30 @@ expanded once per module and shared by every annotation that names it, rather
 than copied out for each. A cached interface is stored the same way, as a table
 of its distinct types.
 
-A full wasm-gc build of exosphere is 4.1x faster than elm's JavaScript one. Its
-incremental build is the one figure here that elm wins: after the front end
-(which runs on the same threads as for JavaScript, and reuses the cached type
-checker output) there is still the whole program to specialize and emit, and
-that is 280 of the 310 ms. Specializations are named by an id for their type
-rather than by the type spelled out, which is most of how that came down from
-1133 ms. The two wasm-gc figures were taken again after the passes that write
-`Maybe.map` and its like as cases and a function short of arguments as one
-function: those run over the whole specialized program, and took the full
-build from 319 ms to 370 and the incremental one from 257 to 310.
+A full wasm-gc build of exosphere is 6.9x faster than elm's JavaScript one. Its
+incremental build is level with elm's, the one figure here alm does not win:
+after the front end (which runs on the same threads as for JavaScript, and
+reuses the cached type checker output) there is still the whole program to
+specialize and emit, and that is about 120 of the 171 ms. Specializations are
+named by an id for their type rather than by the type spelled out, which is
+most of how that came down from 1133 ms.
+
+The rest came from compiling a function once for all the types its code cannot
+tell apart. `Element.row` is used at every message type a program has, and each
+use was a copy of it, and of everything it calls, that differed from the others
+only in the name of a type the code never looks at: exosphere was 9,861
+functions from 2,879 written ones. A value whose type is a variable where the
+function is written is only handed on, kept or compared with `==`, which is the
+same code for every custom type, `()` and `Never`, so those share one instance.
+Numbers, characters and strings keep an instance each, as before, and so does
+each shape of list, tuple, record and function: those are what is kept unboxed
+or laid out by type, so nothing that runs changes. That made it 4,123 functions and took the module
+from 3.2 MB to 1.5, the full build from 370 ms to 218 and the incremental one
+from 310 to 171. `Debug.toString` is the one thing compiled from the type of
+what it is given: a function that asks it for a value of a type it was handed
+is still compiled once for each, and so is whatever hands it one.
+`ALM_NO_SHARE=1` compiles every instance for itself.
+
 `compile-bench/check.py` builds every project of this benchmark for every
 target and has the engine validate what comes out; `make check` runs it.
 
