@@ -325,7 +325,8 @@ const HOST_ATOF: u32 = 39; // (ptr, len, outptr) -> ok — parse float to memory
 const HOST_REGEX_COMPILE: u32 = 41; // (patPtr,patLen,flags) -> id (elm/regex)
 const HOST_REGEX_FIND: u32 = 42; // (id,sp,sl,n,out) -> match count
 const HOST_REGEX_SPLIT: u32 = 43; // (id,sp,sl,n,out) -> piece count
-const N_IMPORTS: u32 = 48;
+const DOM_SET_JSON_PROPERTY: u32 = 48; // (node,nameptr,namelen,jsonptr,jsonlen) — node[name] = the JSON's value
+const N_IMPORTS: u32 = 49;
 
 /// Max size of a chunk grown by `cons` (front-slack fill); bulk builders make
 /// single chunks of any size, so this only bounds cons-grown chunks so a run of
@@ -1562,6 +1563,9 @@ fn str_arg_len(f: &mut Function, arg: u32, s_local: u32, len_local: u32) {
     f.instruction(&Instruction::ArrayLen);
     f.instruction(&Instruction::LocalSet(len_local));
 }
+
+/// The namespace of what `Svg` makes.
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 
 /// The DOM event name for a plain-message `Html.Events.on*` helper (those whose
 /// handler is just `Decode.succeed msg`), or None for the rest.
@@ -3179,6 +3183,20 @@ impl<'a> Codegen<'a> {
         Some(id)
     }
 
+    /// Push the string `s`, the one copy of it the module keeps if it is one
+    /// that can be kept (see `str_lit_id`).
+    fn push_str_shared(&mut self, s: &str, f: &mut Function) {
+        match self.str_lit_id(s) {
+            Some(id) => {
+                f.instruction(&Instruction::GlobalGet(G_STRLITS));
+                f.instruction(&Instruction::I32Const(id as i32));
+                f.instruction(&Instruction::ArrayGet(T_ARR));
+                f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(T_STR)));
+            }
+            None => push_str_const(f, s),
+        }
+    }
+
     fn fn_type(&mut self, arity: u32) -> u32 {
         if let Some(&t) = self.fn_types.get(&arity) {
             return t;
@@ -4622,6 +4640,7 @@ impl<'a> Codegen<'a> {
             ("dom_clear", imp_i_v), // (parent) — remove+reclaim all children (45)
             ("dom_get_event_hid", alm_event_ty), // (node,ptr,len) -> listener hid or -1 (46)
             ("host_clear_interval", imp_i_v), // (slot) — cancel one Time.every timer (47)
+            ("dom_set_json_property", imp_i5_v), // (node,name,json) (48)
         ] {
             imports.import("env", name, EntityType::Function(ty));
         }
@@ -10658,8 +10677,11 @@ impl<'a> Codegen<'a> {
     /// attr_property(name, value) : `Html.Attributes.property` — map the JSON
     /// value to an attribute. A JSON string → AATTR [name, s] (matches reflected
     /// string props like `value`); a JSON bool → ABOOL [name, b] (bare when
-    /// true). Other JSON shapes → a no-op ANONE (best effort — property with a
-    /// non-string/bool value, or a non-reflected name, is not fully modeled).
+    /// true). Any other JSON value (a number, null, a list, an object: what a
+    /// custom element is handed) → APROP [name, the value as JSON text] (tag
+    /// 5), which the host sets as the property of that name. As text the
+    /// value is compared like any other attribute's and crosses to the host
+    /// as it is.
     fn emit_attr_property(&self) -> Function {
         // params name(0), value(1). A JSON string is the String; a JSON
         // boolean is the constructor 1 of the Bool.
@@ -10689,10 +10711,13 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::StructNew(T_CTOR));
         f.instruction(&Instruction::Else);
-        // ANONE (tag 4, 2 null args) — see class_list.
-        f.instruction(&Instruction::I32Const(4));
-        f.instruction(&Instruction::I32Const(2));
-        f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+        f.instruction(&Instruction::I32Const(5)); // APROP
+        f.instruction(&Instruction::LocalGet(0)); // name
+        f.instruction(&Instruction::LocalGet(1));
+        push_str_const(&mut f, "");
+        push_str_const(&mut f, "");
+        f.instruction(&Instruction::Call(self.json_enc_idx));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::StructNew(T_CTOR));
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
@@ -17221,7 +17246,8 @@ impl<'a> Codegen<'a> {
 
     /// serialize_dom(node) : write a vnode subtree as a DOM-build bytecode stream
     /// at the bump pointer (opcodes: 1 OPEN <tag>, 2 CLOSE, 3 TEXT <s>, 4 ATTR
-    /// <k><v>, 5 STYLE <k><v>, 6 PROP <name>, 7 EVENT <name><hid>). Mirrors
+    /// <k><v>, 5 STYLE <k><v>, 6 PROP <name>, 7 EVENT <name><hid>, 8 OPEN_NS
+    /// <namespace><tag>, 9 PROP_OFF <name>, 10 PROP_JSON <name><json>). Mirrors
     /// `render_dom`'s per-node work, but emits bytes for `dom_build` to replay in
     /// a single host call instead of a boundary crossing per DOM operation. Event
     /// handlers are still registered in `G_HANDLERS` here (only the addEventListener
@@ -17270,8 +17296,22 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Call(self.stream_str_idx));
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
-        // VNODE (1) / VKEYED (2): OPEN <tag>, attrs, kids, CLOSE
+        // VNODE (1) / VKEYED (2): OPEN <tag> (or, for a node with a
+        // namespace as its fourth argument, OPEN_NS <namespace> <tag>),
+        // attrs, kids, CLOSE
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&cast_to(T_CTOR));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 1 });
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        op(&mut f, 8);
+        ctor_argn(&mut f, 0, 3);
+        f.instruction(&Instruction::Call(self.stream_str_idx));
+        f.instruction(&Instruction::Else);
         op(&mut f, 1);
+        f.instruction(&Instruction::End);
         ctor_arg0(&mut f, 0);
         f.instruction(&Instruction::Call(self.stream_str_idx));
         // --- attrs (arg1) ---
@@ -17292,6 +17332,17 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::LocalSet(7)); // key/name
         ctor_argn(&mut f, 5, 1);
         f.instruction(&Instruction::LocalSet(8)); // val/decoder
+        // APROP (5): PROP_JSON <name> <json>
+        ctor_tag(&mut f, 5);
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        op(&mut f, 10);
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::Call(self.stream_str_idx));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::Call(self.stream_str_idx));
+        f.instruction(&Instruction::End);
         // AATTR (0): ATTR <k> <v>
         ctor_tag(&mut f, 5);
         f.instruction(&Instruction::I32Eqz);
@@ -17323,14 +17374,19 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I31GetS);
         f.instruction(&Instruction::If(BlockType::Empty));
         op(&mut f, 6);
+        f.instruction(&Instruction::Else);
+        // PROP_OFF <name>: off is not always what a new element has
+        // (`spellcheck False`, `draggable`).
+        op(&mut f, 9);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(7));
         f.instruction(&Instruction::Call(self.stream_str_idx));
-        f.instruction(&Instruction::End);
         f.instruction(&Instruction::Else);
-        // ANONE (4): skip. Otherwise AEVENT (2): register handler, emit EVENT.
+        // AEVENT (2): register handler, emit EVENT. ANONE (4) is nothing, and
+        // APROP (5) was written above.
         ctor_tag(&mut f, 5);
-        f.instruction(&Instruction::I32Const(4));
-        f.instruction(&Instruction::I32Ne);
+        f.instruction(&Instruction::I32Const(2));
+        f.instruction(&Instruction::I32Eq);
         f.instruction(&Instruction::If(BlockType::Empty));
         // grow G_HANDLERS if the next id won't fit
         f.instruction(&Instruction::GlobalGet(G_HANDLERS));
@@ -17576,7 +17632,8 @@ impl<'a> Codegen<'a> {
         // params dom(0):i32, old(1),new(2):eqref. locals: t(3),olen(4),nlen(5),
         //   i(6),common(7),cdom(8):i32, attr(9),osub(10),nsub(11),key(12),val(13):eqref
         //   attr-diff extras: j(14),found(15),applied(16):i32, okey(17),empty(18):eqref
-        let mut f = Function::new([(6, ValType::I32), (5, eqref()), (3, ValType::I32), (2, eqref())]);
+        // `live`(19): this attribute is `value` or `checked`.
+        let mut f = Function::new([(6, ValType::I32), (5, eqref()), (3, ValType::I32), (2, eqref()), (1, ValType::I32)]);
         // --- VLAZY (tag 3) memoization, before the generic identity check ---
         // If both sides are lazy with reference-identical f and args, the subtree
         // is unchanged: carry the memoized forced result to the new node and
@@ -17734,13 +17791,54 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Else);
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::End);
-        f.instruction(&Instruction::If(BlockType::Empty));
-        // a position was applied → attrs may have shuffled; enable the removal
-        // scan below (skipped entirely when the lists are positionally identical).
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::LocalSet(16));
+        // `value` and `checked` are what the user changes on the page, so
+        // the last description says nothing of what the element shows: they
+        // go to the host every time, which sets what differs (typing a
+        // letter the program does not let in must take it out again).
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(19)); // live
         ctor_arg0(&mut f, 9);
         f.instruction(&Instruction::LocalSet(12));
+        for (tag, name) in [(0, "value"), (3, "checked")] {
+            ctor_tag(&mut f, 9);
+            f.instruction(&Instruction::I32Const(tag));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&cast_to(T_STR));
+            f.instruction(&Instruction::ArrayLen);
+            f.instruction(&Instruction::I32Const(name.len() as i32));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&cast_to(T_STR));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::ArrayGetU(T_STR));
+            f.instruction(&Instruction::I32Const(name.as_bytes()[0] as i32));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(12));
+            push_str_const(&mut f, name);
+            f.instruction(&Instruction::Call(self.val_eq_idx));
+            f.instruction(&Instruction::RefCastNonNull(HeapType::Abstract { shared: false, ty: AbstractHeapType::I31 }));
+            f.instruction(&Instruction::I31GetS);
+            f.instruction(&Instruction::LocalSet(19));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+        }
+        f.instruction(&Instruction::LocalGet(19));
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // a position was applied → attrs may have shuffled; enable the removal
+        // scan below (skipped entirely when the lists are positionally identical),
+        // unless all that was applied is one of those two.
+        f.instruction(&Instruction::LocalGet(19));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(16));
+        f.instruction(&Instruction::End);
         ctor_argn(&mut f, 9, 1);
         f.instruction(&Instruction::LocalSet(13));
         ctor_tag(&mut f, 9);
@@ -17759,6 +17857,16 @@ impl<'a> Codegen<'a> {
         self.dom_str(&mut f, 12);
         self.dom_str(&mut f, 13);
         f.instruction(&Instruction::Call(DOM_SET_STYLE));
+        f.instruction(&Instruction::End);
+        // APROP (5): the property of that name is the JSON's value.
+        ctor_tag(&mut f, 9);
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        self.dom_str(&mut f, 12);
+        self.dom_str(&mut f, 13);
+        f.instruction(&Instruction::Call(DOM_SET_JSON_PROPERTY));
         f.instruction(&Instruction::End);
         // ABOOL (3): a boolean DOM property (disabled, checked, …). true → set
         // the property; false → clear it (removeAttribute, matching the JS
@@ -17892,9 +18000,23 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::ArraySet(T_ARR));
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::I32Const(5));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        // APROP (5): the property is the empty string again, as the
+        // JavaScript back end leaves one that is not a boolean.
+        push_str_const(&mut f, "\"\"");
+        f.instruction(&Instruction::LocalSet(13));
+        f.instruction(&Instruction::LocalGet(0));
+        self.dom_str(&mut f, 17);
+        self.dom_str(&mut f, 13);
+        f.instruction(&Instruction::Call(DOM_SET_JSON_PROPERTY));
+        f.instruction(&Instruction::Else);
         f.instruction(&Instruction::LocalGet(0)); // AATTR/ABOOL: removeAttribute(key)
         self.dom_str(&mut f, 17);
         f.instruction(&Instruction::Call(DOM_REMOVE_ATTRIBUTE));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End); // if !found
@@ -18479,8 +18601,26 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
         wrap_single_chunk(&mut f, 3, 5);
-        // <tag>[tagName, attrs, kids]
+        // <tag>[tagName, attrs, kids], and the namespace if the node has one
         f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&cast_to(T_CTOR));
+        f.instruction(&Instruction::StructGet { struct_type_index: T_CTOR, field_index: 1 });
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32GeS);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        for at in 0..3 {
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(at));
+            f.instruction(&Instruction::ArrayGet(T_ARR));
+        }
+        ctor_argn(&mut f, 1, 3);
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(5));
         f.instruction(&Instruction::StructNew(T_CTOR));
         f.instruction(&Instruction::End);
         f
@@ -30135,14 +30275,23 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::StructNew(T_CTOR));
             }
             ("VirtualDom", "node") | ("Svg", "node") | ("VirtualDom", "nodeNS") | ("Svg", "nodeNS") => {
-                // nodeNS takes a leading namespace arg; the tag/attrs/kids are the
-                // last three either way (namespace doesn't affect serialization).
+                // nodeNS takes a leading namespace arg, which the node keeps
+                // as its fourth; `Svg.node` is in SVG's.
                 let base = args.len() - 3;
                 f.instruction(&Instruction::I32Const(1)); // VNODE
                 self.emit_expr(&args[base], ctx, f)?; // tag name
                 self.emit_expr(&args[base + 1], ctx, f)?; // attrs
                 self.emit_expr(&args[base + 2], ctx, f)?; // kids
-                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
+                let named = if base == 1 {
+                    self.emit_expr(&args[0], ctx, f)?;
+                    true
+                } else if module == "Svg" {
+                    self.push_str_shared(SVG_NAMESPACE, f);
+                    true
+                } else {
+                    false
+                };
+                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: if named { 4 } else { 3 } });
                 f.instruction(&Instruction::StructNew(T_CTOR));
             }
             // VirtualDom.attribute / property / style → AATTR / (property) / ASTYLE.
@@ -30211,14 +30360,17 @@ impl<'a> Codegen<'a> {
             // Html.Keyed.node tag attrs keyed → VKEYED[tag, attrs, keyed] (tag 2).
             // Keys are preserved (not stripped) so `patch` can reconcile by key.
             ("Html.Keyed", "node") | ("VirtualDom", "keyedNode") | ("VirtualDom", "keyedNodeNS") => {
-                // keyedNodeNS has a leading namespace arg; tag/attrs/keyed are the
-                // trailing three (namespace doesn't affect serialization).
+                // keyedNodeNS has a leading namespace arg, which the node
+                // keeps as its fourth.
                 let base = args.len() - 3;
                 f.instruction(&Instruction::I32Const(2)); // VKEYED
                 self.emit_expr(&args[base], ctx, f)?; // tag
                 self.emit_expr(&args[base + 1], ctx, f)?; // attrs
                 self.emit_expr(&args[base + 2], ctx, f)?; // keyed (key, node) pairs
-                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
+                if base == 1 {
+                    self.emit_expr(&args[0], ctx, f)?;
+                }
+                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 + base as u32 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
             }
             ("Html.Keyed", tag) => {
@@ -30239,21 +30391,31 @@ impl<'a> Codegen<'a> {
                 f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
             }
-            // SVG elements render like HTML for serialization (the namespace
-            // doesn't affect the serialized string); Svg.<tag> attrs kids → VNODE.
-            // `map` is Svg.map (a 2-arg mapper), handled separately below.
+            // Svg.<tag> attrs kids → VNODE [tag, attrs, kids, namespace]: a
+            // node with a fourth argument is made in that namespace, which a
+            // browser needs to draw it (an `svg` made as an HTML element is
+            // an unknown element of no size). `map` is Svg.map (a 2-arg
+            // mapper), handled separately below.
             ("Svg", tag) if args.len() == 2 && tag != "map" => {
                 f.instruction(&Instruction::I32Const(1));
-                push_str_const(f, tag);
+                push_str_const(f, tag.trim_end_matches('_'));
                 self.emit_expr(&args[0], ctx, f)?;
                 self.emit_expr(&args[1], ctx, f)?;
-                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 3 });
+                self.push_str_shared(SVG_NAMESPACE, f);
+                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 4 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
             }
-            // Svg.Attributes.<name> value → AATTR [name, value] (all string-valued).
+            // Svg.Attributes.<name> value → AATTR [name, value] (all
+            // string-valued), under the name the attribute has in a document
+            // (`strokeWidth` is `stroke-width`).
             ("Svg.Attributes", a) if args.len() == 1 => {
+                let dom = crate::builtins::SVG_ATTRS
+                    .iter()
+                    .find(|(name, _)| *name == a)
+                    .map(|(_, dom)| *dom)
+                    .unwrap_or_else(|| a.strip_suffix('_').unwrap_or(a));
                 f.instruction(&Instruction::I32Const(0)); // AATTR
-                push_str_const(f, a.strip_suffix('_').unwrap_or(a));
+                push_str_const(f, dom);
                 self.emit_expr(&args[0], ctx, f)?;
                 f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
@@ -30748,13 +30910,26 @@ impl<'a> Codegen<'a> {
             // Html.Events: plain-message handlers → AEVENT [name, succeed msg].
             ("Html.Events", ev) if html_event_name(ev).is_some() => {
                 let name = html_event_name(ev).unwrap();
+                // `onSubmit msg` is `preventDefaultOn "submit"` of a decoder
+                // that always says to: without it the browser sends the form
+                // and loads what comes back.
+                let prevents = ev == "onSubmit";
                 f.instruction(&Instruction::I32Const(2)); // AEVENT
                 push_str_const(f, name);
                 f.instruction(&Instruction::I32Const(20)); // DSucceed
                 self.emit_expr(&args[0], ctx, f)?;
+                if prevents {
+                    f.instruction(&Instruction::I32Const(1));
+                    f.instruction(&Instruction::RefI31); // True
+                    f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 }); // ( msg, True )
+                }
                 f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
                 f.instruction(&Instruction::StructNew(T_CTOR));
-                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
+                if prevents {
+                    f.instruction(&Instruction::I32Const(2)); // MayPreventDefault
+                    f.instruction(&Instruction::RefI31);
+                }
+                f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: if prevents { 3 } else { 2 } });
                 f.instruction(&Instruction::StructNew(T_CTOR));
             }
             ("Html.Events", "onInput") => {

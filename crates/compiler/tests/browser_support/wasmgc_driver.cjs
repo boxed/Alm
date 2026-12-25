@@ -109,6 +109,9 @@ function start(wasmPath, doc, clock) {
       else if (op === 4) { const k = rs(), v = rs(); stack[stack.length - 1].setAttribute(k, v); }
       else if (op === 5) { const k = rs(), v = rs(); stack[stack.length - 1].style[k] = v; }
       else if (op === 6) { const nm = rs(); stack[stack.length - 1][nm] = true; }
+      else if (op === 8) { const ns = rs(); const el = doc.createElementNS ? doc.createElementNS(ns, rs()) : doc.createElement(rs()); put(el); stack.push(el); }
+      else if (op === 9) { const nm = rs(); stack[stack.length - 1][nm] = false; }
+      else if (op === 10) { const nm = rs(); stack[stack.length - 1][nm] = JSON.parse(rs()); }
       else if (op === 7) {
         const nm = rs(); const hid = u32();
         attachListener(stack[stack.length - 1], nm, hid);
@@ -130,6 +133,7 @@ function start(wasmPath, doc, clock) {
     dom_set_attribute: (n, kp, kl, vp, vl) => { nodes[n].setAttribute(str(kp, kl), str(vp, vl)); },
     dom_set_style: (n, kp, kl, vp, vl) => { nodes[n].style[str(kp, kl)] = str(vp, vl); },
     dom_set_property: (n, p, l) => { nodes[n][str(p, l)] = true; },
+    dom_set_json_property: (n, kp, kl, vp, vl) => { nodes[n][str(kp, kl)] = JSON.parse(str(vp, vl)); },
     dom_append_child: (p, c) => { nodes[p].appendChild(nodes[c]); },
     dom_insert_before: (p, n, ref) => { nodes[p].insertBefore(nodes[n], nodes[ref]); },
     // Patch-time: attach a listener for a newly-added event. attachListener

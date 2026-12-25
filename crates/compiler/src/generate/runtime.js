@@ -3570,7 +3570,9 @@ function _VDom_applyAttr(dom, attr, dispatch) {
             else { dom.setAttribute(attr.key, attr.val); }
             return;
         case 'AProp':
-            dom[attr.key] = attr.val;
+            // `value` and `checked` are compared with what the element shows:
+            // see `_VDom_attrChanged`.
+            if ((attr.key !== 'value' && attr.key !== 'checked') || dom[attr.key] !== attr.val) { dom[attr.key] = attr.val; }
             return;
         case 'AEvent': {
             var record = dom._almListeners[attr.name];
@@ -3620,7 +3622,11 @@ function _VDom_attrChanged(prev, attr) {
     switch (attr.$) {
         case 'AStyle': return prev.val !== attr.val;
         case 'AAttr':  return prev.val !== attr.val || prev.ns !== attr.ns;
-        case 'AProp':  return prev.val !== attr.val;
+        // `value` and `checked` are what the user changes on the page, so the
+        // last description says nothing of what the element shows: they are
+        // always applied (typing a letter the program does not let in must
+        // take it out again), and `_VDom_applyAttr` sets what differs.
+        case 'AProp':  return prev.val !== attr.val || attr.key === 'value' || attr.key === 'checked';
         default:       return true; // AEvent
     }
 }
