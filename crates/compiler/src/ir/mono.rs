@@ -705,8 +705,48 @@ pub fn specialize_program(
 /// Analyze and specialize a whole project, emitting one typed function per
 /// reachable specialization across all modules.
 pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
+    // What has to be compiled once for each type it is used at (see `Share`)
+    // is found by compiling it: a round that meets such a function starts
+    // again knowing it. A program that never asks `Debug.toString` for a
+    // value of a type it does not know goes round once.
+    let mut apart: FxHashSet<(Name, Name)> = FxHashSet::default();
+    let mut on = share_enabled();
+    for round in 0.. {
+        // More rounds than there could be reasons for: every instance for
+        // itself, which is always right.
+        if round == 8 {
+            on = false;
+        }
+        match specialize_once(modules, entry, on, &apart) {
+            Ok(program) => {
+                if std::env::var_os("ALM_SHARE_DEBUG").is_some() {
+                    eprintln!("shared instances: {} round(s), {} functions", round + 1, program.functions.len());
+                    let mut names: Vec<String> = apart.iter().map(|(module, name)| format!("{module}.{name}")).collect();
+                    names.sort();
+                    for name in names {
+                        eprintln!("  apart: {name}");
+                    }
+                }
+                return program;
+            }
+            Err(more) => apart.extend(more),
+        }
+    }
+    unreachable!()
+}
+
+/// `specialize_project` with the functions in `apart` compiled for each type
+/// they are used at. `Err` is the functions that turned out to need that too,
+/// none of them in `apart`: what was compiled is then of no use.
+fn specialize_once(
+    modules: &[ModuleInfo],
+    entry: &Name,
+    sharing: bool,
+    apart: &FxHashSet<(Name, Name)>,
+) -> Result<MonoProgram, FxHashSet<(Name, Name)>> {
     let _type_ids = FreshTypeIds::new();
     let ctxs = build_ctxs(modules);
+    let share = Share::new(sharing, apart);
 
     let mut functions: Vec<TypedFn> = Vec::new();
     // The functions whose type has more arrows than they have parameters:
@@ -886,10 +926,12 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
 
         let spec = Specializer {
             module: &instance.module,
+            owner: &instance.name,
             ctx: mctx,
             project: &ctxs,
             sink: &sink,
             seen: &seen,
+            share: &share,
         };
         let mut body = spec.expr(&def.body, &subst);
         // `f a = \b -> e` is the function of two it says.
@@ -921,6 +963,11 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
         });
         // Enqueue every new instance this body's references demanded.
         worklist.append(&mut sink.borrow_mut());
+    }
+    if error.is_none() {
+        if let Some(more) = share.settle() {
+            return Err(more);
+        }
     }
 
     // A function whose body is a function gets a parameter for each arrow of
@@ -992,7 +1039,7 @@ pub fn specialize_project(modules: &[ModuleInfo], entry: &Name) -> MonoProgram {
         names.sort();
         std::fs::write(path, names.join("\n")).unwrap();
     }
-    MonoProgram { functions, error, managers }
+    Ok(MonoProgram { functions, error, managers })
 }
 
 /// The app's concrete message type, from the entry module's
@@ -1557,6 +1604,247 @@ struct Specializer<'a> {
     sink: &'a std::cell::RefCell<Vec<Instance>>,
     /// The name of every instance demanded so far.
     seen: &'a std::cell::RefCell<FxHashSet<Name>>,
+    /// The top-level definition being specialized.
+    owner: &'a Name,
+    share: &'a Share<'a>,
+}
+
+/// One copy of a function for the instances no code can tell apart.
+///
+/// `Element.row` is used at every message type a program has, and each use
+/// was a copy of it — and of everything it calls — that differed from the
+/// others in nothing but the name of a type its code never looks at: a value
+/// of a type that is a variable where the function is written is only ever
+/// handed on, kept, or compared with `==`, and all of that is the same code
+/// for any type that is not a number or a character (those are kept unboxed,
+/// in arguments and in lists, so their instances are theirs). A program with
+/// many pages was mostly such copies: 9,861 functions of 2,879 written, 70%
+/// of everything monomorphization made and every later stage went through.
+///
+/// So where a variable of the function referred to stands for a custom type
+/// declared in the program or a package, for `()`, `Never`, or a variable
+/// nothing settled, the instance asked for is the one where it stands for
+/// `any` instead (`shared_type`); what is kept as it is — numbers, strings,
+/// lists, tuples, records, functions and what they are of — is everything a
+/// back end's choice of representation looks at. A variable of an extensible
+/// record or with a constraint (`number`, `comparable`, …) is not touched.
+///
+/// The one thing that does look at a value of unknown type is
+/// `Debug.toString`, which is compiled from the type. A function that asks
+/// for it at a type with `any` in it is compiled apart, once per type, as
+/// before, and so is whatever hands such a function an `any` of its own:
+/// that is found while compiling, and `specialize_project` starts again with
+/// what was found.
+struct Share<'a> {
+    on: bool,
+    apart: &'a FxHashSet<(Name, Name)>,
+    any: can::Type,
+    /// What a reference resolved to, by the name of the exact instance it
+    /// asked for, and whether the type it asked at has `any` in it.
+    names: std::cell::RefCell<FxHashMap<Name, (Name, bool)>>,
+    /// Who hands a function a type with `any` in it. Only kept in a round
+    /// that has something in `apart`: the first has no use for it.
+    callers: std::cell::RefCell<FxHashMap<(Name, Name), FxHashSet<(Name, Name)>>>,
+    /// The functions found to need compiling apart, this round.
+    found: std::cell::RefCell<FxHashSet<(Name, Name)>>,
+}
+
+/// `ALM_NO_SHARE=1`: every instance is compiled for itself.
+fn share_enabled() -> bool {
+    std::env::var_os("ALM_NO_SHARE").is_none()
+}
+
+/// The home of the type that stands for any type code cannot tell from
+/// another. No module is called this: a module's name starts with a capital.
+const ANY_HOME: &str = "shared";
+
+/// Types that are never `any`, whoever declares them: the ones a back end
+/// knows by name.
+const NEVER_ANY: [&str; 12] =
+    ["Int", "Float", "Char", "String", "Bool", "List", "Array", "Dict", "Set", "Maybe", "Result", "Order"];
+
+fn is_any(tipe: &can::Type) -> bool {
+    matches!(tipe, can::Type::Type(home, _, _) if home.as_str() == ANY_HOME)
+}
+
+/// Whether `tipe` has `any` in it.
+fn mentions_any(tipe: &can::Type) -> bool {
+    use can::Type::*;
+    match tipe {
+        Var(_) | Unit => false,
+        Type(home, _, args) => home.as_str() == ANY_HOME || args.iter().any(mentions_any),
+        Lambda(a, b) => mentions_any(a) || mentions_any(b),
+        Tuple(a, b, c) => mentions_any(a) || mentions_any(b) || c.as_deref().map_or(false, mentions_any),
+        Record(fields, _) => fields.iter().any(|(_, t)| mentions_any(t)),
+    }
+}
+
+/// The variables of `tipe` that are the rest of an extensible record.
+fn row_variables<'t>(tipe: &'t can::Type, out: &mut Vec<&'t Name>) {
+    use can::Type::*;
+    match tipe {
+        Var(_) | Unit => {}
+        Type(_, _, args) => args.iter().for_each(|t| row_variables(t, out)),
+        Lambda(a, b) => {
+            row_variables(a, out);
+            row_variables(b, out);
+        }
+        Tuple(a, b, c) => {
+            row_variables(a, out);
+            row_variables(b, out);
+            if let Some(c) = c {
+                row_variables(c, out);
+            }
+        }
+        Record(fields, ext) => {
+            out.extend(ext.as_ref());
+            fields.iter().for_each(|(_, t)| row_variables(t, out));
+        }
+    }
+}
+
+impl<'a> Share<'a> {
+    fn new(on: bool, apart: &'a FxHashSet<(Name, Name)>) -> Share<'a> {
+        Share {
+            on,
+            apart,
+            any: can::Type::Type(Name::from(ANY_HOME), Name::from("Any"), Rc::new(Vec::new())),
+            names: Default::default(),
+            callers: Default::default(),
+            found: Default::default(),
+        }
+    }
+
+    /// `tipe` with `any` for every part of it that no code compiled for a
+    /// variable can tell from another, or `None` if it has no such part.
+    fn shared_type(&self, tipe: &can::Type, project: &FxHashMap<Name, ModuleCtx>) -> Option<can::Type> {
+        use can::Type::*;
+        let child = |rc: &Rc<can::Type>, changed: &mut bool| match self.shared_type(rc, project) {
+            Some(t) => {
+                *changed = true;
+                Rc::new(t)
+            }
+            None => rc.clone(),
+        };
+        match tipe {
+            Var(name) => (!CONSTRAINT_PREFIXES.iter().any(|c| name.as_str().starts_with(c))).then(|| self.any.clone()),
+            Unit => Some(self.any.clone()),
+            Type(home, name, args) => {
+                if home.as_str() == ANY_HOME {
+                    return None;
+                }
+                let never = home.as_str() == "Basics" && name.as_str() == "Never";
+                if never || (project.contains_key(home) && !NEVER_ANY.contains(&name.as_str())) {
+                    return Some(self.any.clone());
+                }
+                let mut changed = false;
+                let new: Vec<can::Type> = args
+                    .iter()
+                    .map(|arg| match self.shared_type(arg, project) {
+                        Some(t) => {
+                            changed = true;
+                            t
+                        }
+                        None => arg.clone(),
+                    })
+                    .collect();
+                changed.then(|| Type(home.clone(), name.clone(), Rc::new(new)))
+            }
+            Lambda(a, b) => {
+                let mut changed = false;
+                let (a, b) = (child(a, &mut changed), child(b, &mut changed));
+                changed.then(|| Lambda(a, b))
+            }
+            Tuple(a, b, c) => {
+                let mut changed = false;
+                let (a, b) = (child(a, &mut changed), child(b, &mut changed));
+                let c = c.as_ref().map(|c| child(c, &mut changed));
+                changed.then(|| Tuple(a, b, c))
+            }
+            Record(fields, ext) => {
+                let mut changed = false;
+                let new: Vec<(Name, can::Type)> = fields
+                    .iter()
+                    .map(|(name, field)| match self.shared_type(field, project) {
+                        Some(t) => {
+                            changed = true;
+                            (name.clone(), t)
+                        }
+                        None => (name.clone(), field.clone()),
+                    })
+                    .collect();
+                changed.then(|| Record(Rc::new(new), ext.clone()))
+            }
+        }
+    }
+
+    /// The type the instance of a definition with type `scheme` at `tipe` is
+    /// compiled at, if that is not `tipe`.
+    fn shared_instance(
+        &self,
+        scheme: &can::Type,
+        tipe: &can::Type,
+        project: &FxHashMap<Name, ModuleCtx>,
+    ) -> Option<can::Type> {
+        let mut subst = FxHashMap::default();
+        match_type(scheme, tipe, &mut subst);
+        if subst.is_empty() {
+            return None;
+        }
+        let mut rows = Vec::new();
+        row_variables(scheme, &mut rows);
+        let mut changed = false;
+        for (variable, bound) in subst.iter_mut() {
+            if rows.contains(&variable) {
+                continue;
+            }
+            // A constrained variable stands for a number, a string, a list
+            // or a tuple of such: nothing of that is `any`, but say so.
+            if CONSTRAINT_PREFIXES.iter().any(|c| variable.as_str().starts_with(c)) {
+                continue;
+            }
+            if let Some(shared) = self.shared_type(bound, project) {
+                *bound = shared;
+                changed = true;
+            }
+        }
+        changed.then(|| apply_subst(&subst, scheme))
+    }
+
+    /// `caller` refers to `callee` at a type with `any` in it.
+    fn flows(&self, callee: (&Name, &Name), caller: (&Name, &Name)) {
+        // Nothing is apart yet, and nothing has to be remembered: if
+        // something turns out to be, the next round does the remembering.
+        if self.apart.is_empty() {
+            return;
+        }
+        let callee = (callee.0.clone(), callee.1.clone());
+        let caller = (caller.0.clone(), caller.1.clone());
+        if self.apart.contains(&callee) {
+            // There is no instance of it for a type nobody knows: whoever
+            // asks is compiled for the types it is used at as well.
+            self.found.borrow_mut().insert(caller);
+        } else {
+            self.callers.borrow_mut().entry(callee).or_default().insert(caller);
+        }
+    }
+
+    /// What has to be compiled apart that was not known to, with everything
+    /// that hands such a function an `any`. `None` if there is nothing new.
+    fn settle(self) -> Option<FxHashSet<(Name, Name)>> {
+        let mut found = self.found.into_inner();
+        let callers = self.callers.into_inner();
+        let mut stack: Vec<(Name, Name)> = found.iter().cloned().collect();
+        while let Some(function) = stack.pop() {
+            for caller in callers.get(&function).into_iter().flatten() {
+                if found.insert(caller.clone()) {
+                    stack.push(caller.clone());
+                }
+            }
+        }
+        found.retain(|function| !self.apart.contains(function));
+        (!found.is_empty()).then_some(found)
+    }
 }
 
 impl Specializer<'_> {
@@ -1564,13 +1852,39 @@ impl Specializer<'_> {
     /// The name of the specialization of `module.name` at `tipe`, which is
     /// queued to be compiled if this is the first mention of it.
     fn demand(&self, module: &Name, name: &Name, tipe: &can::Type) -> Name {
-        let mangled = mangle(module, name, tipe);
-        if self.seen.borrow_mut().insert(mangled.clone()) {
-            self.sink.borrow_mut().push(Instance {
-                module: module.clone(),
-                name: name.clone(),
-                tipe: tipe.clone(),
-            });
+        let exact = mangle(module, name, tipe);
+        if !self.share.on {
+            if self.seen.borrow_mut().insert(exact.clone()) {
+                self.sink.borrow_mut().push(Instance {
+                    module: module.clone(),
+                    name: name.clone(),
+                    tipe: tipe.clone(),
+                });
+            }
+            return exact;
+        }
+        let known = self.share.names.borrow().get(&exact).cloned();
+        let (mangled, any) = known.unwrap_or_else(|| {
+            let apart = !self.share.apart.is_empty() && self.share.apart.contains(&(module.clone(), name.clone()));
+            let shared = match self.project.get(module).and_then(|ctx| ctx.types.get(name)) {
+                Some(scheme) if !apart => self.share.shared_instance(scheme, tipe, self.project),
+                _ => None,
+            };
+            // Of the type asked at, which is the caller's: the instance
+            // that answers has `any` wherever it is shared.
+            let any = mentions_any(tipe);
+            let (mangled, tipe) = match shared {
+                Some(shared) => (mangle(module, name, &shared), shared),
+                None => (exact.clone(), tipe.clone()),
+            };
+            if self.seen.borrow_mut().insert(mangled.clone()) {
+                self.sink.borrow_mut().push(Instance { module: module.clone(), name: name.clone(), tipe });
+            }
+            self.share.names.borrow_mut().insert(exact, (mangled.clone(), any));
+            (mangled, any)
+        });
+        if any {
+            self.share.flows((module, name), (self.module, self.owner));
         }
         mangled
     }
@@ -1675,6 +1989,13 @@ impl Specializer<'_> {
                 else if self.project.contains_key(module) {
                     TypedKind::Global(self.demand(module, name, &tipe))
                 } else {
+                    // Compiled from the type of what it is given, which here
+                    // is not known: this function is compiled once for each
+                    // type it is used at (see `Share`).
+                    if self.share.on && name.as_str() == "toString" && module.as_str().ends_with("Debug") && mentions_any(&tipe)
+                    {
+                        self.share.found.borrow_mut().insert((self.module.clone(), self.owner.clone()));
+                    }
                     TypedKind::Foreign(module.clone(), name.clone())
                 }
             }

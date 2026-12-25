@@ -361,3 +361,45 @@ fn recursive_function_specializes_once_per_type() {
         ]
     );
 }
+
+/// How many copies of the function written as `name` a program has.
+fn copies(program: &mono::MonoProgram, name: &str) -> usize {
+    program.functions.iter().filter(|f| f.original.as_str() == name).count()
+}
+
+const SHARED: &str = "module Test exposing (..)\n\n\n\
+     type Color\n    = Red\n    | Green\n\n\n\
+     type Shape\n    = Circle Int\n    | Square\n\n\n\
+     type Wrap a\n    = Wrap a\n\n\n\
+     twice : a -> List a\ntwice a =\n    [ a, a ]\n\n\n\
+     both : a -> b -> ( a, b )\nboth a b =\n    ( a, b )\n\n\n\
+     show : a -> String\nshow a =\n    Debug.toString a\n\n\n\
+     showTwice : a -> String\nshowTwice a =\n    show a ++ show a\n\n\n\
+     label : a -> ( String, a )\nlabel a =\n    ( show Red, a )\n\n\n";
+
+#[test]
+fn instances_no_code_can_tell_apart_are_one() {
+    let program = program(&format!(
+        "{SHARED}main =\n    ( ( twice Red, twice Square, twice (Wrap Green) )\n    , ( twice 1, twice 1.5, twice () )\n    , ( both Red Square, both Green (Wrap Red), both Red 1 )\n    )\n"
+    ));
+    assert!(program.error.is_none(), "{:?}", program.error);
+    // Every custom type and `()` together; Int and Float each their own.
+    assert_eq!(copies(&program, "twice"), 3);
+    // Two custom types, and a custom type with an Int.
+    assert_eq!(copies(&program, "both"), 2);
+}
+
+#[test]
+fn what_is_shown_is_compiled_for_each_type() {
+    let program = program(&format!(
+        "{SHARED}main =\n    ( ( showTwice Red, showTwice Square, showTwice (Wrap Green) )\n    , ( label Red, label Square, label (Wrap 1) )\n    , twice Green\n    )\n"
+    ));
+    assert!(program.error.is_none(), "{:?}", program.error);
+    // `Debug.toString` is compiled from the type of what it is given, and so
+    // is what hands it a value of a type of its own.
+    assert_eq!(copies(&program, "show"), 3);
+    assert_eq!(copies(&program, "showTwice"), 3);
+    // `label` shows a `Color`, whatever it is given: one copy.
+    assert_eq!(copies(&program, "label"), 1);
+    assert_eq!(copies(&program, "twice"), 1);
+}

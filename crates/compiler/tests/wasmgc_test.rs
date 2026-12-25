@@ -6932,6 +6932,20 @@ fn functions_joined_in_chains() {
     assert_str_prog("chain_fine", &program("String.fromInt ((negate >> adder (check 0) >> negate) 3)"));
 }
 
+// A function used at many types is compiled once for all the types its code
+// cannot tell apart (custom types, `()`, what nothing settled), and once each
+// for numbers, characters and strings, which are kept unboxed. What asks
+// `Debug.toString` for a value of a type it was given is compiled for each.
+// The fixture uses every such function at all of these.
+#[test]
+fn functions_shared_by_the_types_they_are_used_at() {
+    let out = str_prog("shared_instances", include_str!("fixtures/SharedInstances.elm"), true);
+    assert!(out.starts_with("((Red,Circle 1),(Green,2.5),((),Blue))\n"), "{out}");
+    assert!(out.contains("\nRed/1 Box 1 2/Green \"s\"/2.5 Meters/Feet\n"), "{out}");
+    assert!(out.contains("\nRed/Red;Green/Green Circle 1/Circle 1 1.5/1.5 Just Red/Just Red\n"), "{out}");
+    assert!(out.ends_with("\n((\"Red\",Green),(\"Red\",Circle 1),(\"Red\",1))"), "{out}");
+}
+
 // A number literal nothing gives a type (`Debug.toString` takes anything) is
 // an Int: the list of them is built as the list of unboxed numbers the
 // function it is handed to was compiled for. It was built of boxed ones, and
