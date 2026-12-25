@@ -354,7 +354,7 @@ const G_TICKS: u32 = 15; // active Time.every toMsg callbacks, indexed by slot
 const G_NEXT_TICK: u32 = 16; // next timer slot (reset each reconcile)
 const G_DOMSUBS: u32 = 17; // active Browser.Events decoders, indexed by slot
 const G_NEXT_DOM: u32 = 18; // next document-sub slot (reset each reconcile)
-const G_URLCHG: u32 = 19; // Browser.application onUrlChange handler (null otherwise)
+const G_URLCHG: u32 = 19; // Browser.application's [onUrlChange, onUrlRequest] (null otherwise)
 const G_FRAMES: u32 = 20; // active onAnimationFrame subs, indexed by slot
 const G_NEXT_FRAME: u32 = 21; // next frame-sub slot (reset each reconcile)
 const G_SORT_CMP: u32 = 22; // List.sortWith comparator (set for the sort's duration)
@@ -2797,6 +2797,7 @@ struct Codegen<'a> {
     free_handler_idx: u32,
     task_resume_idx: u32,
     dom_event_idx: u32,
+    url_event_idx: u32,
     index_byte_idx: u32,
     url_from_string_idx: u32,
     url_to_string_idx: u32,
@@ -3106,6 +3107,7 @@ impl<'a> Codegen<'a> {
             free_handler_idx: 0,
             task_resume_idx: 0,
             dom_event_idx: 0,
+            url_event_idx: 0,
             index_byte_idx: 0,
             url_from_string_idx: 0,
             url_to_string_idx: 0,
@@ -3401,6 +3403,7 @@ impl<'a> Codegen<'a> {
         self.free_handler_idx = next();
         self.task_resume_idx = next();
         self.dom_event_idx = next();
+        self.url_event_idx = next();
         self.index_byte_idx = next();
         self.url_from_string_idx = next();
         self.url_to_string_idx = next();
@@ -3776,6 +3779,7 @@ impl<'a> Codegen<'a> {
         let free_handler = self.emit_free_handler();
         let task_resume = self.emit_task_resume();
         let dom_event = self.emit_dom_event();
+        let url_event = self.emit_url_event();
         let index_byte = self.emit_index_byte();
         let url_from_string = self.emit_url_from_string();
         let url_to_string = self.emit_url_to_string();
@@ -4181,6 +4185,7 @@ impl<'a> Codegen<'a> {
             (imp_ii_v, &free_handler),
             (imp_i_v, &task_resume),
             (imp_i3_v, &dom_event),
+            (alm_event_ty, &url_event),
             (ei_i_ty, &index_byte),
             (e_e_ty, &url_from_string),
             (e_e_ty, &url_to_string),
@@ -4661,6 +4666,7 @@ impl<'a> Codegen<'a> {
             exports.export("alm_task_resume", ExportKind::Func, self.task_resume_idx);
             exports.export("alm_frame", ExportKind::Func, self.frame_idx);
             exports.export("alm_dom_event", ExportKind::Func, self.dom_event_idx);
+            exports.export("alm_url", ExportKind::Func, self.url_event_idx);
         } else {
             exports.export("main_int", ExportKind::Func, main_int_idx);
             exports.export("render", ExportKind::Func, render_idx);
@@ -18178,6 +18184,9 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::Call(self.url_from_string_idx));
         f.instruction(&Instruction::LocalSet(4)); // Maybe Url
         f.instruction(&Instruction::GlobalGet(G_URLCHG));
+        f.instruction(&cast_to(T_ARR));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::ArrayGet(T_ARR)); // onUrlChange
         ctor_arg0(&mut f, 4); // Just → Url
         f.instruction(&Instruction::Call(self.apply1_idx));
         f.instruction(&Instruction::Call(self.dispatch_msg_idx));
@@ -22050,6 +22059,85 @@ impl<'a> Codegen<'a> {
         f
     }
 
+    /// alm_url(kind, ptr, len) -> heard : what the page tells a
+    /// `Browser.application` about addresses, which a program of another kind
+    /// does not hear (0). Kind 0: the address changed under the program (back,
+    /// forward): `onUrlChange` of where the page is now. Kind 1: a link to the
+    /// address at `ptr` was clicked, and the address is on this site:
+    /// `onUrlRequest (Internal url)`, or `External` if it is no URL elm reads.
+    /// Kind 2: a link to somewhere else: `onUrlRequest (External href)`.
+    fn emit_url_event(&self) -> Function {
+        // params kind(0),ptr(1),len(2). locals: url(3),href(4):eqref
+        let mut f = Function::new([(2, eqref())]);
+        f.instruction(&Instruction::GlobalGet(G_URLCHG));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        let handler = |f: &mut Function, at: i32| {
+            f.instruction(&Instruction::GlobalGet(G_URLCHG));
+            f.instruction(&cast_to(T_ARR));
+            f.instruction(&Instruction::I32Const(at));
+            f.instruction(&Instruction::ArrayGet(T_ARR));
+        };
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::Call(HOST_GET_URL));
+        f.instruction(&Instruction::Call(self.str_from_mem_idx));
+        f.instruction(&Instruction::Call(self.url_from_string_idx));
+        f.instruction(&Instruction::LocalSet(3));
+        // An address elm does not read (`file:`) changes nothing it can say.
+        ctor_tag(&mut f, 3);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        handler(&mut f, 0);
+        ctor_arg0(&mut f, 3);
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.dispatch_msg_idx));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.str_from_mem_idx));
+        f.instruction(&Instruction::LocalSet(4));
+        push_nullary_ctor(&mut f, 1); // Nothing
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::Call(self.url_from_string_idx));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::End);
+        handler(&mut f, 1);
+        // Browser.UrlRequest: Internal = tag 0 [Url], External = tag 1 [String].
+        ctor_tag(&mut f, 3);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
+        f.instruction(&Instruction::I32Const(0));
+        ctor_arg0(&mut f, 3);
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
+        f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 1 });
+        f.instruction(&Instruction::StructNew(T_CTOR));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::Call(self.apply1_idx));
+        f.instruction(&Instruction::Call(self.dispatch_msg_idx));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::End);
+        f
+    }
+
     /// alm_http_response(reqId, status, ptr, len) : settle an in-flight request.
     /// Look up the stored Expect, build a `Result Http.Error a` (Http.Error tags:
     /// BadUrl=0, Timeout=1, NetworkError=2, BadStatus=3, BadBody=4), apply the
@@ -22496,6 +22584,8 @@ impl<'a> Codegen<'a> {
         field(&mut f, 3);
         f.instruction(&Instruction::GlobalSet(G_SUBS));
         field(&mut f, 1);
+        field(&mut f, 2);
+        f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: 2 });
         f.instruction(&Instruction::GlobalSet(G_URLCHG));
         f.instruction(&Instruction::Else);
         // element/document (tag 1/2) vs sandbox (tag 0)
