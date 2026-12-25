@@ -6931,3 +6931,26 @@ fn functions_joined_in_chains() {
     assert_all_crash("chain_inner", &program("String.fromInt (List.length [ negate << (adder (check 1) >> negate) ])"));
     assert_str_prog("chain_fine", &program("String.fromInt ((negate >> adder (check 0) >> negate) 3)"));
 }
+
+// A number literal nothing gives a type (`Debug.toString` takes anything) is
+// an Int: the list of them is built as the list of unboxed numbers the
+// function it is handed to was compiled for. It was built of boxed ones, and
+// reading it was an illegal cast.
+#[test]
+fn a_number_nothing_settles_is_an_int() {
+    let program = |main: &str| {
+        format!(
+            "module Test exposing (main)\n\n\nkeep : a -> List a -> List a\nkeep x xs =\n    x :: xs\n\n\n\
+             firstOr : a -> List a -> a\nfirstOr fallback xs =\n    case xs of\n        [] ->\n            fallback\n\n        x :: _ ->\n            x\n\n\n\
+             count : a -> List a -> Int\ncount x xs =\n    List.length (List.filter (\\y -> y == x) xs)\n\n\n\
+             main : String\nmain =\n    {main}\n"
+        )
+    };
+    assert_str_prog("unsettled_number_cons", &program("Debug.toString (keep 1 [ 2, 3 ])"));
+    assert_str_prog("unsettled_number_empty", &program("Debug.toString ( firstOr 7 [], firstOr 7 [ 8 ] )"));
+    assert_str_prog("unsettled_number_filter", &program("Debug.toString (count 2 [ 1, 2, 2, 2 ])"));
+    assert_str_prog(
+        "unsettled_number_local",
+        &program("let\n        double x =\n            x * 2\n    in\n    Debug.toString ( keep (double 1) [ 2 ], double 1.5, List.map double [ 3 ] )"),
+    );
+}

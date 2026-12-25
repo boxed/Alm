@@ -1592,7 +1592,11 @@ impl Specializer<'_> {
                 can::Type::Unit
             }
         };
-        apply_subst(subst, &captured)
+        // A `number` nothing settled is an Int here as it is in the type an
+        // instance is compiled at: `Debug.toString (keep 1 [ 2, 3 ])` made
+        // its list of boxed numbers, for a `keep` compiled to take a list of
+        // unboxed ones (an illegal cast when it ran).
+        subst_walk(subst, &captured, true).unwrap_or(captured)
     }
 
     fn expr(&self, expr: &can::Expr, subst: &FxHashMap<Name, can::Type>) -> TypedExpr {
@@ -3248,13 +3252,22 @@ fn apply_subst(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type) -> can::Typ
 /// monomorphization, so whether an allocation holds a variable is remembered
 /// by its address (`TypeIds::ground`) and asked before going in.
 fn subst_shared(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type) -> Option<can::Type> {
+    subst_walk(subst, tipe, false)
+}
+
+/// `subst_shared`, where `numbers` says that a `number` variable the
+/// substitution has nothing for is an Int: so for the type of a node, where
+/// such a variable is one nothing settled, and not for the type of a local
+/// definition, where it is one each use settles for itself.
+fn subst_walk(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type, numbers: bool) -> Option<can::Type> {
     use can::Type::*;
-    if subst.is_empty() {
+    if subst.is_empty() && !numbers {
         return None;
     }
     // Nothing to ask about a leaf, and the asking is not free.
     let ground = match tipe {
-        Var(_) | Unit => false,
+        Var(_) => false,
+        Unit => true,
         Type(_, _, args) if args.is_empty() => true,
         _ => TYPE_IDS.with(|ids| {
             let mut ids = ids.borrow_mut();
@@ -3266,8 +3279,8 @@ fn subst_shared(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type) -> Option<
     }
     // An unchanged child: reuse the shared `Rc` (O(1)); a changed one: box the
     // new type. `changed` tracks whether any child actually differed.
-    fn child(subst: &FxHashMap<Name, can::Type>, rc: &Rc<can::Type>, changed: &mut bool) -> Rc<can::Type> {
-        match subst_shared(subst, rc) {
+    fn child(subst: &FxHashMap<Name, can::Type>, rc: &Rc<can::Type>, changed: &mut bool, numbers: bool) -> Rc<can::Type> {
+        match subst_walk(subst, rc, numbers) {
             Some(t) => {
                 *changed = true;
                 Rc::new(t)
@@ -3276,26 +3289,29 @@ fn subst_shared(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type) -> Option<
         }
     }
     match tipe {
-        Var(name) => subst.get(name).cloned(),
+        Var(name) => subst.get(name).cloned().or_else(|| {
+            (numbers && name.as_str().starts_with("number"))
+                .then(|| Type(Name::from("Basics"), Name::from("Int"), Rc::new(Vec::new())))
+        }),
         Unit => None,
         Lambda(a, b) => {
             let mut changed = false;
-            let na = child(subst, a, &mut changed);
-            let nb = child(subst, b, &mut changed);
+            let na = child(subst, a, &mut changed, numbers);
+            let nb = child(subst, b, &mut changed, numbers);
             changed.then(|| Lambda(na, nb))
         }
         Tuple(a, b, c) => {
             let mut changed = false;
-            let na = child(subst, a, &mut changed);
-            let nb = child(subst, b, &mut changed);
-            let nc = c.as_ref().map(|c| child(subst, c, &mut changed));
+            let na = child(subst, a, &mut changed, numbers);
+            let nb = child(subst, b, &mut changed, numbers);
+            let nc = c.as_ref().map(|c| child(subst, c, &mut changed, numbers));
             changed.then(|| Tuple(na, nb, nc))
         }
         Type(home, name, args) => {
             let mut changed = false;
             let new: Vec<can::Type> = args
                 .iter()
-                .map(|a| match subst_shared(subst, a) {
+                .map(|a| match subst_walk(subst, a, numbers) {
                     Some(t) => {
                         changed = true;
                         t
@@ -3309,7 +3325,7 @@ fn subst_shared(subst: &FxHashMap<Name, can::Type>, tipe: &can::Type) -> Option<
             let mut changed = false;
             let mut new_fields: Vec<(Name, can::Type)> = fields
                 .iter()
-                .map(|(n, t)| match subst_shared(subst, t) {
+                .map(|(n, t)| match subst_walk(subst, t, numbers) {
                     Some(t) => {
                         changed = true;
                         (n.clone(), t)
