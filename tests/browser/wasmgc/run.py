@@ -47,6 +47,9 @@ STEPS = [
     ["click", "#theme"], ["click", "#counter"], ["click", "#up"],
 ]
 
+# What both pages start the program with.
+FLAGS = json.dumps({"names": ["ada", "grace", "edsger"], "start": None, "dark": False, "level": 3, "page": {"footer": "sizes", "sizes": [1, 2, 3]}})
+
 SHIM = "<script>window.requestAnimationFrame=function(f){return window.setTimeout(function(){f(performance.now());},16);};window.cancelAnimationFrame=window.clearTimeout;</script>"
 PAGE = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>t</title>{shim}</head><body><div id="app"></div>
@@ -65,11 +68,11 @@ def build():
             sys.exit(done.stdout + done.stderr)
     harness = (HERE / "harness.js").read_text()
     steps = json.dumps(STEPS[: int(os.environ.get("STEPS", len(STEPS)))])
-    javascript = "<script>" + (WORK / "app.js").read_text() + "</script>\n<script>Elm.Main.init({ node: document.getElementById('app') });</script>"
+    javascript = "<script>" + (WORK / "app.js").read_text() + "</script>\n<script>Elm.Main.init({ node: document.getElementById('app'), flags: " + FLAGS + " });</script>"
     module = base64.b64encode((WORK / "app.wasm").read_bytes()).decode()
     wasm = (
         "<script>" + (HERE / "host.js").read_text() + "</script>\n"
-        "<script>AlmWasm.startSync(Uint8Array.from(atob('" + module + "'), function (c) { return c.charCodeAt(0); }), { node: document.getElementById('app') });</script>"
+        "<script>AlmWasm.startSync(Uint8Array.from(atob('" + module + "'), function (c) { return c.charCodeAt(0); }), { node: document.getElementById('app'), flags: " + FLAGS + " });</script>"
     )
     for name, program in (("js", javascript), ("wasm", wasm)):
         (WORK / (name + ".html")).write_text(PAGE.format(shim=SHIM, program=program, harness=harness, steps=steps, pause=int(os.environ.get("PAUSE", 60))))

@@ -1485,7 +1485,21 @@ impl Generator {
         // `writeln!("var {} = {};")`.
         value.lead(def.name.region);
         write!(self.out, "var {} = ", var).unwrap();
+        // A program that takes flags carries the decoder for them: what it is
+        // started with is a JavaScript value, and `init` takes an Elm one.
+        let flags = match (def.name.value.as_str(), &def.annotation) {
+            ("main", Some(can::Type::Type(_, name, args))) if name.as_str() == "Program" => {
+                args.first().and_then(|flags| js_flags_decoder(flags, true))
+            }
+            _ => None,
+        };
+        if flags.is_some() {
+            self.out.push_str("_Platform_flags(");
+        }
         self.flush(value);
+        if let Some(decoder) = flags {
+            write!(self.out, ", {})", decoder).unwrap();
+        }
         self.out.push_str(";\n");
     }
 
@@ -3722,6 +3736,50 @@ fn js_converter(tipe: &can::Type, dir: PortDir) -> String {
         },
         _ => "_Port_id".to_string(),
     }
+}
+
+/// The `Json.Decode` decoder for flags of type `tipe`, as a JavaScript
+/// expression: the one elm makes for a `main` of that type. None where the
+/// flags need none (`()`, which takes whatever is given, and a type that
+/// says nothing of them). `top`: `tipe` is the whole of the flags.
+fn js_flags_decoder(tipe: &can::Type, top: bool) -> Option<String> {
+    use can::Type::*;
+    // Inside a type everything has a decoder.
+    let inner = |t: &can::Type| js_flags_decoder(t, false).unwrap_or_else(|| "$Json$Decode$value".to_string());
+    Some(match tipe {
+        Type(_, name, args) => match (name.as_str(), args.first()) {
+            ("String", _) => "$Json$Decode$string".to_string(),
+            ("Int", _) => "$Json$Decode$int".to_string(),
+            ("Float", _) => "$Json$Decode$float".to_string(),
+            ("Bool", _) => "$Json$Decode$bool".to_string(),
+            ("List", Some(item)) => format!("$Json$Decode$list({})", inner(item)),
+            ("Array", Some(item)) => format!("$Json$Decode$array({})", inner(item)),
+            ("Maybe", Some(item)) => format!("$Json$Decode$nullable({})", inner(item)),
+            // A `Json.Decode.Value` is handed over as it came.
+            _ if top => return None,
+            _ => "$Json$Decode$value".to_string(),
+        },
+        Unit if top => return None,
+        Unit => "$Json$Decode$_null(_Utils_Tuple0)".to_string(),
+        Tuple(a, b, c) => {
+            let mut items = vec![inner(a), inner(b)];
+            if let Some(c) = c {
+                items.push(inner(c));
+            }
+            format!("_Json_tuple([{}])", items.join(", "))
+        }
+        Record(fields, _) => {
+            // elm's decoder asks for the fields from the last name to the
+            // first, which is what its complaint about a missing one shows.
+            let mut fields: Vec<&(Name, can::Type)> = fields.iter().collect();
+            fields.sort_by(|a, b| b.0.as_str().cmp(a.0.as_str()));
+            let names: Vec<String> = fields.iter().map(|(name, _)| js_string(name.as_str())).collect();
+            let decoders: Vec<String> = fields.iter().map(|(_, t)| inner(t)).collect();
+            format!("_Json_record([{}], [{}])", names.join(", "), decoders.join(", "))
+        }
+        _ if top => return None,
+        _ => "$Json$Decode$value".to_string(),
+    })
 }
 
 fn js_string(s: &str) -> String {

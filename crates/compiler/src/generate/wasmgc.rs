@@ -377,7 +377,10 @@ const G_MGR_RUN: u32 = 36; // per-manager mailbox-pump reentrancy flags (ref nul
 /// `T_CTOR { tag, null }` that has no arguments. A value of a constructor
 /// without arguments (`Nothing`, `LT`, a variant of an enumeration) is one of
 /// these, not a new allocation each time it is written.
-const G_NULLARY: u32 = 37;
+/// The flags the host gave, decoded (`alm_browser_set_flags`); null when it
+/// gave none, and `init` is handed `()`.
+const G_FLAGS: u32 = 37;
+const G_NULLARY: u32 = 38;
 const NULLARY_SHARED: u32 = 16;
 /// `[LT, EQ, GT]` (a T_ARR), for `compare` to pick its answer from.
 const G_ORDERS: u32 = G_NULLARY + NULLARY_SHARED;
@@ -2798,6 +2801,7 @@ struct Codegen<'a> {
     task_resume_idx: u32,
     dom_event_idx: u32,
     url_event_idx: u32,
+    set_flags_idx: u32,
     index_byte_idx: u32,
     url_from_string_idx: u32,
     url_to_string_idx: u32,
@@ -3108,6 +3112,7 @@ impl<'a> Codegen<'a> {
             task_resume_idx: 0,
             dom_event_idx: 0,
             url_event_idx: 0,
+            set_flags_idx: 0,
             index_byte_idx: 0,
             url_from_string_idx: 0,
             url_to_string_idx: 0,
@@ -3404,6 +3409,7 @@ impl<'a> Codegen<'a> {
         self.task_resume_idx = next();
         self.dom_event_idx = next();
         self.url_event_idx = next();
+        self.set_flags_idx = next();
         self.index_byte_idx = next();
         self.url_from_string_idx = next();
         self.url_to_string_idx = next();
@@ -3513,6 +3519,14 @@ impl<'a> Codegen<'a> {
         for (i, f) in self.mono.functions.iter().enumerate() {
             bodies.push(self.emit_fn(i, f)?);
         }
+        // What the host gives as flags is JSON; `main : Program flags model
+        // msg` says what `init` takes.
+        let flags_decoder = match &main.tipe {
+            can::Type::Type(_, n, args) if n.as_str() == "Program" && !args.is_empty() => {
+                Some(self.flags_decoder(&args[0])?)
+            }
+            _ => None,
+        };
         let mut func_type_idx: Vec<u32> =
             self.mono.functions.iter().map(|f| self.fn_type(f.params.len() as u32)).collect();
         let ft1 = self.fn_type(1); // str_from_int, list_length : eqref -> eqref
@@ -3780,6 +3794,7 @@ impl<'a> Codegen<'a> {
         let task_resume = self.emit_task_resume();
         let dom_event = self.emit_dom_event();
         let url_event = self.emit_url_event();
+        let set_flags = self.emit_set_flags(flags_decoder);
         let index_byte = self.emit_index_byte();
         let url_from_string = self.emit_url_from_string();
         let url_to_string = self.emit_url_to_string();
@@ -4186,6 +4201,7 @@ impl<'a> Codegen<'a> {
             (imp_i_v, &task_resume),
             (imp_i3_v, &dom_event),
             (alm_event_ty, &url_event),
+            (imp_ii_i, &set_flags),
             (ei_i_ty, &index_byte),
             (e_e_ty, &url_from_string),
             (e_e_ty, &url_to_string),
@@ -4517,6 +4533,11 @@ impl<'a> Codegen<'a> {
                 &ConstExpr::ref_null(HeapType::Concrete(T_ARR)),
             );
         }
+        // 37=G_FLAGS: the decoded flags (eqref, null until the host gives them).
+        globals.global(
+            GlobalType { val_type: eqref(), mutable: true, shared: false },
+            &ConstExpr::ref_null(eq_heap()),
+        );
         // G_NULLARY..: the constructor value of each tag that has no arguments.
         for tag in 0..NULLARY_SHARED {
             globals.global(
@@ -4667,6 +4688,7 @@ impl<'a> Codegen<'a> {
             exports.export("alm_frame", ExportKind::Func, self.frame_idx);
             exports.export("alm_dom_event", ExportKind::Func, self.dom_event_idx);
             exports.export("alm_url", ExportKind::Func, self.url_event_idx);
+            exports.export("alm_browser_set_flags", ExportKind::Func, self.set_flags_idx);
         } else {
             exports.export("main_int", ExportKind::Func, main_int_idx);
             exports.export("render", ExportKind::Func, render_idx);
@@ -22059,6 +22081,223 @@ impl<'a> Codegen<'a> {
         f
     }
 
+    /// A function of its own for the decoder of the flags `main` takes: the
+    /// `Json.Decode` decoder elm makes for that type (a record is its fields
+    /// by name, a tuple an array by index, a `Maybe` nullable; `()` at the
+    /// top takes whatever is given, as elm's does). The function has one
+    /// parameter, which it does not read.
+    fn flags_decoder(&mut self, ty: &can::Type) -> Result<u32, String> {
+        self.fn_type(1);
+        let lidx = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((1, Function::new([]))); // reserve slot
+        let mut lf = Function::new([]);
+        self.emit_type_decoder(ty, true, &mut lf)?;
+        lf.instruction(&Instruction::End);
+        let slot = (lidx - self.lifted_base) as usize;
+        self.lifted[slot] = (1, lf);
+        Ok(lidx)
+    }
+
+    /// A small function of the runtime's own that a decoder calls.
+    fn lift_helper(&mut self, arity: u32, body: Function) -> u32 {
+        self.fn_type(arity);
+        let lidx = self.lifted_base + self.lifted.len() as u32;
+        self.lifted.push((arity, body));
+        lidx
+    }
+
+    /// Push the `Json.Decode` decoder of a value of type `ty` (the nodes are
+    /// the ones `emit_kernel` makes for `Json.Decode.*`). `top`: this is the
+    /// whole of the flags.
+    fn emit_type_decoder(&mut self, ty: &can::Type, top: bool, f: &mut Function) -> Result<(), String> {
+        use can::Type::*;
+        let node = |f: &mut Function, args: u32| {
+            f.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: args });
+            f.instruction(&Instruction::StructNew(T_CTOR));
+        };
+        match ty {
+            Type(_, name, args) => match (name.as_str(), args.first()) {
+                ("String", _) => push_nullary_ctor(f, 0),
+                ("Int", _) => push_nullary_ctor(f, 1),
+                ("Float", _) => push_nullary_ctor(f, 2),
+                ("Bool", _) => push_nullary_ctor(f, 3),
+                ("List", Some(elem)) => {
+                    // A list of unboxed elements is not the list a decoder
+                    // makes: the decoder is mapped over with the conversion.
+                    let narrow = match (list_scalar(ty), list_soa(ty)) {
+                        (Some(sc), _) => Some(self.scalar_narrow(sc)),
+                        (None, Some(reps)) => Some(self.soa_narrow(&reps)),
+                        (None, None) => None,
+                    };
+                    if let Some(narrow) = narrow {
+                        f.instruction(&Instruction::I32Const(15)); // map
+                        self.emit_make_closure(narrow, 1, f);
+                    }
+                    f.instruction(&Instruction::I32Const(6)); // list
+                    self.emit_type_decoder(elem, false, f)?;
+                    node(f, 1);
+                    if narrow.is_some() {
+                        node(f, 2);
+                    }
+                }
+                ("Array", Some(elem)) => {
+                    f.instruction(&Instruction::I32Const(7)); // array
+                    self.emit_type_decoder(elem, false, f)?;
+                    node(f, 1);
+                }
+                ("Maybe", Some(inner)) => {
+                    f.instruction(&Instruction::I32Const(14)); // nullable
+                    self.emit_type_decoder(inner, false, f)?;
+                    node(f, 1);
+                }
+                // A `Json.Decode.Value`, and what no flags can be (the value
+                // is handed over as it came).
+                _ => push_nullary_ctor(f, 4),
+            },
+            Unit => {
+                // `succeed ()` for a program without flags, whatever it is
+                // given; `null ()` for a `()` inside a type.
+                f.instruction(&Instruction::I32Const(if top { 20 } else { 5 }));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::RefI31);
+                node(f, 1);
+            }
+            Tuple(a, b, c) => {
+                let items: Vec<&can::Type> = [Some(&**a), Some(&**b), c.as_deref()].into_iter().flatten().collect();
+                let n = items.len() as u32;
+                let mut make = Function::new([]);
+                for i in 0..n {
+                    make.instruction(&Instruction::LocalGet(i));
+                }
+                make.instruction(&Instruction::ArrayNewFixed { array_type_index: T_ARR, array_size: n });
+                make.instruction(&Instruction::End);
+                let make = self.lift_helper(n, make);
+                f.instruction(&Instruction::I32Const(if n == 2 { 16 } else { 17 })); // map2 / map3
+                self.emit_make_closure(make, n, f);
+                for (i, item) in items.into_iter().enumerate() {
+                    f.instruction(&Instruction::I32Const(9)); // index
+                    f.instruction(&Instruction::I32Const(i as i32));
+                    f.instruction(&Instruction::RefI31);
+                    self.emit_type_decoder(item, false, f)?;
+                    node(f, 2);
+                }
+                node(f, n + 1);
+            }
+            Record(fields, _) => {
+                // A record is its values in the order of their names. Field
+                // by field, `map2 put (field name value) (the rest)`, from
+                // the last name to the first, which is the order elm's
+                // decoder asks for them in (its complaint about a missing
+                // field shows it). The values are put once all are there,
+                // first name first: that `put` makes the record, the others
+                // fill it in.
+                let mut fs: Vec<(String, can::Type)> =
+                    fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect();
+                fs.sort_by(|a, b| a.0.cmp(&b.0));
+                let n = fs.len() as u32;
+                for (j, (name, tipe)) in fs.iter().enumerate().rev() {
+                    // put(value, record so far)
+                    let mut put = Function::new([(1, eqref())]);
+                    if j == 0 {
+                        put.instruction(&Instruction::I32Const(n as i32));
+                        put.instruction(&Instruction::ArrayNewDefault(T_ARR));
+                        put.instruction(&Instruction::LocalSet(2));
+                    } else {
+                        put.instruction(&Instruction::LocalGet(1));
+                        put.instruction(&Instruction::LocalSet(2));
+                    }
+                    put.instruction(&Instruction::LocalGet(2));
+                    put.instruction(&cast_to(T_ARR));
+                    put.instruction(&Instruction::I32Const(j as i32));
+                    put.instruction(&Instruction::LocalGet(0));
+                    put.instruction(&Instruction::ArraySet(T_ARR));
+                    put.instruction(&Instruction::LocalGet(2));
+                    put.instruction(&Instruction::End);
+                    let put = self.lift_helper(2, put);
+                    f.instruction(&Instruction::I32Const(16)); // map2
+                    self.emit_make_closure(put, 2, f);
+                    f.instruction(&Instruction::I32Const(8)); // field
+                    push_str_const(f, name);
+                    self.emit_type_decoder(tipe, false, f)?;
+                    f.instruction(&Instruction::I32Const(0));
+                    f.instruction(&Instruction::RefI31);
+                    f.instruction(&Instruction::RefNull(eq_heap()));
+                    node(f, 4);
+                }
+                f.instruction(&Instruction::I32Const(20)); // succeed: the record of no fields
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::ArrayNewDefault(T_ARR));
+                node(f, 1);
+                for _ in 0..n {
+                    node(f, 3);
+                }
+            }
+            _ => push_nullary_ctor(f, 4),
+        }
+        Ok(())
+    }
+
+    /// alm_browser_set_flags(ptr, len) -> bad : the flags for `init`, as the
+    /// JSON at `ptr` (none: `len` 0, which is `null`), given before
+    /// `alm_browser_start`. They are decoded as the type `main` says they
+    /// have. Where they are not of it, nothing is kept and the answer is 1,
+    /// with what `Json.Decode.errorToString` says of it in the memory: where
+    /// it is at address 0, how long at 4.
+    fn emit_set_flags(&self, decoder: Option<u32>) -> Function {
+        // params ptr(0),len(1). locals: value(2),result(3):eqref
+        let mut f = Function::new([(2, eqref())]);
+        let Some(decoder) = decoder else {
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::End);
+            return f;
+        };
+        push_nullary_ctor(&mut f, 0); // JSON null
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::Call(self.str_from_mem_idx));
+        f.instruction(&Instruction::Call(self.json_parse_idx));
+        f.instruction(&Instruction::LocalSet(3));
+        ctor_tag(&mut f, 3);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        ctor_arg0(&mut f, 3);
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::Call(decoder));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.json_run_idx));
+        f.instruction(&Instruction::LocalSet(3));
+        ctor_tag(&mut f, 3);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        ctor_arg0(&mut f, 3);
+        f.instruction(&Instruction::GlobalSet(G_FLAGS));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
+        ctor_arg0(&mut f, 3);
+        f.instruction(&Instruction::Call(self.json_err_to_string_idx));
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.marshal_idx));
+        f.instruction(&Instruction::I32Store(mem0()));
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&cast_to(T_STR));
+        f.instruction(&Instruction::ArrayLen);
+        f.instruction(&Instruction::I32Store(mem0()));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::End);
+        f
+    }
+
     /// alm_url(kind, ptr, len) -> heard : what the page tells a
     /// `Browser.application` about addresses, which a program of another kind
     /// does not hear (0). Kind 0: the address changed under the program (back,
@@ -22543,8 +22782,14 @@ impl<'a> Codegen<'a> {
         f.instruction(&Instruction::I32Eq);
         f.instruction(&Instruction::If(BlockType::Empty));
         field(&mut f, 0); // init
+        f.instruction(&Instruction::GlobalGet(G_FLAGS));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
         f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::RefI31); // flags = ()
+        f.instruction(&Instruction::RefI31); // none given: ()
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::GlobalGet(G_FLAGS));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::Call(self.apply1_idx));
         unpack_tuple(&mut f);
         reload_rec(&mut f);
@@ -22560,8 +22805,14 @@ impl<'a> Codegen<'a> {
         // application: {init:0, onUrlChange:1, onUrlRequest:2, subscriptions:3,
         // update:4, view:5}. tuple = init flags url key.
         field(&mut f, 0); // init
+        f.instruction(&Instruction::GlobalGet(G_FLAGS));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
         f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::RefI31); // flags = ()
+        f.instruction(&Instruction::RefI31); // none given: ()
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::GlobalGet(G_FLAGS));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::Call(self.apply1_idx));
         // url = Just-value(url_from_string(str_from_mem(0, host_get_url(0))))
         f.instruction(&Instruction::I32Const(0));
@@ -22591,10 +22842,16 @@ impl<'a> Codegen<'a> {
         // element/document (tag 1/2) vs sandbox (tag 0)
         f.instruction(&Instruction::GlobalGet(G_KIND));
         f.instruction(&Instruction::If(BlockType::Empty));
-        // record = {init:0, subscriptions:1, update:2, view:3}; init(()) → tuple
+        // record = {init:0, subscriptions:1, update:2, view:3}; init(flags) → tuple
         field(&mut f, 0);
+        f.instruction(&Instruction::GlobalGet(G_FLAGS));
+        f.instruction(&Instruction::RefIsNull);
+        f.instruction(&Instruction::If(BlockType::Result(eqref())));
         f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::RefI31);
+        f.instruction(&Instruction::RefI31); // none given: ()
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::GlobalGet(G_FLAGS));
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::Call(self.apply1_idx));
         unpack_tuple(&mut f);
         reload_rec(&mut f);

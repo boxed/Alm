@@ -7,15 +7,19 @@
 // exports what the host calls back (`alm_event`, `alm_tick`, ...). Strings
 // cross through the module's linear memory; an event crosses as JSON.
 //
-//   const app = await AlmWasm.start(bytesOrResponse, { node, ports });
+//   const app = await AlmWasm.start(bytesOrResponse, { node, flags, ports });
 //   app.ports.name.subscribe(fn); app.ports.name.send(value);
 //
 // `node` is replaced by the program's view, as `Elm.Main.init({ node })` does.
 // `ports` names the program's ports (the module does not list them).
 //
-// What a module does not ask of a host yet, so this one cannot give it:
-// flags, an HTTP request that is more than a GET of a URL, and moving through
-// history from the program (`Browser.Navigation.back`).
+// `flags` is what `init` is handed, as `Elm.Main.init({ flags })` takes it:
+// a value JSON can say. Flags that are not of the type the program's `main`
+// gives them stop it here, with what elm says of them.
+//
+// What a module does not ask of a host yet, so this one cannot give it: an
+// HTTP request that is more than a GET of a URL, and moving through history
+// from the program (`Browser.Navigation.back`).
 (function (global) {
   'use strict';
 
@@ -422,6 +426,13 @@
         instance = made;
         exports = instance.exports;
         memory = exports.memory;
+        {
+          const [at, length] = hand(options.flags === undefined ? 'null' : JSON.stringify(options.flags), 0, INBOUND);
+          if (exports.alm_browser_set_flags(at, length)) {
+            const view = new DataView(memory.buffer);
+            throw new Error('Problem with the flags given to your Elm program on initialization.\n\n' + str(view.getUint32(0, true), view.getUint32(4, true)));
+          }
+        }
         enter(() => exports.alm_browser_start());
         // A `Browser.application` is asked about a plain click on a link
         // before the browser follows it, and told when the address changes

@@ -102,22 +102,36 @@ type alias Model =
     , digits : String
     , flag : Bool
     , at : ( Int, Int )
+    , footer : String
     }
 
 
-init : Model
-init =
+{-| What the page starts the program with: a list, a `Maybe` that is a null
+on the page, a record inside, numbers of both kinds.
+-}
+type alias Flags =
+    { names : List String
+    , start : Maybe Int
+    , dark : Bool
+    , level : Float
+    , page : { footer : String, sizes : List Int }
+    }
+
+
+init : Flags -> Model
+init flags =
     { page = Counter
-    , dark = False
-    , count = 0
+    , dark = flags.dark
+    , count = Maybe.withDefault 0 flags.start
+    , footer = flags.page.footer ++ " " ++ String.join "/" (List.map String.fromInt flags.page.sizes)
     , name = ""
     , notes = ""
     , password = ""
     , agreed = False
     , size = Medium
-    , level = 3
+    , level = flags.level
     , draft = ""
-    , names = [ "ada", "grace", "edsger" ]
+    , names = flags.names
     , picked = Nothing
     , entry = ""
     , sent = []
@@ -495,7 +509,7 @@ view model =
                 Plain ->
                     Element.html (Html.map PlainMsg (viewPlain model))
             , el [ Font.size 12, htmlId "footer", below (el [ padding 2, Font.size 10 ] (text "below")) ]
-                (text ("page " ++ pageName model.page))
+                (text ("page " ++ pageName model.page ++ ", " ++ model.footer))
             ]
         )
 
@@ -516,6 +530,11 @@ pageName page =
             "plain"
 
 
-main : Program () Model Msg
+main : Program Flags Model Msg
 main =
-    Browser.sandbox { init = init, update = update, view = view }
+    Browser.element
+        { init = \flags -> ( init flags, Cmd.none )
+        , update = \msg model -> ( update msg model, Cmd.none )
+        , subscriptions = \_ -> Sub.none
+        , view = view
+        }

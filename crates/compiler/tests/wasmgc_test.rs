@@ -6971,6 +6971,152 @@ fn a_number_nothing_settles_is_an_int() {
 
 /// `Html.map` reaches every handler under it, whatever the handler's kind and
 /// whatever holds it (a lazy node, a keyed node, an attribute list in several
+/// What a program shows when it is started with each of `flags` (JSON text;
+/// None: no flags), on the JavaScript and the wasm-gc back end: the page, or
+/// what stopped the program, which must be the same on both.
+fn started_with_flags(test_name: &str, source: &str, flags: &[Option<&str>]) -> Vec<String> {
+    let dir = common::test_dir("alm-wasmgc", test_name);
+    let entry = dir.join("Test.elm");
+    std::fs::write(&entry, source).expect("write fixture");
+    let checked = project::check_project(&entry).unwrap_or_else(|errors| {
+        panic!("check failed:\n{}", errors.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let support = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/browser_support");
+    let bundle = dir.join("bundle.js");
+    std::fs::write(&bundle, generate::generate_project(&checked.modules)).expect("bundle");
+    let wasm = dir.join("app.wasm");
+    project::compile_project_wasmgc(&entry, &wasm, false).unwrap_or_else(|e| {
+        panic!("wasmgc build failed:\n{}", e.iter().map(|e| e.render()).collect::<Vec<_>>().join("\n"))
+    });
+    let given: Vec<String> = flags
+        .iter()
+        .map(|flags| match flags {
+            Some(text) => format!("{text:?}"),
+            None => "undefined".to_string(),
+        })
+        .collect();
+    let script = dir.join("flags.cjs");
+    std::fs::write(
+        &script,
+        format!(
+            "const S={sup:?};\
+             const {{Document,serializeBody}}=require(S+'/dom_stub.cjs');\
+             const js=require(S+'/js_driver.cjs');const wg=require(S+'/wasmgc_driver.cjs');\
+             function shown(start,file,flags){{try{{const doc=new Document();start(file,doc,undefined,flags);\
+               return serializeBody(doc)+' title='+(doc.title||'');}}catch(e){{return 'STOPPED '+e.message;}}}}\
+             const out=[];for(const flags of [{given}]){{out.push(shown(js.start,{b:?},flags),shown(wg.start,{w:?},flags));}}\
+             process.stdout.write(out.join('\\u001e'));",
+            sup = support,
+            given = given.join(","),
+            b = bundle.display(),
+            w = wasm.display()
+        ),
+    )
+    .expect("script");
+    let out = run(Command::new("node").arg(&script));
+    let parts: Vec<&str> = out.split('\u{1e}').collect();
+    assert_eq!(parts.len(), flags.len() * 2, "unexpected output: {out}");
+    let mut shown = Vec::new();
+    for (pair, flags) in parts.chunks(2).zip(flags) {
+        assert_eq!(pair[0], pair[1], "JavaScript and wasm-gc disagree on flags {flags:?}");
+        shown.push(pair[0].to_string());
+    }
+    shown
+}
+
+const FLAGS: &str = r#"{"name":"ada","count":41,"ratio":1.25,"on":true,"tags":["a","b"],"numbers":[1,2,3],
+    "weights":[0.5,1.5],"token":null,"limit":7,"pair":[3,"x"],"triple":[false,2.5,[1,2,3]],
+    "nested":{"x":9,"ys":[1.5,2],"inner":{"deep":["p","q"]}},"raw":{"k":5,"z":[true,null]},
+    "rows":[{"id":1,"label":"one"},{"id":2,"label":"two"}],"nothing":null}"#;
+
+/// `init` is handed the flags the program was started with, as the Elm value
+/// the type of `main` says they are: a record, a list (of numbers too, which
+/// is a list of another kind inside), a `Maybe` from a null, a tuple from an
+/// array, an `Array`, a `Json.Decode.Value` as it came. wasm-gc handed every
+/// program `()`, and JavaScript the value as JavaScript had it (a `null` for
+/// a `Maybe`, an array for a `List`).
+#[test]
+fn init_is_handed_its_flags() {
+    let source = include_str!("fixtures/Flags.elm");
+    let other = FLAGS
+        .replace(r#""token":null"#, r#""token":"t0k""#)
+        .replace(r#""limit":7"#, r#""limit":null"#)
+        .replace(r#""deep":["p","q"]"#, r#""deep":null"#)
+        .replace(r#""numbers":[1,2,3]"#, r#""numbers":[]"#)
+        .replace(r#""rows":[{"id":1,"label":"one"},{"id":2,"label":"two"}]"#, r#""rows":[]"#);
+    let shown = started_with_flags("flags_given", source, &[Some(FLAGS), Some(&other)]);
+    for expected in [
+        "name = ada", "count = 42", "ratio = 2.5", "on = yes", "tags = A,B", "numbers = 6 of 3", "weights = 2",
+        "token = none", "limit = 14", "pair = 3/x", "triple = f2.53321", "nested = 9:3.5:2", "deep = p+q",
+        "rawField = 5", "rows = 1one;2two",
+    ] {
+        assert!(shown[0].contains(expected), "no `{expected}` in {}", shown[0]);
+    }
+    for expected in ["token = t0k", "limit = unlimited", "deep = shallow", "numbers = 0 of 0", "rows = <"] {
+        assert!(shown[1].contains(expected), "no `{expected}` in {}", shown[1]);
+    }
+}
+
+/// Flags that are not of the type stop the program, with what elm says of
+/// them: the first field that is wrong, asked for from the last name to the
+/// first as elm's decoder does.
+#[test]
+fn flags_of_another_shape_stop_the_program() {
+    let source = include_str!("fixtures/Flags.elm");
+    let shown = started_with_flags(
+        "flags_wrong",
+        source,
+        &[
+            None,
+            Some("7"),
+            Some(r#"{"name":"ada","count":"41"}"#),
+            Some(&FLAGS.replace(r#"["a","b"]"#, r#"["a",2]"#)),
+            Some(&FLAGS.replace(r#"[3,"x"]"#, "[3]")),
+            Some(&FLAGS.replace(r#""limit":7"#, r#""limit":7.5"#)),
+            Some(&FLAGS.replace(r#""nothing":null"#, r#""nothing":1"#)),
+            Some(&FLAGS.replace(r#""token":null,"#, "")),
+            Some(&FLAGS.replace(r#""ys":[1.5,2]"#, r#""ys":"no""#)),
+        ],
+    );
+    let problem = "STOPPED Problem with the flags given to your Elm program on initialization.\n\n";
+    for stopped in &shown {
+        assert!(stopped.starts_with(problem), "{stopped}");
+    }
+    assert!(shown[0].ends_with("Problem with the given value:\n\nnull\n\nExpecting an OBJECT with a field named `weights`"), "{}", shown[0]);
+    assert!(shown[2].ends_with("Expecting an OBJECT with a field named `weights`"), "{}", shown[2]);
+    assert!(shown[3].ends_with("Problem with the value at json.tags[1]:\n\n    2\n\nExpecting a STRING"), "{}", shown[3]);
+    assert!(shown[4].ends_with("Expecting a LONGER array. Need index 1 but only see 1 entries"), "{}", shown[4]);
+    assert!(shown[5].contains("The Json.Decode.oneOf at json.limit failed in the following 2 ways:"), "{}", shown[5]);
+    assert!(shown[6].ends_with("Problem with the value at json.nothing:\n\n    1\n\nExpecting null"), "{}", shown[6]);
+    assert!(shown[7].ends_with("Expecting an OBJECT with a field named `token`"), "{}", shown[7]);
+    assert!(shown[8].contains("json.nested.ys"), "{}", shown[8]);
+}
+
+/// A `Browser.application` takes flags too, before the address; and a
+/// program whose flags are `()` starts whatever it is given.
+#[test]
+fn flags_of_an_application_and_of_a_program_without_any() {
+    let shown = started_with_flags(
+        "flags_application",
+        include_str!("fixtures/FlagsApplication.elm"),
+        &[Some(r#"{"user":"ada","ids":[1,2,3]}"#), Some(r#"{"user":null,"ids":[]}"#), Some(r#"{"ids":[1]}"#)],
+    );
+    assert!(shown[0].contains("/ 10,20,30") && shown[0].ends_with("title=ada"), "{}", shown[0]);
+    assert!(shown[1].ends_with("title=nobody"), "{}", shown[1]);
+    assert!(shown[2].ends_with("Expecting an OBJECT with a field named `user`"), "{}", shown[2]);
+
+    let unit = "module Test exposing (main)\n\n\
+         import Browser\n\
+         import Html exposing (text)\n\n\
+         main : Program () Int msg\n\
+         main =\n    \
+            Browser.element { init = \\_ -> ( 7, Cmd.none ), update = \\_ m -> ( m, Cmd.none ), subscriptions = \\_ -> Sub.none, view = \\m -> text (String.fromInt m) }\n";
+    let shown = started_with_flags("flags_unit", unit, &[None, Some("null"), Some(r#"{"anything":[1,2]}"#)]);
+    for page in &shown {
+        assert!(page.starts_with('7'), "{page}");
+    }
+}
+
 /// chunks), and a node's `class` attributes are one attribute. elm-ui needs
 /// all of it: a mapped `Input.button` used to trap.
 #[test]

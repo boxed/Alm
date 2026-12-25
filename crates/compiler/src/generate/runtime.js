@@ -4028,6 +4028,34 @@ function _Json_mapMany(f, decoders) {
         return _Json_ok(_An(f, values));
     });
 }
+// The decoders of flags (`js_flags_decoder`): a record is its fields by name,
+// a tuple an array by index.
+function _Json_record(names, decoders) {
+    var n = names.length, fields = new Array(n);
+    for (var i = 0; i < n; i++) { fields[i] = A2($Json$Decode$field, names[i], decoders[i]); }
+    return _Json_decoder(function (v) {
+        var record = {};
+        for (var i = 0; i < n; i++) {
+            var r = fields[i].run(v);
+            if (!r.ok) { return r; }
+            record[names[i]] = r.value;
+        }
+        return _Json_ok(record);
+    });
+}
+function _Json_tuple(decoders) {
+    var n = decoders.length, items = new Array(n);
+    for (var i = 0; i < n; i++) { items[i] = A2($Json$Decode$index, i, decoders[i]); }
+    return _Json_decoder(function (v) {
+        var values = new Array(n);
+        for (var i = 0; i < n; i++) {
+            var r = items[i].run(v);
+            if (!r.ok) { return r; }
+            values[i] = r.value;
+        }
+        return _Json_ok(n === 2 ? { $: '#2', a: values[0], b: values[1] } : { $: '#3', a: values[0], b: values[1], c: values[2] });
+    });
+}
 var $Json$Decode$map2 = F3(function (f, a, b) { return _Json_mapMany(f, [a, b]); });
 var $Json$Decode$map3 = F4(function (f, a, b, c) { return _Json_mapMany(f, [a, b, c]); });
 var $Json$Decode$map4 = F5(function (f, a, b, c, d) { return _Json_mapMany(f, [a, b, c, d]); });
@@ -5573,6 +5601,23 @@ function _Platform_registerHot(module, name) {
     };
 }
 
+// A program with the decoder for its flags (`main`'s type says what they are).
+function _Platform_flags(program, decoder) {
+    if (program && program.$ === 'Program') { program.flags = decoder; }
+    return program;
+}
+
+// What `init` is handed: the flags the program was started with, decoded.
+// Flags of another shape stop the program here, with elm's words for it.
+function _Platform_decodeFlags(program, flags) {
+    if (!program.flags) { return flags; }
+    var result = program.flags.run(flags === undefined ? null : flags);
+    if (!result.ok) {
+        throw new Error('Problem with the flags given to your Elm program on initialization.\n\n' + $Json$Decode$errorToString(result.error));
+    }
+    return result.value;
+}
+
 function _Platform_initialize(program, opts) {
     var impl = program.impl;
     var doc = (opts.node && opts.node.ownerDocument) ||
@@ -5591,11 +5636,11 @@ function _Platform_initialize(program, opts) {
         model = impl.init;
     } else if (program.kind === 'application') {
         var key = { $: 'Key' };
-        var triple = A3(impl.init, opts.flags, _Browser_currentUrl(), key);
+        var triple = A3(impl.init, _Platform_decodeFlags(program, opts.flags), _Browser_currentUrl(), key);
         model = triple.a;
         initialCmd = triple.b;
     } else {
-        var pair = impl.init(opts.flags);
+        var pair = impl.init(_Platform_decodeFlags(program, opts.flags));
         model = pair.a;
         initialCmd = pair.b;
     }

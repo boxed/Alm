@@ -8,7 +8,8 @@ const fs = require('fs');
 const { makeClock } = require('./clock.cjs');
 const { regexHost } = require('./regex_host.cjs');
 
-function start(wasmPath, doc, clock) {
+// `flags`: the program's flags as JSON text (as js_driver takes them), or none.
+function start(wasmPath, doc, clock, flags) {
   clock = clock || makeClock();
   const nodes = [null]; // handle 0 == null
   let mountedRoot = null;
@@ -249,6 +250,16 @@ function start(wasmPath, doc, clock) {
 
   instance = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(wasmPath)), { env });
   memory = instance.exports.memory;
+  // The flags go in before the program starts, and are decoded there as the
+  // type `main` gives them; flags of another shape stop it as elm's do.
+  {
+    const bytes = new TextEncoder().encode(flags == null ? 'null' : flags);
+    new Uint8Array(memory.buffer, 0, bytes.length).set(bytes);
+    if (instance.exports.alm_browser_set_flags(0, bytes.length)) {
+      const view = new DataView(memory.buffer);
+      throw new Error('Problem with the flags given to your Elm program on initialization.\n\n' + str(view.getUint32(0, true), view.getUint32(4, true)));
+    }
+  }
   instance.exports.alm_browser_start();
   // Deliver an incoming-port message. Name goes at offset 0, JSON at 32 KiB —
   // both inside the reserved [0, 64 KiB) inbound region (below the bump base).
