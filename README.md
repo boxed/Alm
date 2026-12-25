@@ -393,7 +393,7 @@ row is bold.
 | float-list sum 1M | 56.0 ms | 22.1 ms | **3.1 ms** | 9.2 ms |
 | list cons + match 500k | 22.2 ms | 13.6 ms | 8.1 ms | **7.0 ms** |
 | list recursion 1k×500 | 8.2 ms | **5.4 ms** | 7.8 ms | 5.6 ms |
-| list append 300k | 21.0 ms | 6.0 ms | 8.7 ms | **4.8 ms** |
+| list append 300k | 21.0 ms | 6.0 ms | 8.7 ms | **4.2 ms** |
 | list of records 300k | 28.8 ms | 9.8 ms | 9.3 ms | **5.7 ms** |
 | list of strings 200k | 20.0 ms | 13.0 ms | 8.8 ms | **5.5 ms** |
 | list foldr cons 500k | 21.3 ms | 10.6 ms | **4.3 ms** | 7.1 ms |
@@ -401,7 +401,7 @@ row is bold.
 | list sortBy 100k | 69.8 ms | 43.7 ms | 25.3 ms | **22.9 ms** |
 | list search 1k×2000 | 56.2 ms | 10.8 ms | **5.3 ms** | 10.1 ms |
 | list take/drop 300k | 16.1 ms | 4.3 ms | **1.81 ms** | 2.75 ms |
-| list named fns 500k | 41.7 ms | 13.1 ms | 10.1 ms | **4.4 ms** |
+| list named fns 500k | 41.7 ms | 13.1 ms | 10.1 ms | **3.6 ms** |
 | list filterMap 500k | 32.9 ms | 7.8 ms | 7.7 ms | **4.2 ms** |
 | list of lists 500k | 18.3 ms | 7.8 ms | 5.2 ms | **1.86 ms** |
 | strings 50k | 22.6 ms | 19.7 ms | 19.8 ms | **11.4 ms** |
@@ -411,15 +411,15 @@ row is bold.
 | Array 200k | 84.0 ms | 80.0 ms | 52.9 ms | **39.5 ms** |
 | interpreter d12×300 | 1.84 ms | 0.96 ms | **0.92 ms** | 0.95 ms |
 | records 5k×200 | 113.4 ms | 19.5 ms | **10.9 ms** | 14.7 ms |
-| closures 300k | 53.9 ms | **22.8 ms** | 23.3 ms | 26.9 ms |
+| closures 300k | 53.9 ms | 22.8 ms | 23.3 ms | **13.9 ms** |
 | Maybe/Result 500k | 38.5 ms | **2.1 ms** | 7.5 ms | 3.5 ms |
 | update loop 200k | 76.8 ms | 18.0 ms | **10.9 ms** | 11.9 ms |
-| Json 20k | 37.0 ms | 28.1 ms | 27.7 ms | **21.7 ms** |
+| Json 20k | 37.0 ms | 28.1 ms | 27.7 ms | **20.3 ms** |
 | queens 9 | 2.01 ms | 0.94 ms | 1.47 ms | **0.83 ms** |
 
 Against elm's JavaScript, alm's JavaScript is faster on 32 of the 34 (2.18x as a
 geometric mean), and its wasm-gc and its native code on all of them (3.04x and
-3.51x).
+3.62x).
 A native figure is the time of the whole program less that of one that does
 nothing, both the least of a dozen runs and, for a program of a few
 milliseconds, of fifty with the two run turn about: against a floor taken
@@ -450,7 +450,7 @@ the runtime's one helper for every such call.
 
 The last twelve rows are what a program does when it is not walking a list, and
 there the gap is the same on JavaScript and narrower elsewhere (2.2x on
-JavaScript, 2.4x on wasm-gc, 2.9x in native code). Records are where it is widest: a record update is an object spread on
+JavaScript, 2.4x on wasm-gc, 3.0x in native code). Records are where it is widest: a record update is an object spread on
 JavaScript, where elm copies the fields in a loop, and a struct copy on
 wasm-gc, which is most of `records` and of `update loop` (a model, a message,
 an `update`). `Dict`, `Set` and `Array`
@@ -469,7 +469,27 @@ built an argument at a time and called through another. What the function is
 given is still worked out once, where it is written. `closures`, level with elm
 before, is 2.4x on both. Native code calls a function value
 itself when the value is a function that has captured nothing and is given all
-its arguments, and makes the closure of `add 1` without applying anything.
+its arguments, and makes the closure of `add 1` without applying anything. A
+chain of `>>` and `<<` is one function there too, where it was the runtime's
+`composeR` holding two function values and calling each through the general
+call, and a list literal's elements are copied once, into the object that is
+the list's backing, where they went through two vectors on the way: `closures`
+in native code went from 26.9 ms to 13.9, 3.9x elm.
+
+On wasm-gc a definition without parameters is worked out at its first use and
+kept. It was worked out at every use: a table made by `Dict.fromList` was
+built again by each lookup in it, where JavaScript and native code build it
+when the program starts. And a function that does work before it gives back a
+function, `mk a = let t = work a in \b -> t + b`, keeps the one parameter it
+is written with, so that `mk 20000` does the work once and what it gives back
+can be called any number of times, as on the other two targets. It had a
+parameter for every arrow of its type, and the work was done at each call of
+the function it returned (and a crash in it came then, or never); a definition
+such as `clean = Regex.replace (Regex.fromString "\\W+" |> …) …` compiled its
+regular expression at every call. A function whose body costs nothing to work
+out again (`total = List.map price >> List.sum`) still gets every parameter
+its type has, and is called by name. In a program of 59k lines, 21 functions
+are of the first kind.
 
 `Json` was the row alm lost outside JavaScript, where the runtime parses the
 text itself and both JavaScript targets hand it to the engine's `JSON.parse`.
