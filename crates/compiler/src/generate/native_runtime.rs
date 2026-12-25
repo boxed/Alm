@@ -1917,8 +1917,18 @@ unsafe fn list_from_vec(mut items: Vec<u64>) -> u64 {
 }
 
 /// Build a list from elements in Elm order (head first) as one dense chunk.
+/// The backing and its elements are one object (`alloc_behind`): nothing is
+/// ever put in front of them there (`cons` wants room before the first, and
+/// there is none), so the `Vec` over them stays where it is.
 unsafe fn list_from_slice(items: &[u64]) -> u64 {
-    list_from_vec(items.to_vec())
+    if items.is_empty() {
+        return nil();
+    }
+    let n = items.len();
+    let (data, behind) = alloc_behind::<u64>(n);
+    copy_words(items.as_ptr(), behind, n);
+    std::ptr::write(data, Value::LBack { hd: 0, buf: Vec::from_raw_parts(behind, n, n) });
+    alloc(Value::List { data: data as u64, off: 0, len: n as u32, next: nil() })
 }
 
 unsafe fn collect(args: *const u64, n: i32) -> Vec<u64> {
@@ -2160,7 +2170,12 @@ pub unsafe extern "C" fn rt_ctor3(name: *const u8, index: i32, a: u64, b: u64, c
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_list(n: i32, items: *const u64) -> u64 {
-    list_from_slice(&collect(items, n))
+    // The elements are copied once, from where the caller has them to where
+    // they stay: this made two `Vec`s of them on the way.
+    if n <= 0 || items.is_null() {
+        return nil();
+    }
+    list_from_slice(std::slice::from_raw_parts(items, n as usize))
 }
 
 #[no_mangle]
